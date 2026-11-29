@@ -1,0 +1,3 @@
+ts,monotonic_s,category,fatal,detail
+2026-11-20T07:46:59+00:00,1.041,subscriber_connected,False,reason_code=Success
+2026-11-20T07:47:00+00:00,1.392,foreign_session_traffic,False,readings from foreign session 818d35dd-6a58-4e48-8c20-f4e8fd838570 on sleep/normal

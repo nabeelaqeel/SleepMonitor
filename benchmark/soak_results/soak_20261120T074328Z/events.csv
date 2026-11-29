@@ -1,0 +1,7 @@
+ts,monotonic_s,category,fatal,detail
+2026-11-20T07:43:30+00:00,1.046,subscriber_connected,False,reason_code=Success
+2026-11-20T07:43:30+00:00,1.703,last_will_session_end,True,reason=publisher disconnected unexpectedly
+2026-11-20T07:43:31+00:00,2.453,exception,False,Traceback (most recent call last):
+2026-11-20T07:43:31+00:00,2.706,duplicate_delivery,False,seq 1 received again on sleep/normal
+2026-11-20T07:43:31+00:00,2.955,exception,False,Traceback (most recent call last):
+2026-11-20T07:43:34+00:00,5.357,publisher_exit_nonzero,True,publisher exited with code 1

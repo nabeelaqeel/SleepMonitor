@@ -1,0 +1,27 @@
+2026-11-20T15:43:29 [INFO] publisher — Instance identity — patient=patient-001 device=sleepband-001 session=16464b55-e5aa-4962-a16f-47b7429d0ffe (client_id sleep-publisher-patient-001 is the per-instance uniqueness boundary)
+2026-11-20T15:43:29 [INFO] publisher — Loaded 526 rows from /home/aqeel/MyStuff/fyp/SleepMonitor/data/sleep_data_realistic.csv (columns: ['minute', 'spo2', 'hr', 'hrv', 'motion', 'event'])
+2026-11-20T15:43:29 [INFO] publisher — Connected to broker 127.0.0.1:1883 — session 16464b55-e5aa-4962-a16f-47b7429d0ffe
+2026-11-20T15:43:29 [INFO] publisher — Session event published: session/start
+2026-11-20T15:43:29 [INFO] publisher — Row    0 seq=0 → sleep/normal   spo2=96.7 hr=57.6 (QoS 0)
+2026-11-20T15:43:30 [INFO] publisher — Row    1 seq=1 → sleep/normal   spo2=96.9 hr=56.8 (QoS 0)
+Traceback (most recent call last):
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py", line 314, in run
+    publish_reading(client, row, int(idx))
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py", line 235, in publish_reading
+    result.wait_for_publish(timeout=5)
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/.venv-dev/lib/python3.12/site-packages/paho/mqtt/client.py", line 554, in wait_for_publish
+    raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
+RuntimeError: Message publish failed: The client is not currently connected.
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py", line 337, in <module>
+    run()
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py", line 329, in run
+    publish_session_event(client, "end", reason="clean shutdown")
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py", line 193, in publish_session_event
+    result.wait_for_publish(timeout=5)
+  File "/home/aqeel/MyStuff/fyp/SleepMonitor/.venv-dev/lib/python3.12/site-packages/paho/mqtt/client.py", line 554, in wait_for_publish
+    raise RuntimeError(f'Message publish failed: {error_string(self.rc)}')
+RuntimeError: Message publish failed: The client is not currently connected.

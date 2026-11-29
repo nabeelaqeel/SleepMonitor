@@ -1,0 +1,38 @@
+{
+  "argv": [
+    "benchmark/run_soak.py",
+    "--validate",
+    "--broker-host",
+    "127.0.0.1"
+  ],
+  "broker": "127.0.0.1:1883",
+  "broker_version": "2.0.18",
+  "csv_path": "/home/aqeel/MyStuff/fyp/SleepMonitor/data/sleep_data_realistic.csv",
+  "csv_rows": 526,
+  "csv_sha256": "b247f4b8953e46e4899d70ae94b22389b86e292ecd85e9c55143d78dfa555390",
+  "device_id": "sleepband-soak-001",
+  "harness_pid": 60335,
+  "harness_sha256": "a88edb0918b98abe8e0e27e77e1fd0c96d316e123f927d2be430b0da6d168ac2",
+  "mode": "compressed",
+  "mqtt_credentials": {
+    "password_set": true,
+    "user_set": true
+  },
+  "netem": "none \u2014 soak v1 applies no tc impairment",
+  "netem_check_start": "clean",
+  "out_dir": "/home/aqeel/MyStuff/fyp/SleepMonitor/benchmark/soak_results/soak_20261120T080746Z",
+  "pace_s": 1.0,
+  "patient_id": "patient-soak-001",
+  "ping_interval_s": 30.0,
+  "publisher_env_overrides": {
+    "LOOP_CSV": "false",
+    "PUBLISH_INTERVAL": "1"
+  },
+  "publisher_pid": 60340,
+  "publisher_script": "/home/aqeel/MyStuff/fyp/SleepMonitor/publisher/publisher.py",
+  "publisher_script_sha256": "28ae79648264ff60a18d2364b60f5621f84d87237d7577b3fa6c9daeedf34e15",
+  "python": "3.12.3",
+  "scenario": "clean",
+  "started_at": "2026-11-20T08:07:46+00:00",
+  "sudo_used": false
+}

@@ -1,0 +1,37 @@
+{
+  "broker": "127.0.0.1:1883",
+  "broker_pings_failed": 0,
+  "completed_naturally": false,
+  "duplicate_acked": 1,
+  "ended_at": "2026-11-20T07:43:34+00:00",
+  "exceptions": 2,
+  "fatal_exceptions": 2,
+  "interrupted": false,
+  "mode": "compressed",
+  "netem_check_end": "clean",
+  "pace_s": 1.0,
+  "pings_ok": 0,
+  "publisher_exit_code": 1,
+  "publisher_pid": 46214,
+  "publisher_session_id": "818d35dd-6a58-4e48-8c20-f4e8fd838570",
+  "readings_acked": 4,
+  "readings_expected": 526,
+  "readings_published": 2,
+  "reconnects": 0,
+  "run_dir": "/home/aqeel/MyStuff/fyp/SleepMonitor/benchmark/soak_results/soak_20261120T074328Z",
+  "scenario": "clean",
+  "seq_gaps": [
+    "2-525"
+  ],
+  "session_end_received": true,
+  "session_end_total_readings": null,
+  "stall_detected": false,
+  "started_at": "2026-11-20T07:43:28+00:00",
+  "verdict": "fail",
+  "verdict_reasons": [
+    "readings_published 2 != expected 526",
+    "2 fatal exception event(s)",
+    "note: compressed validation (--pace 1s per reading) \u2014 the 7.9 h real-time duration gate was not applied"
+  ],
+  "wall_clock_hours": 0.001488032869166697
+}
