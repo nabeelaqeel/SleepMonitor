@@ -13,14 +13,24 @@
 #                                             #   git pull, then compose up + verify
 #   ./deploy/deploy-update.sh --force-branch  # with --branch: override the
 #                                             #   .deployment-role production guard
+#   ./deploy/deploy-update.sh --image <tag>   # deploy a PREBUILT image (CI path):
+#                                             #   skips git, compose pull + up -d,
+#                                             #   verification unchanged. <tag> is a
+#                                             #   bare tag (repo defaults to
+#                                             #   sleep-monitor) or a full reference
+#                                             #   (user/sleep-monitor:prod-<sha>);
+#                                             #   mutually exclusive with --branch
+#   ./deploy/deploy-update.sh --force-image   # with --image: override the
+#                                             #   .deployment-role production guard
+#                                             #   (prod refuses staging-* tags)
 #   ./deploy/deploy-update.sh --repair-postgres-password
 #                                             # TEST: point the postgres volume's
 #                                             #   stored password at .env.development's
 #                                             #   DSN (rows + MQTT creds untouched),
 #                                             #   then continue with compose up + verify
 #
-# CI seam (future): a deploy job is one line and changes nothing here —
-#   ssh <host> 'cd /opt/SleepMonitor && ./deploy/deploy-update.sh'
+# CI seam: a deploy job is one line and changes nothing here —
+#   ssh <host> 'cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image <tag>'
 # This script NEVER creates or rotates secrets: the server keeps its
 # .env.development forever (generated once by ./deploy/bootstrap.sh).
 #
@@ -42,6 +52,10 @@ REPAIR_PG=0
 AI_DEMO=0
 BRANCH=""
 FORCE_BRANCH=0
+IMAGE=""
+FORCE_IMAGE=0
+SM_IMAGE=""
+SM_IMAGE_TAG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-pull)  SKIP_PULL=1 ;;
@@ -49,13 +63,20 @@ while [ $# -gt 0 ]; do
     --ai-demo)    AI_DEMO=1 ;;
     --repair-postgres-password) REPAIR_PG=1 ;;
     --force-branch) FORCE_BRANCH=1 ;;
+    --force-image) FORCE_IMAGE=1 ;;
     --branch)
       if [ $# -lt 2 ] || [ -z "$2" ]; then
         echo "--branch needs a value (branch or tag name — see header)"; exit 2
       fi
       case "$2" in -*) echo "--branch takes a branch/tag name, not an option"; exit 2 ;; esac
       BRANCH="$2"; shift ;;
-    -h|--help)    sed -n '2,20p' "$0"; exit 0 ;;
+    --image)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "--image needs a value (a tag like prod-<sha>, or a full reference user/repo:tag — see header)"; exit 2
+      fi
+      case "$2" in -*) echo "--image takes a tag or image reference, not an option"; exit 2 ;; esac
+      IMAGE="$2"; shift ;;
+    -h|--help)    sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown flag: $1 (see header)"; exit 2 ;;
   esac
   shift
@@ -65,10 +86,38 @@ say()  { printf '%s\n' "$*"; }
 run()  { if [ "$DRY" = 1 ]; then say "[dry-run] $*"; else "$@"; fi; }
 die()  { printf '\n✗ %s\n' "$*" >&2; exit 1; }
 
+# --branch and --image deploy from different sources (a git ref vs a registry
+# image); silently honouring one would hide that the other never ran:
+if [ -n "$IMAGE" ] && [ -n "$BRANCH" ]; then
+  echo "--image and --branch are mutually exclusive: --image deploys a prebuilt image (no git step), --branch checks out a ref and builds. Pick one."; exit 2
+fi
+
 # --force-branch exists only to relax the role guard; alone it would be a
 # silent no-op, which hides a mis-typed or forgotten --branch:
 [ "$FORCE_BRANCH" = 1 ] && [ -z "$BRANCH" ] && \
   say "⚠ --force-branch ignored (only meaningful with --branch)"
+[ "$FORCE_IMAGE" = 1 ] && [ -z "$IMAGE" ] && \
+  say "⚠ --force-image ignored (only meaningful with --image)"
+
+# --image value → SM_IMAGE (repo) + SM_IMAGE_TAG, the two variables the compose
+# file interpolates. A bare value is a tag on the default repo; a reference
+# splits at the last colon AFTER the last slash, so a registry host with a
+# port (reg.example:5000/repo:tag) keeps its port in the repo name. A tagged
+# repo without a tag defaults to docker's `latest`.
+if [ -n "$IMAGE" ]; then
+  if [[ "${IMAGE##*/}" == *:* ]]; then
+    SM_IMAGE="${IMAGE%:*}"
+    SM_IMAGE_TAG="${IMAGE##*:}"
+  elif [[ "$IMAGE" == */* ]]; then
+    SM_IMAGE="$IMAGE"
+    SM_IMAGE_TAG="latest"
+  else
+    SM_IMAGE="sleep-monitor"
+    SM_IMAGE_TAG="$IMAGE"
+  fi
+  [ -n "$SM_IMAGE" ] && [ -n "$SM_IMAGE_TAG" ] \
+    || { echo "--image value must be a tag or a repo:tag reference (got: $IMAGE)"; exit 2; }
+fi
 
 # DSN userinfo → raw bytes (URI %XX decode). The api's SQLAlchemy client
 # unquotes the DSN password, so every value tested or patched against the
@@ -168,8 +217,37 @@ branch_role_guard() {
   remove the file), or re-run with --force-branch for a one-shot override."
 }
 
+# ── deployment-role guard (--image × .deployment-role) ───────
+# Same file, same semantics as the branch guard above: absent/other value =
+# staging = unrestricted; only `production` restricts, refusing staging-*
+# image tags (prod-<sha> — including a prod-<old-sha> rollback — is the
+# production shape). Pure shell, no git refs, so it runs in dry-run too.
+image_role_guard() {
+  [ "$FORCE_IMAGE" = 1 ] && return 0
+  [ -f .deployment-role ] || return 0
+  local role
+  role="$(tr -d '[:space:]' < .deployment-role)"
+  [ "$role" = "production" ] || return 0
+  case "$SM_IMAGE_TAG" in
+    staging-*) ;;
+    *) return 0 ;;
+  esac
+  die "--image $SM_IMAGE:$SM_IMAGE_TAG refused: .deployment-role marks this server production —
+  production deploys prod-* images, or a prod-<old-sha> for rollback; staging-* images
+  belong on staging. Intending this anyway? edit .deployment-role in the repo root
+  to 'staging' (or remove the file), or re-run with --force-image for a one-shot
+  override."
+}
+
 # ── git step ─────────────────────────────────────────────────
-if [ "$SKIP_PULL" = 1 ]; then
+if [ -n "$IMAGE" ]; then
+  # --image deploys a prebuilt image: the working tree is irrelevant, so the
+  # git step is skipped entirely (the guard needs no refs and runs here so a
+  # refusal precedes any pull):
+  image_role_guard
+  say "── git: skipped (--image deploys the prebuilt $SM_IMAGE:$SM_IMAGE_TAG)"
+  [ "$SKIP_PULL" = 1 ] && say "⚠ --skip-pull ignored (--image already skips the git step)"
+elif [ "$SKIP_PULL" = 1 ]; then
   say "── git: skipped (--skip-pull)"
   [ -n "$BRANCH" ] && say "⚠ --branch $BRANCH ignored (--skip-pull skips the git step)"
 elif [ ! -d .git ]; then
@@ -216,9 +294,22 @@ else
 fi
 
 # ── build + start everything server-side ─────────────────────
-say "── compose up -d --build (image rebuild is cached: only changed layers)"
-run docker compose -f docker-compose.aws.yml --env-file .env.development \
-    "${PROFILE[@]}" up -d --build
+if [ -n "$IMAGE" ]; then
+  # Prebuilt deploy: the compose file interpolates SM_IMAGE/SM_IMAGE_TAG, so
+  # exporting here drives `pull` and `up` at the same reference; no --build —
+  # the image that passed CI is the one that runs. Everything verified below
+  # is the deployed artifact, byte-identical to the tested one.
+  export SM_IMAGE SM_IMAGE_TAG
+  say "── compose pull + up -d (prebuilt image $SM_IMAGE:$SM_IMAGE_TAG)"
+  run docker compose -f docker-compose.aws.yml --env-file .env.development \
+      "${PROFILE[@]}" pull
+  run docker compose -f docker-compose.aws.yml --env-file .env.development \
+      "${PROFILE[@]}" up -d
+else
+  say "── compose up -d --build (image rebuild is cached: only changed layers)"
+  run docker compose -f docker-compose.aws.yml --env-file .env.development \
+      "${PROFILE[@]}" up -d --build
+fi
 
 if [ "$DRY" = 1 ]; then
   pgcheck=""; [ "$MODE" = TEST ] && pgcheck=" + sleep-postgres healthy"

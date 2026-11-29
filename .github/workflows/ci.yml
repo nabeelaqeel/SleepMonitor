@@ -1,40 +1,57 @@
 # =============================================================
-# Sleep Monitor — CI
+# Sleep Monitor — CI/CD via Docker Hub (docs/design/ci-cd-docker-hub.md)
 #
-# Three independent jobs, all triggered on every push (all branches) and every
-# PR. Runs in parallel — fastest signal, no shared state:
+# Two halves, one file:
 #
-#   checks      pip resolution parity + ruff + compose interpolation
-#   docker      the one shared image builds (api/ingest/publisher/echo/ai-demo)
-#   unit-tests  DB-free python unit tests — tests/ (API smoke) + ai/tests +
-#               benchmark/tests (pre-existing suites, no DB or broker needed)
+# A. Correctness checks (every event): pip resolution parity + ruff +
+#    compose interpolation, the shared image build, and the DB-free unit
+#    test suites. NOT here (deliberate): postgres+mosquitto integration
+#    stack — DB-backed tests self-skip (tests/conftest.py).
 #
-# NOT here (deliberate): postgres+mosquitto integration stack, AWS deploy —
-# CI never touches the AWS server.
+# B. The deploy pipeline (the design doc's Flow):
+#      push staging ─► test → build+push :staging-<sha> + :staging
+#                    └► ssh staging: deploy-update.sh --image …:staging-<sha>
+#      PR staging→master ─► test (the required status check; builds are
+#                    push-only, so fork PRs never touch registry secrets)
+#      push master  ─► test → build+push :prod-<sha> + :prod (candidate
+#                    ONLY — no job ever deploys from a master push)
+#      push tag v*  ─► test → build+push :prod-<sha-of-tag> + :prod (a
+#                    tagged commit never built at merge is built here
+#                    first) └► ssh prod: deploy-update.sh --image …:prod-<sha>
 #
-# MD/docs-only pushes are skipped to keep the run list meaningful.
+# The image is code + demo CSV only: NO build args are passed (secrets stay
+# server-local in .env.development / mosquitto/passwd, per the design's
+# invariants — nothing in this workflow ever sees them). The broker is the
+# pinned eclipse-mosquitto:2.1.2-alpine from the compose file; this workflow
+# never touches mosquitto/.
+#
+# Owner-configured inputs (repo settings — see the design doc):
+#   vars.DOCKERHUB_REPO          image name, e.g. myuser/sleep-monitor
+#   secrets.DOCKERHUB_USERNAME   Docker Hub user
+#   secrets.DOCKERHUB_TOKEN      Docker Hub access token (push scope)
+#   secrets.STAGING_HOST / PROD_HOST   plain "user@host" strings
+#   secrets.DEPLOY_SSH_KEY       private key for that user on both servers
 # =============================================================
 
-name: CI
+name: ci
 
+# Every push to staging deploys (design decision 3), so push events carry no
+# paths-ignore; the PR trigger also carries none — `test` is the required
+# status check for merging to master and must ALWAYS report, including on a
+# docs-only diff (a skipped check would block the merge forever).
 on:
   push:
-    paths-ignore:
-      - "docs/**"
-      - "notes/**"
-      - "graphify-out/**"
-      - "**.md"
+    branches: [staging, master]
+    tags: ["v*"]
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "notes/**"
-      - "graphify-out/**"
-      - "**.md"
+    branches: [master]
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+# Per-ref group: two rapid pushes to the same ref must not race two deploys;
+# cancel-in-progress is safe on pushes — the newest sha wins the deploy.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -95,40 +112,15 @@ jobs:
           docker compose -f docker-compose.yml --env-file ci.env.development config --quiet
           docker compose -f docker-compose.aws.yml --env-file ci.env.development config --quiet
 
-  # ── 2. The ONE image every Python service shares builds ──
-  # Built from repo root exactly like the server does. Cache export via GHA
-  # (mode=max keeps every layer) — after the first run, unchanged
-  # requirements/ code layers are cache hits and this job drops to ~1-2 min.
-  # No push, no load: the image is built purely as a correctness check.
-  docker-image:
-    name: docker image builds
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        # No job here runs git (compose/docker/pip only) — do not leave the
-        # checkout token on disk for installation code to inherit
-        # (architecture-review hardening: credential persistence off).
-        with:
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: false
-          load: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # ── 3. DB-free unit tests ──
+  # ── 2. DB-free unit tests — the required status check for master ──
   # Plain TestClient without entering the context manager — the lifespan
   # handler (ensure_setup → Postgres) never runs. One `pytest` run collects
   # ALL suites: tests/ (API smoke), ai/tests, benchmark/tests — every one of
-  # them imports ok without postgres or mosquitto running.
+  # them imports ok without postgres or mosquitto running. Job id is the
+  # stable name `test` that branch protection requires.
   # JWT_SECRET is a valid fixed secret: CI only, never a deployment value.
-  unit-tests:
-    name: python unit tests (no DB)
+  test:
+    name: test
     runs-on: ubuntu-latest
     env:
       # 64-char hex, no "change_me" — passes api/config.py hardening
@@ -166,3 +158,135 @@ jobs:
       # __init__.py or a package install
       - name: Run all unit test suites
         run: python -m pytest -q
+
+  # ── 3. The ONE image every Python service shares builds ──
+  # Built from repo root exactly like the server does. Cache export via GHA
+  # (mode=max keeps every layer) — after the first run, unchanged
+  # requirements/ code layers are cache hits and this job drops to ~1-2 min.
+  # No push, no load: the image is built purely as a correctness check.
+  # Push events (staging/master/v*) are excluded — the real build+push happens
+  # in `build-push` below, so a sha is never built twice in one run.
+  docker-image:
+    name: docker image builds
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        # No job here runs git (compose/docker/pip only) — do not leave the
+        # checkout token on disk for installation code to inherit
+        # (architecture-review hardening: credential persistence off).
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── 4. Build + push to Docker Hub (push events only) ──
+  # PRs must not consume registry secrets (fork PRs cannot see them anyway),
+  # and the PR gate is the `test` job above. No build-args: the image carries
+  # code + the demo CSV only (design invariants); secrets are
+  # runtime-injected server-side. The GHA cache also feeds the PR-side
+  # correctness builds above and vice versa.
+  build-push:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy-tag: ${{ steps.tags.outputs.deploy-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The design's branch → tag mapping. rev-parse HEAD (not GITHUB_SHA)
+      # so an ANNOTATED tag v1.4 labels the image with the tagged COMMIT's
+      # sha, matching the design's "sha = the tagged commit" — checkout
+      # already resolved the tag to that commit.
+      - name: Derive image tags
+        id: tags
+        env:
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO }}
+        run: |
+          set -euo pipefail
+          [ -n "$DOCKERHUB_REPO" ] || {
+            echo "::error::repo variable vars.DOCKERHUB_REPO is not configured (e.g. myuser/sleep-monitor)"; exit 1;
+          }
+          short="$(git rev-parse --short=7 HEAD)"
+          case "$GITHUB_REF" in
+            refs/heads/staging) prefix="staging" ;;
+            refs/heads/master)  prefix="prod" ;;
+            refs/tags/v*)       prefix="prod" ;;
+            *) echo "::error::no image tag mapping for $GITHUB_REF"; exit 1 ;;
+          esac
+          {
+            echo "deploy-tag=$prefix-$short"
+            echo "tags<<IMAGE_TAGS"
+            echo "$DOCKERHUB_REPO:$prefix-$short"
+            echo "$DOCKERHUB_REPO:$prefix"
+            echo "IMAGE_TAGS"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.tags.outputs.tags }}
+
+  # ── 5a. Staging: auto-deploy every push (design decision 3) ──
+  # The one-liner is the CI seam deploy-update.sh documents; all verification
+  # (containers, broker proof, /auth/login) runs on the server unchanged.
+  deploy-staging:
+    needs: build-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    # deploy-update.sh waits out a cold start (60 s postgres + login window);
+    # a hard ceiling stops a hung ssh from parking a runner for hours.
+    timeout-minutes: 15
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+      - name: Deploy the prebuilt image to staging
+        env:
+          HOST: ${{ secrets.STAGING_HOST }}
+          IMAGE: ${{ vars.DOCKERHUB_REPO }}:${{ needs.build-push.outputs.deploy-tag }}
+        run: |
+          set -euo pipefail
+          ssh -o StrictHostKeyChecking=accept-new "$HOST" \
+            "cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image '$IMAGE'"
+
+  # ── 5b. Production: ONLY a pushed v* tag (design decision 4) ──
+  # A master merge is a push with ref refs/heads/master — it never matches the
+  # if: below, so a merge can never restart the prod broker mid-demo.
+  deploy-production:
+    needs: build-push
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+      - name: Deploy the prebuilt image to production
+        env:
+          HOST: ${{ secrets.PROD_HOST }}
+          IMAGE: ${{ vars.DOCKERHUB_REPO }}:${{ needs.build-push.outputs.deploy-tag }}
+        run: |
+          set -euo pipefail
+          ssh -o StrictHostKeyChecking=accept-new "$HOST" \
+            "cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image '$IMAGE'"
