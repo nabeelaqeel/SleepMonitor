@@ -35,6 +35,9 @@ x-python-common: &python-common
   build:
     context: .
     dockerfile: Dockerfile
+  # Local `up -d --build` tags the build with this name; the CI path exports
+  # SM_IMAGE/SM_IMAGE_TAG, runs `compose pull`, then `up -d` without --build.
+  image: ${SM_IMAGE:-sleep-monitor}:${SM_IMAGE_TAG:-local}
   restart: unless-stopped
   env_file: .env.development
   depends_on:
