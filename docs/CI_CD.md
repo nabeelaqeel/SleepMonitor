@@ -15,11 +15,11 @@ push staging ─► checks → test → build-push ─► deploy-staging (auto)
                           push :staging-<sha> + :staging
                           └► ssh staging: deploy-update.sh --image …:staging-<sha>
 
-PR staging→main ─► checks → test → docker-image   (build only, push: false)
+PR staging→master ─► checks → test → docker-image (build only, push: false)
                    test is the required status check; registry secrets untouched
 
-push main ─► checks → test → build-push          (candidate ONLY)
-              push :prod-<sha> + :prod — no deploy job matches refs/heads/main
+push master ─► checks → test → build-push         (candidate ONLY)
+              push :prod-<sha> + :prod — no deploy job matches refs/heads/master
 
 push tag v1.4 ─► checks → test → build-push ─► deploy-production
                   push :prod-<sha-of-tag> + :prod
@@ -31,7 +31,7 @@ push tag v1.4 ─► checks → test → build-push ─► deploy-production
   already exists.
 - `concurrency: ci-<ref>` with `cancel-in-progress` (ci.yml:55): two rapid
   pushes to the same ref cannot race two deploys; the newest sha wins.
-- A `main` merge is a push with ref `refs/heads/main` and never matches
+- A `master` merge is a push with ref `refs/heads/master` and never matches
   `deploy-production`'s `if:` (ci.yml:278) — a merge can never restart the
   prod broker mid-demo.
 
@@ -41,7 +41,7 @@ push tag v1.4 ─► checks → test → build-push ─► deploy-production
 |---|---|---|
 | `<repo>:staging-<sha7>` | immutable, per push | push to `staging` |
 | `<repo>:staging` | rolling | same push |
-| `<repo>:prod-<sha7>` | immutable, per merge/tag | push to `main` or tag `v*` |
+| `<repo>:prod-<sha7>` | immutable, per merge/tag | push to `master` or tag `v*` |
 | `<repo>:prod` | rolling | same push |
 
 - `<sha7>` is `git rev-parse --short=7 HEAD` (ci.yml:221), not `GITHUB_SHA`:
@@ -66,9 +66,10 @@ push tag v1.4 ─► checks → test → build-push ─► deploy-production
 | Secret `PROD_HOST` | plain `user@host` |
 | Secret `DEPLOY_SSH_KEY` | private key for that user; public half in both servers' `authorized_keys` |
 
-Branch protection: `main` requires a PR and the required status check `test`
+Branch protection: `master` requires a PR and the required status check `test`
 (the job id at ci.yml:122 — required because it always reports, even on a
-docs-only diff). `staging` is also protected — no direct pushes.
+docs-only diff). Protecting `staging` (no direct pushes) is optional — the
+owner currently pushes to `staging` directly, which is fine for the FYP flow.
 
 ## Server setup (one-time per box)
 

@@ -11,10 +11,10 @@
 # B. The deploy pipeline (the design doc's Flow):
 #      push staging ─► test → build+push :staging-<sha> + :staging
 #                    └► ssh staging: deploy-update.sh --image …:staging-<sha>
-#      PR staging→main ─► test (the required status check; builds are
+#      PR staging→master ─► test (the required status check; builds are
 #                    push-only, so fork PRs never touch registry secrets)
-#      push main    ─► test → build+push :prod-<sha> + :prod (candidate
-#                    ONLY — no job ever deploys from a main push)
+#      push master  ─► test → build+push :prod-<sha> + :prod (candidate
+#                    ONLY — no job ever deploys from a master push)
 #      push tag v*  ─► test → build+push :prod-<sha-of-tag> + :prod (a
 #                    tagged commit never built at merge is built here
 #                    first) └► ssh prod: deploy-update.sh --image …:prod-<sha>
@@ -37,14 +37,14 @@ name: ci
 
 # Every push to staging deploys (design decision 3), so push events carry no
 # paths-ignore; the PR trigger also carries none — `test` is the required
-# status check for merging to main and must ALWAYS report, including on a
+# status check for merging to master and must ALWAYS report, including on a
 # docs-only diff (a skipped check would block the merge forever).
 on:
   push:
-    branches: [staging, main]
+    branches: [staging, master]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [master]
   workflow_dispatch: {}
 
 permissions:
@@ -112,7 +112,7 @@ jobs:
           docker compose -f docker-compose.yml --env-file ci.env.development config --quiet
           docker compose -f docker-compose.aws.yml --env-file ci.env.development config --quiet
 
-  # ── 2. DB-free unit tests — the required status check for main ──
+  # ── 2. DB-free unit tests — the required status check for master ──
   # Plain TestClient without entering the context manager — the lifespan
   # handler (ensure_setup → Postgres) never runs. One `pytest` run collects
   # ALL suites: tests/ (API smoke), ai/tests, benchmark/tests — every one of
@@ -164,7 +164,7 @@ jobs:
   # (mode=max keeps every layer) — after the first run, unchanged
   # requirements/ code layers are cache hits and this job drops to ~1-2 min.
   # No push, no load: the image is built purely as a correctness check.
-  # Push events (staging/main/v*) are excluded — the real build+push happens
+  # Push events (staging/master/v*) are excluded — the real build+push happens
   # in `build-push` below, so a sha is never built twice in one run.
   docker-image:
     name: docker image builds
@@ -221,7 +221,7 @@ jobs:
           short="$(git rev-parse --short=7 HEAD)"
           case "$GITHUB_REF" in
             refs/heads/staging) prefix="staging" ;;
-            refs/heads/main)    prefix="prod" ;;
+            refs/heads/master)  prefix="prod" ;;
             refs/tags/v*)       prefix="prod" ;;
             *) echo "::error::no image tag mapping for $GITHUB_REF"; exit 1 ;;
           esac
@@ -271,7 +271,7 @@ jobs:
             "cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image '$IMAGE'"
 
   # ── 5b. Production: ONLY a pushed v* tag (design decision 4) ──
-  # A main merge is a push with ref refs/heads/main — it never matches the
+  # A master merge is a push with ref refs/heads/master — it never matches the
   # if: below, so a merge can never restart the prod broker mid-demo.
   deploy-production:
     needs: build-push

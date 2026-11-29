@@ -8,14 +8,16 @@ task breakdown.
 1. **Registry: Docker Hub, public image** (`nabeelaqeel/sleepmonitor`).
    GitHub repo is public; the image carries only code + the demo CSV
    (secrets are runtime-injected), so public is consistent and free.
-2. **Branch model: long-lived `staging` + protected `main`.**
-   Day-to-day work lands on `staging`. `main` moves only via PR, with the CI
-   test job required to pass before merge (GitHub branch protection,
-   "require status checks").
+2. **Branch model: long-lived `staging` + protected ~~`main`~~ `master`.**
+   Amended 2026-11-30 (owner): the integration branch is the existing `master`,
+   not `main` — no new branch, no default-branch rename. Day-to-day work lands
+   on `staging`; `master` moves only via PR with the CI `test` check required
+   before merge (GitHub branch protection, "require status checks").
 3. **Staging deploys automatically on every push to `staging`.**
 4. **Production deploys only on a pushed version tag** (`v*`): merging to
-   main builds and pushes a candidate image but does NOT touch prod;
-   `git push origin v1.4` ships it. Auto-deploy-on-main was considered and
+   main (now `master`, see Decisions §2) builds and pushes a candidate image
+   but does NOT touch prod; `git push origin v1.4` ships it.
+   Auto-deploy-on-main was considered and
    rejected for demo safety (a merge must never restart the broker mid-demo).
 5. **Servers: one EC2 + one generic Ubuntu 24 cloud box** — both plain
    Ubuntu + Docker + SSH. GitHub-hosted runners deploy over SSH (key-only
@@ -32,7 +34,7 @@ task breakdown.
 push staging ─► Actions: pytest → build → push :staging-<sha>
               └► ssh staging: deploy-update.sh --image staging-<sha>   (auto)
 
-PR staging→main (tests must pass to merge) ─► build → push :prod-<sha>
+PR staging→master (tests must pass to merge) ─► build → push :prod-<sha>
                                             (candidate only; prod untouched)
 
 git push tag v1.4 ─► Actions: ssh prod: deploy-update.sh --image prod-<sha>
@@ -49,7 +51,7 @@ built, the tag workflow builds it first, then deploys.
 ## Image tags
 
 - `nabeelaqeel/sleepmonitor:staging-<sha>` (immutable, per push) + `:staging` (rolling)
-- `nabeelaqeel/sleepmonitor:prod-<sha>` (immutable, per merge to main) + `:prod` (rolling)
+- `nabeelaqeel/sleepmonitor:prod-<sha>` (immutable, per merge to `master`) + `:prod` (rolling)
 - Anonymous pulls suffice on both servers (public image; a couple of pulls per
    day is far below Docker Hub per-IP rate limits). CI pushes with a Docker
    Hub access token stored as an Actions secret.
