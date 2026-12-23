@@ -38,7 +38,7 @@ def test_register_success_mirrors_login_shape(pg):
     r = register(email, "correct-horse-42", "patient")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"user", "token"}
+    assert set(body) == {"user", "token", "mqtt"}
     assert set(body["user"]) == {"id", "email", "name", "role"}
     assert body["user"]["email"] == email  # create_user stores lowercase
     assert body["user"]["role"] == "patient"

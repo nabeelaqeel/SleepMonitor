@@ -19,7 +19,7 @@ CLI:
     # print the analysis only — nothing is sent anywhere
     .venv-dev/bin/python -m ai.demo --scenario apnea
 
-    # host one-shot publish to sleep/recommendation
+    # host one-shot publish to patient/<patient_uuid>/recommendation
     .venv-dev/bin/python -m ai.demo --scenario apnea --publish \
         --patient-id <app-user-patientId>
 
@@ -45,15 +45,13 @@ import signal
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from dotenv import load_dotenv
 
-from .mqtt import publish
+from .mqtt import publish, recommendation_topic
 from .nightly_adapter import get_recommendation
 from .recommend import recommendation_payload
-
-DEFAULT_TOPIC = "sleep/recommendation"
 
 EPOCH_SECONDS = 30          # matches ai/config/phase2.yaml features.epoch_seconds
 DEFAULT_EPOCHS = 960        # 8 h night = 960 * 30 s
@@ -66,8 +64,10 @@ SCENARIO_SEEDS = {"healthy": 11, "monitor": 22, "apnea": 33}
 class _ScenarioProfile:
     """Episode cadence + physiologic baselines for one scenario."""
 
-    __slots__ = ("name", "episode_every", "episode_max_epochs", "drop_min",
-                 "desat_floor", "spo2_range", "hr_range", "hrv_range")
+    __slots__ = (
+        "desat_floor", "drop_min", "episode_every", "episode_max_epochs",
+        "hr_range", "hrv_range", "name", "spo2_range",
+    )
 
     def __init__(self, name: str):
         """Fill in episode cadence and physiologic ranges for the requested scenario name."""
@@ -109,7 +109,7 @@ def synth_night(scenario: str, *, epochs: int = DEFAULT_EPOCHS,
     profile.name = scenario
     rng = random.Random(base_seed + SCENARIO_SEEDS.get(scenario, 0))
 
-    start = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = datetime.now(UTC).replace(second=0, microsecond=0)
     start -= timedelta(seconds=(start.minute % 2) * EPOCH_SECONDS)
 
     def wiggle(value, lo, hi, step):
@@ -245,7 +245,8 @@ def main() -> int:
         help="seconds between publishes in --publish-loop mode (60)")
     parser.add_argument("--retain", action="store_true",
         help="publish with MQTT retain so the app shows the band on connect")
-    parser.add_argument("--topic", default=DEFAULT_TOPIC)
+    parser.add_argument("--topic", default=None,
+        help="MQTT topic override (default: patient/<patient_id>/recommendation)")
     parser.add_argument("--host", default=None,
         help="MQTT broker host override (default: MQTT_HOST env, "
              "'broker' inside compose / localhost on this machine)")
@@ -256,6 +257,7 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42, metavar="N",
         help="base random seed (42); each scenario unpacks its own seed")
     args = parser.parse_args()
+    topic = recommendation_topic(args.patient_id, args.topic)
 
     run_state = {"stop": False}
 
@@ -284,21 +286,21 @@ def main() -> int:
                 session_id=str(uuid.uuid4()),
                 patient_id=args.patient_id or None,
             )
-        except Exception as e:  # model missing / config mis-load etc
+        except Exception as e:  # noqa: BLE001 — report any model/config failure per scenario
             print(f"[ai-demo] scenario={scenario} FAILED: {e}", file=sys.stderr)
             return None
 
     def emit(payload: dict) -> None:
         """Log a timestamped verdict line (+ the JSON payload) and publish to MQTT in publish modes, with host/topic/retain from args and env."""
-        now = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+        now = datetime.now(UTC).strftime("%H:%M:%SZ")
         line = (f"[ai-demo] {now} scenario={payload['demoScenario']:<7} "
                 f"{describe(payload)}")
         if args.publish or args.publish_loop:
             host = args.host or os.getenv("MQTT_HOST", "localhost")
             port = args.port or int(os.getenv("MQTT_PORT", "1883"))
-            publish(args.topic, payload, qos=1, retain=args.retain,
+            publish(topic, payload, qos=1, retain=args.retain,
                     host=host, port=port)
-            line += f"  → {args.topic} @ {host}:{port} (retain={bool(args.retain)})"
+            line += f"  → {topic} @ {host}:{port} (retain={bool(args.retain)})"
         else:
             line += "  → printed only (add --publish to send)"
         print(line, flush=True)
@@ -307,7 +309,7 @@ def main() -> int:
     scenarios = SCENARIOS if args.scenario == "rotate" else (args.scenario,)
 
     if args.publish_loop:
-        print(f"[ai-demo] loop: publish every {args.interval}s to {args.topic} "
+        print(f"[ai-demo] loop: publish every {args.interval}s to {topic} "
               f"(retain={bool(args.retain)}, patientId={args.patient_id!r}, "
               f"scenario={args.scenario})", flush=True)
         cycle = itertools.cycle(scenarios)

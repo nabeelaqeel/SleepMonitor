@@ -98,11 +98,33 @@ class RowLogTests(unittest.TestCase):
     def test_row_log_regex_extracts_fields(self):
         """The regex must match the publisher's real log line shape."""
         line = ("2026-11-20T22:15:03 [INFO] publisher — "
-                "Row   12 seq=11 → sleep/normal     spo2=97.2 hr=58.0 (QoS 0)")
+                "Row   12 seq=11 → patient/patient-soak-001/sleep/normal     "
+                "spo2=97.2 hr=58.0 (QoS 0)")
         m = soak.ROW_LOG_RE.search(line)
         self.assertIsNotNone(m)
         self.assertEqual(m.groups(),
-                         ("12", "11", "sleep/normal", "97.2", "58.0", "0"))
+                         ("12", "11", "patient/patient-soak-001/sleep/normal",
+                          "97.2", "58.0", "0"))
+
+    def test_parse_topic_extracts_patient_kind_leaf(self):
+        self.assertEqual(soak.parse_topic("patient/patient-soak-001/sleep/critical"),
+                         ("patient-soak-001", "sleep", "critical"))
+        self.assertEqual(soak.parse_topic("patient/p-abc/session/start"),
+                         ("p-abc", "session", "start"))
+        self.assertIsNone(soak.parse_topic("bench/uniform"))
+        self.assertIsNone(soak.parse_topic("sleep/normal"))
+
+    def test_handle_line_parses_namespaced_fields(self):
+        h = make_harness()
+        with tempfile.TemporaryDirectory() as tmp:
+            h.stdout_log = Path(tmp) / "publisher_stdout.log"
+            h._handle_line(
+                "2026-11-20T22:15:03 [INFO] publisher — "
+                "Row   12 seq=11 → patient/patient-soak-001/sleep/critical "
+                "spo2=89.0 hr=58.0 (QoS 2)")
+        self.assertEqual(h.published_rows[0][3:6],
+                         ("patient-soak-001", "critical",
+                          "patient/patient-soak-001/sleep/critical"))
 
     def test_identity_line_sets_own_session(self):
         """The child's identity log line is the authoritative session attribution."""
@@ -121,7 +143,8 @@ class RowLogTests(unittest.TestCase):
         """A session/start racing the identity line is parked, then claimed by the child."""
         h = make_harness()
         own = "0b1e2f3a-4b5c-4d6e-8f90-1a2b3c4d5e6f"
-        h._on_session_payload("session/start", {"sessionId": own, "event": "start"})
+        h._on_session_payload(f"patient/{h.patient_id}/session/start",
+                              {"sessionId": own, "event": "start"})
         self.assertIsNone(h.session_start)
         self.assertEqual(h.fatal_exceptions, 0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,26 +182,54 @@ class SessionAttributionTests(unittest.TestCase):
     def setUp(self):
         self.h = make_harness()
         self.h.my_session_id = "own-session-id"
+        self.prefix = f"patient/{self.h.patient_id}"
+
+    def test_subscriber_filters_namespaced_topics(self):
+        h = make_harness()
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            def subscribe(self, topics):
+                self.calls.append(topics)
+
+        client = FakeClient()
+        h._sub_on_connect(client, None, None, SimpleNamespace(is_failure=False))
+        self.assertTrue(h.sub_ready.is_set())
+        self.assertEqual(client.calls,
+                         [[("patient/+/sleep/#", 1), ("patient/+/session/#", 1)]])
 
     def test_own_last_will_is_fatal(self):
         self.h._on_session_payload(
-            "session/end", {"sessionId": "own-session-id",
-                            "reason": "publisher disconnected unexpectedly"})
+            f"{self.prefix}/session/end",
+            {"sessionId": "own-session-id",
+             "reason": "publisher disconnected unexpectedly"})
         self.assertEqual(self.h.fatal_exceptions, 1)
         self.assertIsNotNone(self.h.session_end)
 
     def test_own_clean_end_is_not_fatal(self):
         self.h._on_session_payload(
-            "session/end", {"sessionId": "own-session-id", "reason": "clean shutdown",
-                            "totalReadings": 526})
+            f"{self.prefix}/session/end",
+            {"sessionId": "own-session-id", "reason": "clean shutdown",
+             "totalReadings": 526})
         self.assertEqual(self.h.fatal_exceptions, 0)
         self.assertEqual(self.h.session_end.get("totalReadings"), 526)
+
+    def test_namespaced_session_topic_routes_to_session_handler(self):
+        self.h._sub_on_message(None, None, fake_msg(
+            f"{self.prefix}/session/end",
+            {"sessionId": "own-session-id", "reason": "clean shutdown",
+             "totalReadings": 526}))
+        self.assertIsNotNone(self.h.session_end)
+        self.assertEqual(self.h.fatal_exceptions, 0)
 
     def test_foreign_last_will_is_not_fatal(self):
         """A parallel publisher's eviction Will must not fail this soak run."""
         self.h._on_session_payload(
-            "session/end", {"sessionId": "foreign-session-id",
-                            "reason": "publisher disconnected unexpectedly"})
+            f"{self.prefix}/session/end",
+            {"sessionId": "foreign-session-id",
+             "reason": "publisher disconnected unexpectedly"})
         self.assertEqual(self.h.fatal_exceptions, 0)
         self.assertIsNone(self.h.session_end)
         self.assertIn("foreign-session-id", self.h.foreign_session_ids)
@@ -187,25 +238,38 @@ class SessionAttributionTests(unittest.TestCase):
         """Before the identity line is parsed, a session/end cannot fail the run."""
         self.h.my_session_id = None
         self.h._on_session_payload(
-            "session/end", {"sessionId": "maybe-own", "reason": "publisher disconnected unexpectedly"})
+            f"{self.prefix}/session/end",
+            {"sessionId": "maybe-own", "reason": "publisher disconnected unexpectedly"})
         self.assertEqual(self.h.fatal_exceptions, 0)
 
     def test_foreign_row_traffic_recorded_not_fatal(self):
         self.h._sub_on_message(None, None,
-                               fake_msg("sleep/normal", {"sessionId": "foreign", "seq": 1}))
+                               fake_msg(f"{self.prefix}/sleep/normal",
+                                        {"sessionId": "foreign", "seq": 1}))
         self.assertEqual(len(self.h.acked_seqs), 1)
         self.assertEqual(self.h.fatal_exceptions, 0)
         self.assertIn("foreign", self.h.foreign_session_ids)
 
+    def test_received_row_parses_patient_and_tier_from_topic(self):
+        self.h._sub_on_message(None, None, fake_msg(
+            f"{self.prefix}/sleep/critical",
+            {"sessionId": "own-session-id", "seq": 0, "qos": 2}))
+        row = self.h.received_rows[0]
+        self.assertEqual(row[1], self.h.patient_id)
+        self.assertEqual(row[4:7], (f"{self.prefix}/sleep/critical", "critical", 2))
+
     def test_ack_dedup_keys_on_session_and_seq(self):
         """Two publishers both emit seq 1 — only same-session repeats are duplicates."""
         self.h._sub_on_message(None, None,
-                               fake_msg("sleep/normal", {"sessionId": "own-session-id", "seq": 1}))
+                               fake_msg(f"{self.prefix}/sleep/normal",
+                                        {"sessionId": "own-session-id", "seq": 1}))
         self.h._sub_on_message(None, None,
-                               fake_msg("sleep/normal", {"sessionId": "foreign", "seq": 1}))
+                               fake_msg(f"{self.prefix}/sleep/normal",
+                                        {"sessionId": "foreign", "seq": 1}))
         self.assertEqual(self.h.duplicate_acked, 0)
         self.h._sub_on_message(None, None,
-                               fake_msg("sleep/normal", {"sessionId": "own-session-id", "seq": 1}))
+                               fake_msg(f"{self.prefix}/sleep/normal",
+                                        {"sessionId": "own-session-id", "seq": 1}))
         self.assertEqual(self.h.duplicate_acked, 1)
 
 

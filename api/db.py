@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 import secrets
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, date
 
 import psycopg2
 
@@ -122,6 +122,22 @@ def ensure_setup(hash_password) -> None:
                 patient_id   UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
                 display_name VARCHAR(100),
                 created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS garmin_keys (
+                patient_id        UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                api_key_enc       BYTEA NOT NULL,
+                key_last4         VARCHAR(4),
+                expires_on        DATE,
+                status            VARCHAR(16) NOT NULL DEFAULT 'active'
+                                  CHECK (status IN ('active', 'invalid')),
+                updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_fetch_at     TIMESTAMPTZ,
+                last_fetch_night  DATE,
+                last_fetch_status VARCHAR(120)
             )
             """
         )
@@ -464,6 +480,107 @@ def list_devices(patient_id: str) -> list[dict]:
         )
         rows = cur.fetchall()
     return [dict(zip(_DEVICE_COLS, row)) for row in rows]
+
+
+def upsert_garmin_key(
+    patient_id: str,
+    api_key_enc: bytes,
+    key_last4: str,
+    expires_on: date | None,
+) -> dict:
+    """Store a patient's encrypted Garmin API key and reset fetch status.
+
+    Re-saving a key flips status back to active and clears any stale
+    last_fetch_status; the plaintext key never reaches the DB layer.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO garmin_keys
+                (patient_id, api_key_enc, key_last4, expires_on,
+                 status, updated_at, last_fetch_status)
+            VALUES (%s, %s, %s, %s, 'active', NOW(), NULL)
+            ON CONFLICT (patient_id) DO UPDATE
+            SET api_key_enc = EXCLUDED.api_key_enc,
+                key_last4 = EXCLUDED.key_last4,
+                expires_on = EXCLUDED.expires_on,
+                status = 'active',
+                updated_at = NOW(),
+                last_fetch_status = NULL
+            RETURNING key_last4, expires_on, updated_at
+            """,
+            (patient_id, psycopg2.Binary(api_key_enc), key_last4, expires_on),
+        )
+        key_last4_out, expires_on_out, updated_at = cur.fetchone()
+    return {
+        "key_last4": key_last4_out,
+        "expires_on": expires_on_out.isoformat() if expires_on_out else None,
+        "updated_at": updated_at.astimezone(UTC).isoformat(),
+    }
+
+
+def get_garmin_key_status(patient_id: str) -> dict:
+    """Display status for a patient's Garmin key; nulls when no row exists.
+
+    Deliberately never selects api_key_enc — responses only ever carry the
+    last-4 hint and fetch metadata.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT key_last4, expires_on, updated_at,
+                   last_fetch_at, last_fetch_night, last_fetch_status
+            FROM garmin_keys
+            WHERE patient_id = %s
+            """,
+            (patient_id,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return {
+            "configured": False,
+            "key_last4": None,
+            "expires_on": None,
+            "updated_at": None,
+            "last_fetch_at": None,
+            "last_fetch_night": None,
+            "last_fetch_status": None,
+        }
+    (key_last4, expires_on, updated_at,
+     last_fetch_at, last_fetch_night, last_fetch_status) = row
+    return {
+        "configured": True,
+        "key_last4": key_last4,
+        "expires_on": expires_on.isoformat() if expires_on else None,
+        "updated_at": updated_at.astimezone(UTC).isoformat(),
+        "last_fetch_at": (
+            last_fetch_at.astimezone(UTC).isoformat() if last_fetch_at else None
+        ),
+        "last_fetch_night": (
+            last_fetch_night.isoformat() if last_fetch_night else None
+        ),
+        "last_fetch_status": last_fetch_status,
+    }
+
+
+def delete_garmin_key(patient_id: str) -> None:
+    """Delete a patient's Garmin key row; a missing row is a no-op."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM garmin_keys WHERE patient_id = %s",
+            (patient_id,),
+        )
+
+
+def get_garmin_key_encrypted(patient_id: str) -> bytes | None:
+    """Return the Fernet token for the job; None when no key is stored."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT api_key_enc FROM garmin_keys WHERE patient_id = %s",
+            (patient_id,),
+        )
+        row = cur.fetchone()
+    return bytes(row[0]) if row is not None else None
 
 
 # PatientDetailScreen maps over medicalHistory as {id, date, type, note,

@@ -65,9 +65,9 @@ docker compose -f docker-compose.aws.yml --env-file .env.development up -d
 ```
 
 While demo mode is ON, the sleep-ai-demo service publishes (retained) to
-`sleep/recommendation` every `AI_DEMO_INTERVAL` seconds with
-`AI_DEMO_PATIENT_ID` as the payload's patientId — so the app account you log
-into with that patientId shows the band on the Home screen. Drops of ~0.1
+`patient/<AI_DEMO_PATIENT_ID>/recommendation` every `AI_DEMO_INTERVAL` seconds
+with `AI_DEMO_PATIENT_ID` as the payload's patientId — so the app account you
+log into with that patientId shows the band on the Home screen. Drops of ~0.1
 probability aside, the bands match the model's real behaviour for the staged
 night.
 
@@ -100,7 +100,7 @@ Optionally publish the result to the broker:
 .venv-dev/bin/python -m ai.recommend --session-id <session-id> --publish
 ```
 
-The message is delivered on `sleep/recommendation` with:
+The message is delivered on `patient/<patient_uuid>/recommendation` with:
 
 - QoS 1
 - retain false by default

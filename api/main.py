@@ -13,11 +13,15 @@ Endpoints:
     GET  /auth/pairing-code   → the doctor's pairing code | 401 | 403
     POST /auth/link-doctor    → patient attaches to a doctor | 401 | 403 | 404 | 422
     GET  /auth/my-doctor      → the caller's linked doctor (or null) | 401
+    GET  /auth/mqtt-credentials → caller's derived MQTT creds (or null) | 401
     PATCH /auth/me            → rename self (name only) | 401 | 422
     POST /devices/bind        → patient binds a device (registry) | 401 | 403 | 409 | 422
     GET  /devices             → the patient's bound devices | 401 | 403
     GET  /patients            → the doctor's roster (linked patients + data snapshot) | 401 | 403
     GET  /alerts              → the doctor's alert history | 401 | 403
+    PUT  /garmin/key          → patient saves encrypted Garmin API key | 401 | 403 | 422 | 503
+    GET  /garmin/status       → patient Garmin key/fetch status (no key) | 401 | 403 | 503
+    DELETE /garmin/key        → patient deletes Garmin key (idempotent) | 401 | 403 | 503
     GET  /auth/verify         → Bearer-token claims echo  |  401
     GET  /admin/users         → every account (admin) | 401 | 403
     POST /admin/users         → provision any role (admin) | 401 | 403 | 409 | 422
@@ -42,9 +46,11 @@ import os
 import socket
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
+from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
@@ -55,9 +61,11 @@ from api.db import (
     bind_device,
     create_user,
     db_health,
+    delete_garmin_key,
     ensure_setup,
     find_user_by_pairing_code,
     get_doctor_of_patient,
+    get_garmin_key_status,
     get_or_create_pairing_code,
     get_user_by_email,
     get_user_by_id,
@@ -69,12 +77,14 @@ from api.db import (
     list_users,
     update_user_name,
     update_user_password,
+    upsert_garmin_key,
 )
 from api.google_auth import (
     GoogleTokenError,
     GoogleUnavailableError,
     verify_google_token,
 )
+from api.mqtt_auth import credentials_for_user
 from api.security import (
     create_token,
     decode_token,
@@ -168,6 +178,11 @@ class AdminResetPasswordRequest(BaseModel):
     password: str = Field(min_length=8)
 
 
+class GarminKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+    expires_on: date | None = None
+
+
 def _safe_user(user: dict) -> dict:
     """Exactly the four non-sensitive fields — password_hash never leaves the server."""
     return {
@@ -179,15 +194,20 @@ def _safe_user(user: dict) -> dict:
 
 
 def _session_response(user: dict) -> dict:
-    """The {user, token} body shared by login, register and Google sign-in.
+    """The {user, token, mqtt} body shared by login, register and Google sign-in.
 
     Exactly the four non-sensitive fields — password_hash never leaves the
-    server, and the JWT carries the role straight from the users row.
+    server, and the JWT carries the role straight from the users row. mqtt is
+    the caller's own derived broker credential, or null when MQTT_AUTH_SECRET
+    is unset (anonymous local dev), so the response shape is stable.
     """
     safe_user = _safe_user(user)
     return {
         "user": safe_user,
         "token": create_token(safe_user["id"], safe_user["role"]),
+        "mqtt": credentials_for_user(
+            safe_user["role"], safe_user["id"], config.MQTT_AUTH_SECRET
+        ),
     }
 
 
@@ -232,6 +252,26 @@ def _require_admin(authorization: str) -> dict:
     if claims.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin role required")
     return claims
+
+
+def _garmin_fernet() -> Fernet:
+    """Fernet built from GARMIN_KEY_ENC_KEY; 503 when storage is unconfigured.
+
+    A malformed key is treated the same as unset rather than 500-ing every
+    request; the error log never includes the key value.
+    """
+    key = config.GARMIN_KEY_ENC_KEY
+    if not key:
+        raise HTTPException(
+            status_code=503, detail="Garmin key storage not configured"
+        )
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError):
+        log.error("GARMIN_KEY_ENC_KEY is not a valid Fernet key; /garmin/* disabled")
+        raise HTTPException(
+            status_code=503, detail="Garmin key storage not configured"
+        ) from None
 
 
 def _broker_probe() -> dict:
@@ -399,6 +439,26 @@ def my_doctor(authorization: str = Header(default="")):
     return {"doctor": _doctor_summary(doctor) if doctor else None}
 
 
+@app.get("/auth/mqtt-credentials")
+def mqtt_credentials(authorization: str = Header(default="")):
+    """Derive the caller's broker credential from JWT claims (any role).
+
+    Used by the app on session restore and after secret rotation; returns
+    {"mqtt": null} when MQTT_AUTH_SECRET is unset (anonymous local dev).
+    """
+    claims = require_bearer(authorization)
+    try:
+        creds = credentials_for_user(
+            claims.get("role") or "",
+            str(claims.get("sub") or ""),
+            config.MQTT_AUTH_SECRET,
+        )
+    except ValueError:
+        # Token lacks a usable role/sub — treat like any invalid token.
+        raise HTTPException(status_code=401, detail="Invalid or expired token") from None
+    return {"mqtt": creds}
+
+
 @app.patch("/auth/me")
 def update_my_name(req: UpdateNameRequest, authorization: str = Header(default="")):
     """Rename the caller; id, email and role are immutable through this path.
@@ -467,6 +527,53 @@ def alerts_history(authorization: str = Header(default="")):
             detail="Only doctors list their patients' alerts",
         )
     return {"alerts": list_doctor_alerts(str(claims["sub"]))}
+
+
+@app.put("/garmin/key")
+def save_garmin_key(req: GarminKeyRequest, authorization: str = Header(default="")):
+    """Store the calling patient's Garmin API key encrypted at rest.
+
+    The plaintext key exists only inside this request; only key_last4 and the
+    optional expiry are kept for display, and stale fetch status is cleared.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients manage Garmin keys")
+    fernet = _garmin_fernet()
+    api_key = req.api_key
+    row = upsert_garmin_key(
+        str(claims["sub"]),
+        fernet.encrypt(api_key.encode()),
+        api_key[-4:],
+        req.expires_on,
+    )
+    return {
+        "configured": True,
+        "key_last4": row["key_last4"],
+        "expires_on": row["expires_on"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/garmin/status")
+def garmin_status(authorization: str = Header(default="")):
+    """The calling patient's Garmin key status and last fetch outcome."""
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients view Garmin key status")
+    _garmin_fernet()
+    return get_garmin_key_status(str(claims["sub"]))
+
+
+@app.delete("/garmin/key")
+def remove_garmin_key(authorization: str = Header(default="")):
+    """Delete the calling patient's stored Garmin key (idempotent)."""
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients manage Garmin keys")
+    _garmin_fernet()
+    delete_garmin_key(str(claims["sub"]))
+    return {"configured": False}
 
 
 @app.get("/auth/verify")

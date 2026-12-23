@@ -11,18 +11,15 @@ the trained model and optionally publishes the non-diagnostic guidance band.
 from __future__ import annotations
 
 import argparse
-import math
-import os
-from datetime import datetime, timezone
 import json
+import math
+from datetime import UTC, datetime
 
 import pandas as pd
 
-from .mqtt import publish
+from .mqtt import publish, recommendation_topic
 from .nightly_adapter import get_recommendation
 from .session_loader import latest_session_for_patient, session_readings
-
-DEFAULT_TOPIC = "sleep/recommendation"
 
 
 def _json_safe(value):
@@ -73,7 +70,7 @@ def _readings_window(readings: list[dict]) -> dict | None:
 
 
 def recommendation_payload(result: dict) -> dict:
-    """Shape the message the app will consume on sleep/recommendation.
+    """Shape the message the app will consume on patient/<patient_uuid>/recommendation.
 
     Beyond the band itself the payload carries everything the app's nightly
     "Sleep Pattern Report" export needs (nightly features + per-channel
@@ -92,21 +89,21 @@ def recommendation_payload(result: dict) -> dict:
         "modelVersion": result.get("model_version"),
         "trainedOn": result.get("trained_on"),
         "disclaimer": result.get("disclaimer"),
-        "computedAt": datetime.now(timezone.utc).isoformat(),
+        "computedAt": datetime.now(UTC).isoformat(),
     }
 
 
 def main() -> int:
     """CLI entry: build the payload for the requested session (or the patient's
-    latest), print it, and publish to sleep/recommendation when --publish."""
+    latest), print it, and publish to patient/<patient_uuid>/recommendation when --publish."""
     parser = argparse.ArgumentParser(description="Post-night AI recommendation")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--session-id", help="UUID of a specific session")
     group.add_argument("--patient-id", help="UUID of the patient; uses that patient's latest session")
     parser.add_argument("--publish", action="store_true",
-                        help="publish the result to sleep/recommendation")
-    parser.add_argument("--topic", default=DEFAULT_TOPIC,
-                        help="MQTT topic to publish to")
+                        help="publish the result to patient/<patient_uuid>/recommendation")
+    parser.add_argument("--topic", default=None,
+                        help="MQTT topic override (default: patient/<patient_uuid>/recommendation)")
     parser.add_argument("--qos", type=int, default=1, choices=[0, 1, 2],
                         help="MQTT QoS (1 by default)")
     parser.add_argument("--retain", action="store_true",
@@ -117,20 +114,22 @@ def main() -> int:
 
     readings = session_readings(session_id)
     if not readings:
-        print("No readings found for session %s" % session_id, file=__import__("sys").stderr)
+        print(f"No readings found for session {session_id}", file=__import__("sys").stderr)
         return 1
 
+    patient_id = args.patient_id or readings[0].get("patient_id")
     result = get_recommendation(
         readings,
         session_id=session_id,
-        patient_id=readings[0].get("patient_id"),
+        patient_id=patient_id,
     )
     result["window"] = _readings_window(readings)
     payload = recommendation_payload(result)
     if args.publish:
-        publish(args.topic, payload, qos=args.qos, retain=args.retain)
+        topic = recommendation_topic(patient_id, args.topic)
+        publish(topic, payload, qos=args.qos, retain=args.retain)
         print(json.dumps({
-            "topic": args.topic,
+            "topic": topic,
             "qos": args.qos,
             "retain": args.retain,
             "payload": payload,

@@ -58,7 +58,7 @@ The measuring subscriber always connects with its own client ID
 (`bench-sub-<run_id>`) and subscribes to `bench/#` at **QoS 2** in every
 experiment. The subscription requests the maximum; it does not upgrade the QoS
 that the publisher chose. All benchmark topics are under `bench/`, so the app
-and the ingest worker (which subscribe to `sleep/#` and `session/#`) never
+and the ingest worker (which subscribe to `patient/#` topics) never
 record benchmark traffic.
 
 Tier assignment is done with the shared rules module

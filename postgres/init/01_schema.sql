@@ -137,6 +137,23 @@ CREATE TABLE session_stats (
     computed_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- ── Per-patient Garmin Personal API keys ──────────────────────
+-- Additive pilot scope: one row per patient, key encrypted with Fernet
+-- (GARMIN_KEY_ENC_KEY). The API only returns key_last4 + status fields,
+-- never the key; the nightly job records fetch outcomes here.
+CREATE TABLE IF NOT EXISTS garmin_keys (
+    patient_id        UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    api_key_enc       BYTEA NOT NULL,                 -- Fernet token of the Personal API key
+    key_last4         VARCHAR(4),                     -- display hint only, never the key
+    expires_on        DATE,                           -- optional patient-supplied expiry
+    status            VARCHAR(16) NOT NULL DEFAULT 'active'
+                      CHECK (status IN ('active', 'invalid')),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_fetch_at     TIMESTAMPTZ,
+    last_fetch_night  DATE,
+    last_fetch_status VARCHAR(120)                    -- bounded code, e.g. ok | no_data | auth_failed
+);
+
 -- ── Seed data for local development ───────────────────────────
 -- Matches the mock credentials in auth/mockAuth.js.
 -- Remove before production.

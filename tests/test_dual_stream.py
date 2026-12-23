@@ -11,8 +11,9 @@ contract:
   * provisioning the second patient (register or admin create) + bind
     each patient's device + link-doctor with the pairing code, so
     GET /patients lists both patients with their own devices;
-  * unbound devices fall back to the seeded demo patient with a single
-    warning, while bound second-patient devices are never mis-attributed.
+  * the topic patient UUID is authoritative: unbound devices keep the
+    topic patient with a single warning (no seeded fallback), while bound
+    second-patient devices both match and attribute correctly.
 """
 
 from __future__ import annotations
@@ -141,8 +142,9 @@ def bind(headers: dict, device_id: str, display_name: str) -> dict:
 
 def emit_session_start(session_id: str, device_id: str, patient_id: str,
                        started_at_ms: int) -> None:
+    topic = f"patient/{patient_id}/session/start"
     w.on_message(None, None, Msg(
-        "session/start",
+        topic,
         json.dumps({
             "sessionId": session_id, "event": "start", "patientId": patient_id,
             "deviceId": device_id, "startedAt": started_at_ms,
@@ -150,13 +152,14 @@ def emit_session_start(session_id: str, device_id: str, patient_id: str,
     ))
 
 
-def emit_session_end(session_id: str, device_id: str, ended_at_ms: int,
-                     total: int) -> None:
+def emit_session_end(session_id: str, device_id: str, patient_id: str,
+                     ended_at_ms: int, total: int) -> None:
+    topic = f"patient/{patient_id}/session/end"
     w.on_message(None, None, Msg(
-        "session/end",
+        topic,
         json.dumps({
-            "sessionId": session_id, "event": "end", "deviceId": device_id,
-            "endedAt": ended_at_ms, "totalReadings": total,
+            "sessionId": session_id, "event": "end", "patientId": patient_id,
+            "deviceId": device_id, "endedAt": ended_at_ms, "totalReadings": total,
         }).encode(),
     ))
 
@@ -166,7 +169,7 @@ def emit_reading(session_id: str, device_id: str, patient_id: str, seq: int, *,
                  heart_rate: float = 62.0, hrv: float = 42.0,
                  motion: float = 1.0, published_at_ms: int = 1_000_000_000_000,
                  reason: str = "") -> None:
-    topic = f"sleep/{tier.lower()}"
+    topic = f"patient/{patient_id}/sleep/{tier.lower()}"
     w.on_message(None, None, Msg(
         topic,
         json.dumps({
@@ -190,7 +193,7 @@ def drain(dsn: str) -> None:
 
 def test_dual_bound_sessions_are_independent_end_to_end(ds_pg):
     seeded_headers, seeded_id = login("patient@sleep.com", "1234")
-    assert seeded_id == SEEDED_PATIENT_ID == w.PATIENT_UUID
+    assert seeded_id == SEEDED_PATIENT_ID
 
     syn_device = ds_pg.unique_device("sleepband")
     garmin_device = ds_pg.unique_device("venu3")
@@ -204,8 +207,10 @@ def test_dual_bound_sessions_are_independent_end_to_end(ds_pg):
     assert garmin_bind["patient_id"] == garmin_id
 
     with ingest_db.connect(ds_pg.dsn) as conn:
-        assert ingest_db.resolve_patient(conn, syn_device, w.PATIENT_UUID) == SEEDED_PATIENT_ID
-        assert ingest_db.resolve_patient(conn, garmin_device, w.PATIENT_UUID) == garmin_id
+        assert ingest_db.resolve_patient(conn, syn_device, None) == SEEDED_PATIENT_ID
+        assert ingest_db.resolve_patient(conn, garmin_device, None) == garmin_id
+        assert ingest_db.patient_for_device(conn, syn_device) == SEEDED_PATIENT_ID
+        assert ingest_db.patient_for_device(conn, garmin_device) == garmin_id
 
     syn_session = ds_pg.unique_session()
     garmin_session = ds_pg.unique_session()
@@ -247,8 +252,8 @@ def test_dual_bound_sessions_are_independent_end_to_end(ds_pg):
         published_at_ms=base + 3_300,
     )
 
-    emit_session_end(syn_session, syn_device, base + 5_000, total=2)
-    emit_session_end(garmin_session, garmin_device, base + 6_000, total=4)
+    emit_session_end(syn_session, syn_device, SEEDED_PATIENT_ID, base + 5_000, total=2)
+    emit_session_end(garmin_session, garmin_device, garmin_id, base + 6_000, total=4)
     drain(ds_pg.dsn)
 
     session_rows = ds_pg.query(
@@ -405,9 +410,9 @@ def test_second_patient_can_be_provisioned_by_admin(ds_pg):
     assert [d["device_id"] for d in roster[0]["devices"]] == [device_id]
 
 
-def test_unbound_device_falls_back_to_seeded_patient_with_warning(ds_pg, caplog):
-    """Bound Garmin device attributes correctly; unbound falls back to the
-    seeded demo patient with one warning naming the device."""
+def test_unbound_device_keeps_topic_patient_with_warning(ds_pg, caplog):
+    """Bound Garmin device attributes correctly; an unbound device keeps the
+    topic patient with one warning naming the device (no seeded fallback)."""
     garmin_headers, garmin_id, _ = register(ds_pg, "patient")
     bound_device = ds_pg.unique_device("venu3")
     bind(garmin_headers, bound_device, "Garmin Venu 3")
@@ -427,8 +432,8 @@ def test_unbound_device_falls_back_to_seeded_patient_with_warning(ds_pg, caplog)
         unbound_session, unbound_device, garmin_id, 0,
         published_at_ms=base + 1_100,
     )
-    emit_session_end(bound_session, bound_device, base + 2_000, total=1)
-    emit_session_end(unbound_session, unbound_device, base + 2_100, total=1)
+    emit_session_end(bound_session, bound_device, garmin_id, base + 2_000, total=1)
+    emit_session_end(unbound_session, unbound_device, garmin_id, base + 2_100, total=1)
 
     with caplog.at_level(logging.WARNING, logger="ingest.worker"):
         drain(ds_pg.dsn)
@@ -443,12 +448,12 @@ def test_unbound_device_falls_back_to_seeded_patient_with_warning(ds_pg, caplog)
     )
     assert {sid: (pid, dev) for sid, pid, dev in session_rows} == {
         bound_session: (garmin_id, bound_device),
-        unbound_session: (SEEDED_PATIENT_ID, unbound_device),
+        unbound_session: (garmin_id, unbound_device),
     }
     assert ds_pg.query(
         "SELECT patient_id::text FROM readings WHERE session_id = %s::uuid",
         (unbound_session,),
-    ) == [(SEEDED_PATIENT_ID,)]
+    ) == [(garmin_id,)]
 
     warnings = [
         record.getMessage()
@@ -457,5 +462,6 @@ def test_unbound_device_falls_back_to_seeded_patient_with_warning(ds_pg, caplog)
     ]
     matching = [msg for msg in warnings if unbound_device in msg]
     assert len(matching) == 1
-    assert SEEDED_PATIENT_ID in matching[0]
+    assert garmin_id in matching[0]
+    assert SEEDED_PATIENT_ID not in matching[0]
     assert all(bound_device not in msg for msg in warnings)

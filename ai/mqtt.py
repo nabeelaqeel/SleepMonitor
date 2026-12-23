@@ -4,23 +4,60 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Mapping
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 import paho.mqtt.client as mqtt
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from api.mqtt_auth import credentials_for_service
 
 AI_CLIENT_ID_PREFIX = "sleep-ai-recommendation-"
 
 
+def recommendation_topic(patient_id: str, explicit_topic: str | None = None) -> str:
+    """Return the AI recommendation topic: explicit override wins, else patient/<patient_id>/recommendation."""
+    if explicit_topic:
+        return explicit_topic
+    patient = (patient_id or "").strip()
+    if not patient:
+        raise ValueError("patient_id is required to build a recommendation topic")
+    return f"patient/{patient}/recommendation"
+
+
+def resolve_credentials(
+    env_user: str | None,
+    env_password: str | None,
+    auth_secret: str | None,
+) -> tuple[str, str] | None:
+    """Pick MQTT credentials: explicit env override > derived svc-ai credential > anonymous."""
+    if env_user:
+        return env_user, env_password or ""
+    if auth_secret:
+        creds = credentials_for_service("ai", auth_secret)
+        if creds:
+            return creds["username"], creds["password"]
+    return None
+
+
 def build_client() -> mqtt.Client:
-    """CallbackAPI v2 client with a per-process client id; credentials from MQTT_USER / MQTT_PASSWORD when set."""
+    """CallbackAPI v2 client with a per-process client id and credentials resolved from env/secret."""
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
         client_id=AI_CLIENT_ID_PREFIX + str(os.getpid()),
     )
-    user = os.getenv("MQTT_USER")
-    password = os.getenv("MQTT_PASSWORD")
-    if user:
-        client.username_pw_set(user, password or "")
+    credentials = resolve_credentials(
+        os.getenv("MQTT_USER"),
+        os.getenv("MQTT_PASSWORD"),
+        os.getenv("MQTT_AUTH_SECRET"),
+    )
+    if credentials:
+        client.username_pw_set(*credentials)
     return client
 
 
