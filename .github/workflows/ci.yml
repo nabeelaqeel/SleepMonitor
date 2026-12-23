@@ -93,8 +93,8 @@ jobs:
             -r publisher/requirements.txt \
             -r ai/requirements.txt
 
-      - name: Ruff (api, ingest, publisher, tests)
-        run: ruff check api ingest publisher tests
+      - name: Ruff (api, ingest, publisher, tests, garmin)
+        run: ruff check api ingest publisher tests garmin
 
       - name: Compose files parse and interpolate
         run: |
