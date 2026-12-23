@@ -716,6 +716,118 @@ def test_load_env_file_does_not_override_existing_env(tmp_path, monkeypatch):
     patient_job.load_env_file(tmp_path / "missing.env")
 
 
+# ── Host DSN rewrite ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        (
+            "postgresql://u:p@postgres:5432/db",
+            "postgresql://u:p@127.0.0.1:5432/db",
+        ),
+        ("postgres://u:p@postgres/db", "postgres://u:p@127.0.0.1/db"),
+        (
+            "postgresql://sleep_user:p%40ss%3Aword%2F%3F%23@postgres:5432/sleep_monitor",
+            "postgresql://sleep_user:p%40ss%3Aword%2F%3F%23@127.0.0.1:5432/sleep_monitor",
+        ),
+        (
+            "postgresql://u:p@postgres:5432/db?sslmode=require&connect_timeout=5",
+            "postgresql://u:p@127.0.0.1:5432/db?sslmode=require&connect_timeout=5",
+        ),
+        (
+            "postgresql://postgres:postgres@postgres:5432/postgres",
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+        ),
+        (
+            "postgresql://u:p@POSTGRES:5432/db",
+            "postgresql://u:p@127.0.0.1:5432/db",
+        ),
+    ],
+)
+def test_host_database_url_rewrites_compose_host(dsn, expected):
+    assert patient_job.host_database_url(dsn) == expected
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://user:pass@mydb.abc123.eu-west-1.rds.amazonaws.com:5432/sleep_monitor?sslmode=require",
+        "postgresql://sleep_user:pw@localhost:5432/sleep_monitor",
+        "postgresql://sleep_user:pw@127.0.0.1:5432/sleep_monitor",
+        "postgresql://sleep_user:pw@postgres.internal:5432/sleep_monitor",
+        "postgresql://sleep_user:pw@postgres-staging:5432/sleep_monitor",
+        "postgresql://u:p@[::1/db",
+        "",
+        "   ",
+        "not-a-url",
+    ],
+)
+def test_host_database_url_leaves_non_compose_hosts_unchanged(dsn):
+    assert patient_job.host_database_url(dsn) == dsn
+
+
+def test_cli_main_rewrites_compose_postgres_dsn_for_postgres_store(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://sleep_user:p%40ss@postgres:5432/sleep_monitor"
+    )
+    monkeypatch.delenv("GARMIN_JOB_DATABASE_URL", raising=False)
+    captured: dict[str, str] = {}
+
+    class CapturingStore(FakeStore):
+        def __init__(self, dsn: str):
+            super().__init__([])
+            captured["dsn"] = dsn
+
+    monkeypatch.setattr(patient_job, "PostgresKeyStore", CapturingStore)
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT],
+        enc_key=new_enc_key(),
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert captured["dsn"] == "postgresql://sleep_user:p%40ss@127.0.0.1:5432/sleep_monitor"
+    assert "no queued garmin_keys rows" in capsys.readouterr().out
+
+
+def test_cli_main_garmin_job_database_url_overrides_database_url(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://ignored:pw@postgres:5432/ignored"
+    )
+    monkeypatch.setenv(
+        "GARMIN_JOB_DATABASE_URL",
+        "postgresql://override:pw@db.example.rds.amazonaws.com:5432/sleep_monitor",
+    )
+    captured: dict[str, str] = {}
+
+    class CapturingStore(FakeStore):
+        def __init__(self, dsn: str):
+            super().__init__([])
+            captured["dsn"] = dsn
+
+    monkeypatch.setattr(patient_job, "PostgresKeyStore", CapturingStore)
+    code = patient_job.main(
+        ["--all", "--date", NIGHT],
+        enc_key=new_enc_key(),
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert (
+        captured["dsn"]
+        == "postgresql://override:pw@db.example.rds.amazonaws.com:5432/sleep_monitor"
+    )
+
+
 # ── CLI ──────────────────────────────────────────────────────
 
 

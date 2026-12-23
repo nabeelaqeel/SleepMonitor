@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import date as date_type
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 from garmin import adapter as garmin_adapter
 from garmin import fetch_personal_api as fetcher
@@ -144,6 +145,32 @@ def classify_fetch_error(exc: fetcher.FetchError) -> str:
         if code == 429:
             return "rate_limited"
     return "no_data"
+
+
+_COMPOSE_POSTGRES_HOST = "postgres"
+_HOST_LOOPBACK = "127.0.0.1"
+
+
+def host_database_url(dsn: str) -> str:
+    """Rewrite the compose service host ``postgres`` to ``127.0.0.1``.
+
+    Only the hostname is swapped; userinfo (including percent-encoded
+    characters), port, path, query and fragment are preserved verbatim.
+    RDS, localhost and empty DSNs pass through unchanged.
+    """
+    if not dsn:
+        return dsn
+    try:
+        parts = urlsplit(dsn)
+        hostname = parts.hostname
+    except ValueError:
+        return dsn
+    if hostname != _COMPOSE_POSTGRES_HOST:
+        return dsn
+    userinfo, at, hostport = parts.netloc.rpartition("@")
+    _host, colon, port = hostport.partition(":")
+    netloc = f"{userinfo}{at}{_HOST_LOOPBACK}{colon}{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 class PostgresKeyStore:
@@ -517,15 +544,22 @@ def main(
         return 2
 
     if store is None:
-        dsn = os.environ.get("DATABASE_URL", "").strip()
+        # GARMIN_JOB_DATABASE_URL wins over DATABASE_URL when both are set.
+        dsn = (
+            os.environ.get("GARMIN_JOB_DATABASE_URL", "").strip()
+            or os.environ.get("DATABASE_URL", "").strip()
+        )
         if not dsn:
             print(
                 "error: DATABASE_URL is not set — add it to the repo-root "
-                ".env.development or export it in the environment",
+                ".env.development or export it in the environment "
+                "(GARMIN_JOB_DATABASE_URL overrides DATABASE_URL)",
                 file=sys.stderr,
             )
             return 2
-        store = PostgresKeyStore(dsn)
+        # Host-run job cannot resolve the compose service name; TEST Postgres is
+        # published on 127.0.0.1:5432 (DEMO/RDS endpoints pass through).
+        store = PostgresKeyStore(host_database_url(dsn))
 
     try:
         if patient_id is not None:
