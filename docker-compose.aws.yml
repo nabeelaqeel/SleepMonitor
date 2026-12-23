@@ -15,11 +15,12 @@
 # api/ingest/publisher/echo subscribe to MQTT — placed after broker so the
 # broker starts first; the broker restart policy covers late re-attempts.
 
-# Broker LOCKED mode: passwd file must exist BEFORE first start (§2.9):
-#   MQPW="$(grep '^MQTT_PASSWORD=' .env.development | cut -d= -f2-)"
-#   docker run --rm -v "$PWD/mosquitto:/mosquitto/config" eclipse-mosquitto:2.1.2-alpine \
-#     mosquitto_passwd -c -b /mosquitto/config/passwd sm "$MQPW"
-#   sudo chown 1883:1883 mosquitto/passwd && sudo chmod 600 mosquitto/passwd
+# Broker LOCKED mode: per-account credentials + ACLs must exist BEFORE first start:
+#   ./deploy/sync-mqtt-auth.sh --no-reload
+# The script generates mosquitto/passwd + mosquitto/acl from DB accounts +
+# MQTT_AUTH_SECRET (server-local, gitignored); mosquitto.conf loads the
+# approved acl_file /mosquitto/config/acl. Re-run after account/link changes
+# or MQTT_AUTH_SECRET rotation.
 #
 # Usage (--env-file REQUIRED on every compose call — profile-gated services
 #        still get interpolated, and compose only auto-loads `.env`):
@@ -62,8 +63,8 @@ services:
       - "9001:9001"
     volumes:
       - mosquitto_data:/mosquitto/data
-      # Whole dir, read-write: mosquitto_passwd writes ./mosquitto/passwd
-      # from inside the container and changes must survive recreates.
+      # Whole dir, read-write: deploy/sync-mqtt-auth.sh writes mosquitto/passwd
+      # + mosquitto/acl from inside the container; both survive recreates.
       - ./mosquitto:/mosquitto/config
     logging:
       driver: "json-file"
@@ -128,8 +129,9 @@ services:
   # ── AI recommendation DEMO service ──
   # Demo mode is OFF by default: this service only starts when the compose
   # command carries --profile ai-demo. It loops a synthetic night through the
-  # real trained model and publishes the band to sleep/recommendation every
-  # AI_DEMO_INTERVAL seconds (rotate cycles healthy → monitor → apnea).
+  # real trained model and publishes the band to
+  # patient/<patient_uuid>/recommendation every AI_DEMO_INTERVAL seconds
+  # (rotate cycles healthy → monitor → apnea).
   #
   # ON:   docker compose -f docker-compose.aws.yml --env-file .env.development \
   #         --profile ai-demo up -d --build

@@ -45,9 +45,10 @@ ci.env.development
 .pytest_cache/
 .ruff_cache/
 
-# AWS broker credential file — generated on the server, never committed
-# (mosquitto_passwd -c /config/passwd — see the author-side deployment runbook)
+# AWS broker credential files — generated on the server, never committed
+# (deploy/sync-mqtt-auth.sh writes passwd + acl from DB accounts)
 mosquitto/passwd
+mosquitto/acl
 .deployment-role
 
 # EAS release config — real values are filled locally from eas.example.json
@@ -88,6 +89,9 @@ ai/models/*.joblib
 .claude/
 CLAUDE.md
 
+# Obsidian vault config — local only
+.obsidian/
+
 # Graphify — local only
 .opencode/
 AGENTS.md
@@ -99,6 +103,7 @@ graphify-out/
 # Raw Garmin API/export responses — personal health data, never committed
 # (the normalised fixture under data/garmin/ is handled separately).
 data/garmin/raw/
+data/garmin/patients/
 
 # Real Garmin nights stay local; only the hand-written sample is tracked.
 data/garmin/*.json
