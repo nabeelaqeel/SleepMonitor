@@ -2,19 +2,20 @@
 
 Citable evidence note for two FYP non-functional requirement clauses. Every
 number below is recomputed from the raw CSVs and reports cited beside it
-(recomputation date 2026-11-20; test suite re-verified 2026-11-29). Nothing
+(delivery corpus recomputed 2026-11-20; soak artifacts recomputed 2026-12-23;
+test suite re-verified 2026-12-23). Nothing
 here quotes the retired `evaluation.py` simulation figures — v1-era numbers
 live only in `docs/BENCHMARK_V1_HISTORY.md` at tag `benchmark-v1-frozen`.
 
-**Last updated:** 2026-11-29
+**Last updated:** 2026-12-23
 
 ## 1. The clauses and their verdicts
 
 | # | NFR clause | Verdict | Evidence form |
 |---|---|---|---|
 | 1 | "Critical tier achieves 100% MQTT QoS 2 guaranteed delivery." | **Met — measured.** Critical-tier readings are 57/57 = 100% delivered in every recorded run of the tier-mapped experiment (B), across clean, netem, and all three outage severities. | `benchmark/results_v2/` (75 runs), enforced by `tests/test_benchmark_delivery_gate.py` |
-| 2 | "System operates continuously for 8-hour overnight session without crash." | **Met in replay form, plus a validated real-time harness.** All 75 recorded runs each replay the complete 480-minute night end to end without harness or publisher failure; a compressed real-time-harness validation passed with 0 exceptions / 0 reconnects. | `benchmark/results_v2/` + `benchmark/soak_results/soak_20261120T081832Z/report.json` |
-| — | Real-time 8-hour soak | **Scheduled overnight launch, not yet recorded.** The command and preconditions are in §3; the harness applies a 7.9 h duration gate (`benchmark/run_soak.py:48`). | pending |
+| 2 | "System operates continuously for 8-hour overnight session without crash." | **Met — measured, all three forms recorded.** All 75 recorded runs each replay the complete 480-minute night end to end without harness or publisher failure; compressed harness validations passed (0 exceptions / 0 reconnects); and a real-time overnight soak ran 2026-12-22→23 with verdict **pass** — 526/526 readings over 8.768 h of wall clock, 0 reconnects, 0 exceptions, clean session end. | `benchmark/results_v2/` + `benchmark/soak_results/soak_20261120T081832Z/report.json` + `benchmark/soak_results/soak_20261222T151255Z/report.json` |
+| — | Real-time 8-hour soak | **Recorded — verdict PASS.** Overnight 2026-12-22T15:12:55Z → 2026-12-22T23:59:01Z: wall clock 8.768 h ≥ the 7.9 h real-time duration gate (`benchmark/run_soak.py:48`); 526/526 published = acked = expected, seq 0–525 complete (no gaps, no duplicates); 0 reconnects, 0 exceptions (0 fatal); 1025/1025 broker pings OK; publisher exit code 0; clean session end with `session_end_total_readings` = 526. | `benchmark/soak_results/soak_20261222T151255Z/report.json` |
 
 ## 2. Clause 1 — QoS 2 guaranteed delivery
 
@@ -64,7 +65,7 @@ and may now be cited from this note instead of the frozen history.
 
 ## 3. Clause 2 — continuous 8-hour overnight operation
 
-Two evidence layers, one pending:
+Three evidence layers, all recorded:
 
 1. **Replay-form evidence.** All 75 recorded runs in
    `benchmark/results_v2/` each replay the complete 480-minute night
@@ -76,21 +77,46 @@ Two evidence layers, one pending:
    clean session end received with `session_end_total_readings` = 526. The
    verdict reason notes the compressed pacing (`--pace 1s` per reading), so
    the 7.9 h real-time duration gate was not applied to this run.
-3. **Real-time overnight run (scheduled).** The harness needs no code change
-   for real-time pacing — `PUBLISH_INTERVAL=60` gives one reading per minute
-   (≈8.8 h wall clock for the 526-row night) and `LOOP_CSV=false` plays the
-   CSV once (`benchmark/run_soak.py:7-8`):
+   Re-validated the same evening, right before the overnight launch:
+   `benchmark/soak_results/soak_20261222T145450Z/report.json` — verdict
+   **pass**, 526/526 published and acked, 0.148 h wall clock, 0/17 pings
+   failed, and the same gate-not-applied note for its `--pace 1s` pacing.
+3. **Real-time overnight run (recorded 2026-12-22→23, verdict PASS).** The
+   harness needed no code change for real-time pacing — `PUBLISH_INTERVAL=60`
+   gives one reading per minute (≈8.8 h wall clock for the 526-row night) and
+   `LOOP_CSV=false` plays the CSV once (`benchmark/run_soak.py:7-8`):
 
    ```bash
    .venv-dev/bin/python benchmark/run_soak.py --broker-host 127.0.0.1
    ```
 
-   Preconditions: broker up (mosquitto on 127.0.0.1, or pass
-   `--broker-host/--broker-port`), a distinct soak identity
-   (`sleepband-soak-001`) so no second publisher collides on client id, no
-   netem/qdisc left on `lo`, and the laptop awake and unplugged-from-sleep
-   for the full ≈8.8 h. The harness never touches tc/netem; clear a leftover
-   qdisc with `sudo tc qdisc del dev lo root && tc qdisc show dev lo`.
+   `benchmark/soak_results/soak_20261222T151255Z/report.json`, fields
+   recomputed 2026-12-23 from the run's own CSVs and logs: started
+   2026-12-22T15:12:55Z (23:12:55 local, UTC+8), ended 2026-12-22T23:59:01Z
+   — wall clock 8.768 h, clearing the 7.9 h real-time duration gate
+   (`benchmark/run_soak.py:48`). 526/526 readings published = acked =
+   expected, seq 0–525 complete (no gaps, no duplicates), 0 reconnects,
+   0 exceptions (0 fatal), 1025/1025 broker pings OK, publisher exit code 0,
+   clean session end received with `session_end_total_readings` = 526,
+   `completed_naturally` true, no stall detected, 0 foreign sessions,
+   `netem_check_end` "clean". The publisher's final stats line, quoted from
+   `publisher_stdout.log`: `Publisher shut down cleanly. Final stats:
+   {'critical': 57, 'important': 191, 'normal': 278, 'background': 52,
+   'total': 526}`.
+
+   The launch ran against the host's native mosquitto 2.0.18 — a systemd
+   service on 127.0.0.1:1883 with `allow_anonymous true`
+   (`/etc/mosquitto/mosquitto.conf`) — and `--broker-host 127.0.0.1` is
+   passed because `.env.development`'s `MQTT_HOST=broker` only resolves
+   inside the container stack. Preconditions held as with any soak: the
+   distinct identity `sleepband-soak-001` (no client-id collision, 0 foreign
+   sessions), no netem/qdisc on `lo` (the harness never touches tc; clear a
+   leftover with `sudo tc qdisc del dev lo root && tc qdisc show dev lo`),
+   and the laptop awake for the full ≈8.8 h. The run's `meta.json` pins the
+   dataset (`csv_sha256`
+   `b247f4b8953e46e4899d70ae94b22389b86e292ecd85e9c55143d78dfa555390`,
+   526 rows) and the env overrides actually applied (`LOOP_CSV=false`,
+   `PUBLISH_INTERVAL=60`).
 
 A retained **failed** run, `benchmark/soak_results/soak_20261120T074328Z/`,
 is kept deliberately: a real concurrent-publisher identity collision produced
@@ -101,9 +127,13 @@ unconditionally.
 ## 4. Enforcement
 
 The evidence is pinned by tests, not just recorded. Suite status re-verified
-2026-11-29: **195 passed / 0 failed / 0 skipped** in 35 s across `tests/`,
+2026-12-23: **134 passed / 0 failed / 61 skipped** in 7.5 s across `tests/`,
 `benchmark/tests/`, `ai/tests/`
-(`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`).
+(`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`) —
+every one of the 61 skips carries the single environmental reason "local
+Postgres unreachable" (DB-backed API tests; expected on the host-venv flow,
+not a gate failure). The previously recorded 2026-11-29 sweep — **195 passed /
+0 failed / 0 skipped** in 35 s — ran with local Postgres up, hence no skips.
 
 | Suite | Covers |
 |---|---|
@@ -135,7 +165,9 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   hypotheses H1/H2, lines 103–104). QoS 1/2 messages queued while the broker
   is down are redelivered on restart (H2), which is the mechanism the outage
   runs in §2 exercise.
-- Clause 2's real-time form rests on the harness validation plus the
-  scheduled overnight launch (§3, item 3); the 75 replay runs use accelerated
-  pacing, so "8-hour" is evidenced as *end-to-end completion of the full
-  480-minute night without crash*, not 8 hours of wall-clock soak per run.
+- Clause 2's real-time form is recorded — the 2026-12-22→23 overnight soak
+  (§3, item 3) ran 8.768 h of wall clock at real-time pace with verdict
+  pass. The 75 replay runs still use accelerated pacing, so their
+  contribution is *end-to-end completion of the full 480-minute night
+  without crash* at compressed cost; the 8-hour wall-clock claim itself
+  rests on the recorded real-time run.
