@@ -327,6 +327,24 @@ read access) until the next sync.
   deps too. If publisher deps are missing the worker still starts, but the
   publisher subprocess exits non-zero (`ModuleNotFoundError: No module named
   'paho'` in `logs/garmin-worker.log`) and the night records `publish_failed`.
+  **Host-run service-name rewrite:** the job runs on the host, not in a
+  compose container, so before connecting it maps compose-only service names
+  to loopback: `DATABASE_URL` host `postgres` → `127.0.0.1`
+  (`GARMIN_JOB_DATABASE_URL` still wins when set;
+  `garmin/patient_job.py:150-182,556-572`) and the publisher subprocess's
+  `MQTT_HOST` `broker`/`mosquitto`/empty/unset → `127.0.0.1`
+  (`:155-160,268-300,283`; the publisher's own default is `mosquitto`,
+  `publisher/publisher.py:48`); explicit hosts (LAN IP, `localhost`, DNS name,
+  RDS endpoint) pass through. Compose service names only resolve inside the
+  compose network; the host reaches the published TEST Postgres
+  `127.0.0.1:5432` (`docker-compose.aws.yml:81-84`) and broker
+  `127.0.0.1:1883` (`docker-compose.aws.yml:61-63`), so the repo-checkout
+  `.env.development` can keep `DATABASE_URL=…@postgres:5432/…` and
+  `MQTT_HOST=broker` (`deploy/bootstrap.sh:185,202`) for host cron runs.
+  If a host-run job log shows `[Errno -3] Temporary failure in name
+  resolution` from `publisher/publisher.py` retrying 10× and the night records
+  `publish_failed`, the checkout is missing this rewrite or `MQTT_HOST` is an
+  unresolvable name (§8).
   **Automatic host setup (`deploy-staging` CI):** each push to `staging` now
   syncs `/opt/SleepMonitor` (`git fetch --all --prune && git checkout staging
   && git pull --ff-only`) and runs `./deploy/garmin-worker-setup.sh` before
@@ -590,7 +608,15 @@ single-stream (§8).
   installed/refreshed by `deploy/garmin-worker-setup.sh` (auto-run by
   `deploy-staging`), logging to repo-local `logs/garmin-worker.log` (§6.2).
   A venv missing the publisher deps records `publish_failed` with
-  `ModuleNotFoundError: No module named 'paho'` in that log.
+  `ModuleNotFoundError: No module named 'paho'` in that log. Compose-only host
+  names are rewritten for the host run — `DATABASE_URL` `postgres` →
+  `127.0.0.1` (`garmin/patient_job.py:163-182,572`) and publisher `MQTT_HOST`
+  `broker`/`mosquitto`/empty → `127.0.0.1`
+  (`garmin/patient_job.py:155-160,283`); explicit hosts pass through. A host
+  job still logging `[Errno -3] Temporary failure in name resolution`
+  (broker connect retried 10×, `publisher/publisher.py:153-162`) records
+  `publish_failed` — verify the checkout is current and `MQTT_HOST` resolves
+  from the host.
 - **Alert dedupe is patient-scoped but still second-resolution.** The
   live/persisted merge keys on
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),

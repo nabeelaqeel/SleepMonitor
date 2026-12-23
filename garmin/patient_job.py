@@ -148,7 +148,16 @@ def classify_fetch_error(exc: fetcher.FetchError) -> str:
 
 
 _COMPOSE_POSTGRES_HOST = "postgres"
+_COMPOSE_MQTT_HOSTS = frozenset({"broker", "mosquitto"})
 _HOST_LOOPBACK = "127.0.0.1"
+
+
+def host_mqtt_host(value: str | None) -> str:
+    """Map compose-only broker service names to the host-published loopback."""
+    host = (value or "").strip()
+    if not host or host.lower() in _COMPOSE_MQTT_HOSTS:
+        return _HOST_LOOPBACK
+    return host
 
 
 def host_database_url(dsn: str) -> str:
@@ -271,6 +280,7 @@ def run_publisher(csv_path: Path, patient_id: str) -> bool:
             "PUBLISH_INTERVAL": os.environ.get(
                 "GARMIN_PUBLISH_INTERVAL", DEFAULT_PUBLISH_INTERVAL
             ),
+            "MQTT_HOST": host_mqtt_host(env.get("MQTT_HOST")),
         }
     )
     try:

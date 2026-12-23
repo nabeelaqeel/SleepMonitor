@@ -621,6 +621,72 @@ def test_run_publisher_uses_patient_env_and_strips_legacy_creds(tmp_path, monkey
     assert "MQTT_PASSWORD" not in env
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, "127.0.0.1"),
+        ("", "127.0.0.1"),
+        ("   ", "127.0.0.1"),
+        ("broker", "127.0.0.1"),
+        ("BROKER", "127.0.0.1"),
+        (" mosquitto ", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("10.0.0.5", "10.0.0.5"),
+        ("example.com", "example.com"),
+        (" 10.0.0.5 ", "10.0.0.5"),
+    ],
+)
+def test_host_mqtt_host_maps_compose_names_and_preserves_explicit(value, expected):
+    assert patient_job.host_mqtt_host(value) == expected
+
+
+def test_run_publisher_rewrites_compose_broker_to_loopback(tmp_path, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(patient_job.subprocess, "run", fake_run)
+    monkeypatch.setenv("MQTT_HOST", "broker")
+    monkeypatch.setenv("MQTT_PORT", "1883")
+
+    assert patient_job.run_publisher(tmp_path / "n.csv", PATIENT_ID) is True
+
+    env = captured["env"]
+    assert env["MQTT_HOST"] == "127.0.0.1"
+    assert env["MQTT_PORT"] == "1883"
+
+
+def test_run_publisher_rewrites_mosquitto_and_empty_mqtt_host(tmp_path, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(patient_job.subprocess, "run", fake_run)
+    for raw in (" Mosquitto ", ""):
+        monkeypatch.setenv("MQTT_HOST", raw)
+        captured.clear()
+        assert patient_job.run_publisher(tmp_path / "n.csv", PATIENT_ID) is True
+        assert captured["env"]["MQTT_HOST"] == "127.0.0.1"
+
+
+def test_run_publisher_preserves_explicit_custom_mqtt_host(tmp_path, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(patient_job.subprocess, "run", fake_run)
+    monkeypatch.setenv("MQTT_HOST", "mqtt.example.com")
+
+    assert patient_job.run_publisher(tmp_path / "n.csv", PATIENT_ID) is True
+    assert captured["env"]["MQTT_HOST"] == "mqtt.example.com"
+
+
 def test_run_publisher_interval_env_override(tmp_path, monkeypatch):
     captured: dict[str, Any] = {}
 

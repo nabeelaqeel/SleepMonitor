@@ -102,6 +102,15 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    sets (`api/requirements.txt` + `publisher/requirements.txt`) into
    `.venv-dev` with `pip`; the worker also runs `publisher/publisher.py` as a
    subprocess, so publisher deps are required on the host venv too. The
+   host-run worker rewrites compose-only service names before use —
+   `DATABASE_URL` host `postgres` → `127.0.0.1`
+   (`garmin/patient_job.py:163-182,572`) and
+   the publisher subprocess's `MQTT_HOST` `broker`/`mosquitto`/empty →
+   `127.0.0.1` (`garmin/patient_job.py:155-160,283`); explicit hosts pass
+   through — so the synced `.env.development` can keep the compose values
+   while the host reaches published TEST Postgres `127.0.0.1:5432` and broker
+   `127.0.0.1:1883` (without it: `[Errno -3] Temporary failure in name
+   resolution` ×10 → `publish_failed`). The
    script writes logs under the repo-local `logs/garmin-worker.log` (`logs/`
    gitignored, `.gitignore:62-63` — the deploy user cannot write `/var/log`).
    The script is run by the deploy job itself;
