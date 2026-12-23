@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -13,7 +13,13 @@ import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-cont
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { SleepProvider } from './context/SleepContext';
-import { getStoredUser, logout, startSessionWatch } from './auth/apiAuth';
+import {
+  getStoredUser,
+  logout,
+  startSessionWatch,
+  getStoredMqttCredentials,
+  fetchMqttCredentials,
+} from './auth/apiAuth';
 import LoginScreen             from './screens/LoginScreen';
 import AcknowledgementScreen   from './screens/AcknowledgementScreen';
 import ProfileScreen           from './screens/ProfileScreen';
@@ -87,16 +93,28 @@ function PatientNavigator({ onLogout, user, onUserUpdated }) {
 
 export default function App() {
   const [user, setUser]       = useState(null);
+  const [mqttCredentials, setMqttCredentials] = useState(null);
   const [loading, setLoading] = useState(true);
   const [acked, setAcked]     = useState(false);
+  const sessionEpochRef = useRef(0);
 
   useEffect(() => {
     (async () => {
+      const epoch = sessionEpochRef.current;
       const stored = await getStoredUser();
+      const storedMqtt = stored ? await getStoredMqttCredentials() : null;
       setUser(stored);
+      setMqttCredentials(storedMqtt);
       const ackValue = await AsyncStorage.getItem(ACK_STORAGE_KEY);
       setAcked(ackValue === '1');
       setLoading(false);
+      if (stored) {
+        fetchMqttCredentials()
+          .then(fresh => {
+            if (sessionEpochRef.current === epoch) setMqttCredentials(fresh);
+          })
+          .catch(() => { /* offline restore keeps cached credentials */ });
+      }
     })();
   }, []);
 
@@ -104,16 +122,25 @@ export default function App() {
   // ones created after mount); the cleanup stops the watcher so no stale callback fires.
   useEffect(() => {
     if (!user) return undefined; // splash / logged-out — nothing to watch
-    return startSessionWatch(() => setUser(null));
+    return startSessionWatch(() => {
+      sessionEpochRef.current += 1;
+      setUser(null);
+      setMqttCredentials(null);
+    });
   }, [user && user.id]);
 
-  function handleLoginSuccess(loggedInUser) {
+  async function handleLoginSuccess(loggedInUser) {
+    sessionEpochRef.current += 1;
+    const creds = await getStoredMqttCredentials();
+    setMqttCredentials(creds);
     setUser(loggedInUser);
   }
 
   async function handleLogout() {
+    sessionEpochRef.current += 1;
     await logout();
     setUser(null);
+    setMqttCredentials(null);
   }
 
   async function handleAgree() {
@@ -153,7 +180,7 @@ export default function App() {
   if (user.role === 'doctor') {
     return (
       <SafeAreaProvider>
-        <SleepProvider>
+        <SleepProvider role="doctor" mqttCredentials={mqttCredentials}>
           <DoctorNavigator onLogout={handleLogout} user={user} onUserUpdated={setUser} />
         </SleepProvider>
       </SafeAreaProvider>
@@ -165,7 +192,7 @@ export default function App() {
   if (user.role === 'admin') {
     return (
       <SafeAreaProvider>
-        <SleepProvider>
+        <SleepProvider role="admin" mqttCredentials={mqttCredentials}>
           <AdminNavigator onLogout={handleLogout} user={user} onUserUpdated={setUser} />
         </SleepProvider>
       </SafeAreaProvider>
@@ -174,7 +201,11 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      <SleepProvider patientId={user.patientId || user.id}>
+      <SleepProvider
+        role="patient"
+        patientId={user.patientId || user.id}
+        mqttCredentials={mqttCredentials}
+      >
         <PatientNavigator onLogout={handleLogout} user={user} onUserUpdated={setUser} />
       </SleepProvider>
     </SafeAreaProvider>

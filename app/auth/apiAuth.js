@@ -10,6 +10,7 @@ import { API_URL } from '../config/appConfig';
 
 const STORAGE_KEY = 'current_user';
 const TOKEN_KEY   = 'auth_token';
+const MQTT_CREDS_KEY = 'mqtt_credentials';
 
 const LOGIN_TIMEOUT_MS = 15000; // a hung server must not freeze the login button
 const VERIFY_TIMEOUT_MS = 5000; // session cross-check at restore; best-effort
@@ -20,6 +21,43 @@ export const secureStoreToken = token =>
   Platform.OS === 'web' ? AsyncStorage.setItem(TOKEN_KEY, token) : SecureStore.setItemAsync(TOKEN_KEY, token);
 const secureDeleteToken = () =>
   Platform.OS === 'web' ? AsyncStorage.removeItem(TOKEN_KEY) : SecureStore.deleteItemAsync(TOKEN_KEY);
+
+const secureGetMqtt = () =>
+  Platform.OS === 'web' ? AsyncStorage.getItem(MQTT_CREDS_KEY) : SecureStore.getItemAsync(MQTT_CREDS_KEY);
+const secureSetMqtt = value =>
+  Platform.OS === 'web' ? AsyncStorage.setItem(MQTT_CREDS_KEY, value) : SecureStore.setItemAsync(MQTT_CREDS_KEY, value);
+const secureDeleteMqtt = () =>
+  Platform.OS === 'web' ? AsyncStorage.removeItem(MQTT_CREDS_KEY) : SecureStore.deleteItemAsync(MQTT_CREDS_KEY);
+
+function normalizeMqttCredentials(value) {
+  if (!value || typeof value !== 'object') return null;
+  const { username, password } = value;
+  if (typeof username !== 'string' || !username) return null;
+  if (typeof password !== 'string' || !password) return null;
+  return { username, password };
+}
+
+export async function storeMqttCredentials(creds) {
+  const normalized = normalizeMqttCredentials(creds);
+  if (normalized) await secureSetMqtt(JSON.stringify(normalized));
+  else await secureDeleteMqtt();
+}
+
+export async function getStoredMqttCredentials() {
+  try {
+    const raw = await secureGetMqtt();
+    if (!raw) return null;
+    return normalizeMqttCredentials(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function clearStoredSession() {
+  await AsyncStorage.removeItem(STORAGE_KEY);
+  await secureDeleteToken();
+  await secureDeleteMqtt();
+}
 
 /** Client-side JWT decode — the signature is only checkable server-side; a stale/absent exp never restores a session. */
 function decodeTokenPayload(token) {
@@ -91,8 +129,9 @@ export async function login(email, password) {
     if (res.status === 401) return null;
     if (!res.ok) throw new Error(`Login server error (HTTP ${res.status})`);
 
-    const { user, token } = await res.json();
+    const { user, token, mqtt } = await res.json();
     await secureStoreToken(token);
+    await storeMqttCredentials(mqtt);
     return user; // {id, email, name, role} — never contains a password
   } catch (err) {
     if (err && err.name === 'AbortError') {
@@ -112,8 +151,7 @@ export async function login(email, password) {
 }
 
 export async function logout() {
-  await AsyncStorage.removeItem(STORAGE_KEY);
-  await secureDeleteToken();
+  await clearStoredSession();
 }
 
 /** Pydantic 422 bodies carry an array of {msg, loc} objects; anything else may
@@ -156,8 +194,9 @@ export async function registerAccount({ email, password, role }) {
     }
     if (!res.ok) throw new Error(`Registration server error (HTTP ${res.status})`);
 
-    const { user, token } = await res.json();
+    const { user, token, mqtt } = await res.json();
     await secureStoreToken(token);
+    await storeMqttCredentials(mqtt);
     return user;
   } catch (err) {
     if (err && err.name === 'AbortError') {
@@ -236,8 +275,7 @@ export async function checkSession() {
   } catch {
     // fall through — anything corrupt counts as stale
   }
-  await AsyncStorage.removeItem(STORAGE_KEY);
-  await secureDeleteToken();
+  await clearStoredSession();
   return null;
 }
 
@@ -273,8 +311,7 @@ export async function getStoredUser() {
   const verdict = await serverVerify(user, token);
   if (verdict === 'valid') return user;
   if (verdict === 'invalid') {
-    await AsyncStorage.removeItem(STORAGE_KEY);
-    await secureDeleteToken();
+    await clearStoredSession();
     return null;
   }
   // 'unreachable': the locally-validated session stands until the next login
@@ -347,6 +384,18 @@ async function authedFetch(path, { method = 'GET', body, fallback } = {}) {
   }
 }
 
+/** GET /auth/mqtt-credentials (any role) — caller's derived broker credential, or null for anonymous dev. */
+export async function fetchMqttCredentials() {
+  const tokenBefore = await getStoredToken();
+  const body = await authedFetch('/auth/mqtt-credentials', {
+    fallback: 'Could not fetch MQTT credentials',
+  });
+  const creds = normalizeMqttCredentials(body && body.mqtt);
+  const tokenAfter = await getStoredToken();
+  if (tokenAfter === tokenBefore) await storeMqttCredentials(creds);
+  return creds;
+}
+
 /** GET /patients (doctor) — the linked-patient roster, sorted by name server-side. */
 export async function fetchPatients() {
   const body = await authedFetch('/patients', { fallback: 'Could not load patients' });
@@ -396,6 +445,32 @@ export async function linkDoctor(code) {
 /** GET /auth/my-doctor (patient) — body.doctor is null when nothing is linked. */
 export async function getMyDoctor() {
   return authedFetch('/auth/my-doctor', { fallback: 'Could not load your doctor' });
+}
+
+/** PUT /garmin/key (patient) — stores the Garmin Personal API key encrypted
+ *  server-side; the response echoes only the last-4 hint, never the key. */
+export async function saveGarminKey(apiKey, expiresOn) {
+  const payload = { api_key: apiKey.trim() };
+  if (expiresOn && expiresOn.trim()) payload.expires_on = expiresOn.trim();
+  return authedFetch('/garmin/key', {
+    method: 'PUT',
+    body: payload,
+    fallback: 'Could not save Garmin key',
+  });
+}
+
+/** GET /garmin/status (patient) — configured flag, last-4 hint and last fetch
+ *  outcome; nulls across the board when no key is stored. */
+export async function fetchGarminStatus() {
+  return authedFetch('/garmin/status', { fallback: 'Could not load Garmin key status' });
+}
+
+/** DELETE /garmin/key (patient) — idempotent removal of the stored key. */
+export async function deleteGarminKey() {
+  return authedFetch('/garmin/key', {
+    method: 'DELETE',
+    fallback: 'Could not remove Garmin key',
+  });
 }
 
 // ── Admin endpoints — the JWT role claim must be admin (doctor/patient get 403). ──

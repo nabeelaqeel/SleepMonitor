@@ -131,6 +131,7 @@ export default function PatientDetailScreen({ route }) {
   const bmi       = hasBodyMetrics ? computeBmi(patient.weight, patient.height) : null;
   // Chip shows only the UUID tail; the clipboard below always gets the full value.
   const idShort   = patient.id ? `ID …${patient.id.slice(-4)}` : null;
+  const reportPatientId = patient.id || patient.patientId || null;
 
   // Reuses the patient-side session report; it can only cover this patient if
   // they streamed during this app run, so the row stays disabled otherwise.
@@ -184,7 +185,7 @@ export default function PatientDetailScreen({ route }) {
     currentData: liveState?.currentData || EMPTY_CURRENT_DATA,
     sleepTimeline: liveState?.sleepTimeline || [],
     patientName: patient.name,
-    patientId: patient.patientId,
+    patientId: reportPatientId,
   };
 
   const handleShareSession = () =>
@@ -197,14 +198,14 @@ export default function PatientDetailScreen({ route }) {
     runExport('pattern-share', () => exportPatternReport({
       payload: recommendation,
       patientName: patient.name,
-      patientId: patient.patientId,
+      patientId: reportPatientId,
     }));
 
   const handleSavePattern = () =>
     runExport('pattern-save', saveToDevice(() => buildPatternReportPdf({
       payload: recommendation,
       patientName: patient.name,
-      patientId: patient.patientId,
+      patientId: reportPatientId,
     })));
 
   // Share opens the OS share sheet (all platforms); Save downloads to the granted folder (Android only).

@@ -10,7 +10,7 @@ import {
   PATTERN_REPORT_TEXT,
 } from '../config/displayText';
 
-// Builds the research-prototype report from the sleep/recommendation payload;
+// Builds the research-prototype report from the recommendation payload;
 // anything the payload predates renders as "Not available" rather than being
 // invented. buildPatternReportHtml() is pure (no Expo APIs) for device-free tests.
 

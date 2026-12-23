@@ -51,8 +51,10 @@ export function mapHistoryRow(row, roster) {
     spo2:     row.spo2 ?? '—',
     hr:       row.heart_rate ?? '—',
     duration: '—',
-    // severity ↔ topic is a fixed pipeline mapping (sleep/<tier key>).
-    topic:    row.severity === 'Critical' ? 'sleep/critical' : 'sleep/important',
+    // severity ↔ topic is a fixed pipeline mapping (patient/<id>/sleep/<tier key>).
+    topic:    row.patient_id
+      ? `patient/${row.patient_id}/sleep/${row.severity === 'Critical' ? 'critical' : 'important'}`
+      : (row.severity === 'Critical' ? 'sleep/critical' : 'sleep/important'),
     // No alert reason in the history payload — the patient chip carries the name instead.
     reason:   '—',
     patientId:   row.patient_id ?? null,

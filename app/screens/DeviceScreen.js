@@ -12,11 +12,49 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { fetchDevices, bindDevice, linkDoctor, getMyDoctor } from '../auth/apiAuth';
+import {
+  fetchDevices,
+  bindDevice,
+  linkDoctor,
+  getMyDoctor,
+  fetchGarminStatus,
+  saveGarminKey,
+  deleteGarminKey,
+} from '../auth/apiAuth';
 
 // The API owns the linkage; this cache mirrors the last known doctor so the
 // card survives remounts and offline — refreshed on link and on screen focus.
 const LINKED_DOCTOR_KEY = 'linked_doctor';
+
+const GARMIN_FETCH_STATUS_LABELS = {
+  ok: 'OK',
+  no_data: 'No data',
+  auth_failed: 'Key invalid',
+  rate_limited: 'Rate limited',
+  publish_failed: 'Publish failed',
+};
+
+function formatGarminFetchStatus(status) {
+  if (!status) return 'Not fetched yet';
+  const code = String(status);
+  if (GARMIN_FETCH_STATUS_LABELS[code]) return GARMIN_FETCH_STATUS_LABELS[code];
+  if (code.startsWith('adapter_refused:')) {
+    const detail = code.slice('adapter_refused:'.length).trim();
+    return detail ? `Adapter refused (${detail})` : 'Adapter refused';
+  }
+  return code.replace(/_/g, ' ');
+}
+
+function garminFetchStatusColor(status) {
+  if (!status) return '#9ca3af';
+  const code = String(status);
+  if (code === 'ok') return '#4ade80';
+  if (code === 'auth_failed' || code === 'publish_failed') return '#f87171';
+  if (code === 'no_data' || code === 'rate_limited' || code.startsWith('adapter_refused:')) {
+    return '#fbbf24';
+  }
+  return '#9ca3af';
+}
 
 function formatDate(iso) {
   if (!iso) return '';
@@ -58,6 +96,14 @@ export default function DeviceScreen() {
   const [linkedDoctor, setLinkedDoctor] = useState(null);
   const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | ''
 
+  const [garminStatus, setGarminStatus] = useState(null);
+  const [garminLoading, setGarminLoading] = useState(true);
+  const [garminBusy, setGarminBusy]   = useState(''); // 'save' | 'remove' | ''
+  const [garminError, setGarminError] = useState('');
+  const [garminNotice, setGarminNotice] = useState('');
+  const [garminKey, setGarminKey]     = useState('');
+  const [garminExpiry, setGarminExpiry] = useState('');
+
   async function load({ silent = false } = {}) {
     if (!silent) setError('');
     if (silent) setRefreshing(true); else setLoading(true);
@@ -73,9 +119,23 @@ export default function DeviceScreen() {
     }
   }
 
+  async function loadGarminStatus({ silent = false } = {}) {
+    if (!silent) setGarminLoading(true);
+    try {
+      const status = await fetchGarminStatus();
+      setGarminStatus(status);
+      setGarminError('');
+    } catch (err) {
+      setGarminError(err.message || 'Could not load Garmin key status');
+    } finally {
+      if (!silent) setGarminLoading(false);
+    }
+  }
+
   useFocusEffect(
     useCallback(() => {
       load();
+      loadGarminStatus();
       // Cache paints instantly; /auth/my-doctor then refreshes the name so a
       // doctor rename shows up — on failure or no link the cache is kept.
       AsyncStorage.getItem(LINKED_DOCTOR_KEY)
@@ -139,6 +199,51 @@ export default function DeviceScreen() {
     }
   }
 
+  async function handleSaveGarmin() {
+    setGarminError('');
+    setGarminNotice('');
+    const key = garminKey.trim();
+    if (!key) {
+      setGarminError('Enter your Garmin Personal API key');
+      return;
+    }
+    const expiry = garminExpiry.trim();
+    if (expiry && !/^\d{4}-\d{2}-\d{2}$/.test(expiry)) {
+      setGarminError('Expiry date must be YYYY-MM-DD');
+      return;
+    }
+    setGarminBusy('save');
+    try {
+      await saveGarminKey(key, expiry || undefined);
+      setGarminKey('');
+      setGarminExpiry('');
+      setGarminNotice('Garmin key saved');
+      await loadGarminStatus({ silent: true });
+    } catch (err) {
+      // 503 unconfigured storage, 422 validation and 403 role errors surface verbatim.
+      setGarminError(err.message || 'Could not save Garmin key');
+    } finally {
+      setGarminBusy('');
+    }
+  }
+
+  async function handleRemoveGarmin() {
+    setGarminError('');
+    setGarminNotice('');
+    setGarminBusy('remove');
+    try {
+      await deleteGarminKey();
+      setGarminKey('');
+      setGarminExpiry('');
+      setGarminNotice('Garmin key removed');
+      await loadGarminStatus({ silent: true });
+    } catch (err) {
+      setGarminError(err.message || 'Could not remove Garmin key');
+    } finally {
+      setGarminBusy('');
+    }
+  }
+
   if (loading) {
     return (
       <View style={[styles.root, styles.center]}>
@@ -155,7 +260,10 @@ export default function DeviceScreen() {
       refreshControl={
         <RefreshControl
           refreshing={refreshing}
-          onRefresh={() => load({ silent: true })}
+          onRefresh={() => {
+            load({ silent: true });
+            loadGarminStatus({ silent: true });
+          }}
           tintColor="#818cf8"
           colors={['#818cf8']}
         />
@@ -233,6 +341,141 @@ export default function DeviceScreen() {
         ) : (
           devices.map(d => <DeviceRow key={d.device_id} device={d} />)
         )}
+      </View>
+
+      {/* ── Garmin Connect ── */}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>Garmin Connect</Text>
+        <Text style={styles.cardHint}>
+          Uses your own Garmin Personal API key; recorded overnight data only.
+          For personal, non-commercial use.
+        </Text>
+
+        <View style={styles.garminStatusBox}>
+          <View style={styles.garminStatusHeader}>
+            <Text style={styles.garminStatusTitle}>Status</Text>
+            {garminLoading ? (
+              <ActivityIndicator size="small" color="#818cf8" />
+            ) : garminStatus ? (
+              <View style={[styles.boundBadge, garminStatus.configured && styles.configuredBadge]}>
+                <Text style={[styles.boundText, garminStatus.configured && styles.configuredText]}>
+                  {garminStatus.configured ? 'Configured' : 'Not configured'}
+                </Text>
+              </View>
+            ) : (
+              <Text style={styles.garminUnavailable}>Unavailable</Text>
+            )}
+          </View>
+
+          {garminStatus && garminStatus.configured && (
+            <>
+              <View style={styles.garminMetaRow}>
+                <Text style={styles.garminMetaLabel}>Saved key</Text>
+                <Text style={styles.garminMetaValue}>•••• {garminStatus.key_last4 || '----'}</Text>
+              </View>
+              {!!garminStatus.expires_on && (
+                <View style={styles.garminMetaRow}>
+                  <Text style={styles.garminMetaLabel}>Expires</Text>
+                  <Text style={styles.garminMetaValue}>{garminStatus.expires_on}</Text>
+                </View>
+              )}
+              <View style={styles.garminMetaRow}>
+                <Text style={styles.garminMetaLabel}>Last fetch night</Text>
+                <Text style={styles.garminMetaValue}>{garminStatus.last_fetch_night || '—'}</Text>
+              </View>
+              <View style={styles.garminMetaRow}>
+                <Text style={styles.garminMetaLabel}>Last fetch status</Text>
+                <Text
+                  style={[
+                    styles.garminMetaValue,
+                    { color: garminFetchStatusColor(garminStatus.last_fetch_status) },
+                  ]}
+                >
+                  {formatGarminFetchStatus(garminStatus.last_fetch_status)}
+                </Text>
+              </View>
+            </>
+          )}
+          {garminStatus && !garminStatus.configured && (
+            <Text style={styles.garminEmptyText}>
+              No Garmin key saved. Save your Personal API key below to include recorded overnight Garmin data.
+            </Text>
+          )}
+        </View>
+
+        {!!garminError && (
+          <View style={styles.garminMessage}>
+            <MaterialCommunityIcons name="alert-circle-outline" size={14} color="#f87171" />
+            <Text style={[styles.garminMessageText, { color: '#f87171' }]}>{garminError}</Text>
+          </View>
+        )}
+        {!!garminNotice && (
+          <View style={styles.garminMessage}>
+            <MaterialCommunityIcons name="check-circle-outline" size={14} color="#4ade80" />
+            <Text style={[styles.garminMessageText, { color: '#4ade80' }]}>{garminNotice}</Text>
+          </View>
+        )}
+
+        <View style={styles.inputGroup}>
+          <Text style={styles.label}>Garmin API key</Text>
+          <View style={styles.inputWrap}>
+            <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
+            <TextInput
+              style={styles.input}
+              placeholder="Paste your Personal API key"
+              placeholderTextColor="#444"
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={garminKey}
+              onChangeText={setGarminKey}
+              editable={garminBusy === ''}
+            />
+          </View>
+        </View>
+        <View style={styles.inputGroup}>
+          <Text style={styles.label}>Key expiry (optional)</Text>
+          <View style={styles.inputWrap}>
+            <MaterialCommunityIcons name="calendar-outline" size={18} color="#555" style={styles.inputIcon} />
+            <TextInput
+              style={styles.input}
+              placeholder="YYYY-MM-DD"
+              placeholderTextColor="#444"
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={garminExpiry}
+              onChangeText={setGarminExpiry}
+              editable={garminBusy === ''}
+            />
+          </View>
+        </View>
+
+        <View style={styles.garminActions}>
+          <TouchableOpacity
+            style={[styles.button, styles.garminAction, garminBusy !== '' && styles.buttonDisabled]}
+            onPress={handleSaveGarmin}
+            disabled={garminBusy !== ''}
+            activeOpacity={0.8}
+          >
+            {garminBusy === 'save'
+              ? <ActivityIndicator color="#fff" size="small" />
+              : <Text style={styles.buttonText}>Save Key</Text>}
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[
+              styles.removeButton,
+              styles.garminAction,
+              (garminBusy !== '' || !(garminStatus && garminStatus.configured)) && styles.buttonDisabled,
+            ]}
+            onPress={handleRemoveGarmin}
+            disabled={garminBusy !== '' || !(garminStatus && garminStatus.configured)}
+            activeOpacity={0.8}
+          >
+            {garminBusy === 'remove'
+              ? <ActivityIndicator color="#f87171" size="small" />
+              : <Text style={styles.removeButtonText}>Remove</Text>}
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* ── Bind form ── */}
@@ -452,6 +695,95 @@ const styles = StyleSheet.create({
   },
   buttonText: {
     color: '#fff',
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: 0.3,
+  },
+
+  garminStatusBox: {
+    backgroundColor: '#0a0a0f',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#1a1a2e',
+    padding: 12,
+    marginBottom: 14,
+  },
+  garminStatusHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  garminStatusTitle: {
+    fontSize: 12,
+    color: '#888',
+    letterSpacing: 0.5,
+    textTransform: 'uppercase',
+  },
+  configuredBadge: {
+    backgroundColor: '#0a2010',
+    borderColor: '#14532d',
+  },
+  configuredText: {
+    color: '#4ade80',
+  },
+  garminUnavailable: {
+    fontSize: 12,
+    color: '#9ca3af',
+  },
+  garminMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 6,
+  },
+  garminMetaLabel: {
+    fontSize: 12,
+    color: '#666',
+  },
+  garminMetaValue: {
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: '500',
+    color: '#e2e8f0',
+    textAlign: 'right',
+  },
+  garminEmptyText: {
+    fontSize: 12,
+    color: '#666',
+    lineHeight: 18,
+    marginTop: 4,
+  },
+  garminMessage: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 12,
+  },
+  garminMessageText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  garminActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  garminAction: {
+    flex: 1,
+  },
+  removeButton: {
+    backgroundColor: '#0a0a0f',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#7f1d1d',
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  removeButtonText: {
+    color: '#f87171',
     fontSize: 15,
     fontWeight: '600',
     letterSpacing: 0.3,

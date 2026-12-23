@@ -1,5 +1,6 @@
-import { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
-import { connectMQTT, disconnectMQTT, publish } from '../services/mqttService';
+import { createContext, useContext, useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { connectMQTT, disconnectMQTT, publish, setTopics as setMqttTopics } from '../services/mqttService';
+import { fetchPatients } from '../auth/apiAuth';
 
 const SleepContext = createContext(null);
 
@@ -15,6 +16,50 @@ const SAMPLE_TTL_MS     = 15000;  // forget completed samples older than this �
 const MAX_SAMPLES       = 21;     // hard cap per QoS window
 const QoS_CYCLE         = [2, 1, 0];
 const TIER_KEYS         = ['critical', 'important', 'normal', 'background'];
+
+const ADMIN_SUBSCRIPTION_TOPICS = [
+  'patient/+/sleep/#',
+  'patient/+/session/#',
+  'patient/+/recommendation',
+];
+
+const NAMESPACED_TOPIC_RE = /^patient\/([^/]+)\/(sleep|session|qos)\/([^/]+)$/;
+const RECOMMENDATION_TOPIC_RE = /^patient\/([^/]+)\/recommendation$/;
+
+function invalidPatientSegment(id) {
+  return !id || id === '+' || id === '#';
+}
+
+export function parseTopic(topic) {
+  if (typeof topic !== 'string' || topic.length === 0) return null;
+
+  const match = NAMESPACED_TOPIC_RE.exec(topic);
+  if (match) {
+    const patientId = match[1].toLowerCase();
+    if (invalidPatientSegment(patientId)) return null;
+    const kind = match[2];
+    const leaf = match[3];
+    if (kind === 'sleep') {
+      if (!TIER_KEYS.includes(leaf)) return null;
+      return { patientId, kind, tier: leaf, leaf };
+    }
+    if (kind === 'session') {
+      return leaf === 'start' || leaf === 'end' ? { patientId, kind, leaf } : null;
+    }
+    if (kind === 'qos') {
+      return leaf === 'ping' || leaf === 'pong' ? { patientId, kind, leaf } : null;
+    }
+    return null;
+  }
+
+  const recMatch = RECOMMENDATION_TOPIC_RE.exec(topic);
+  if (recMatch) {
+    const patientId = recMatch[1].toLowerCase();
+    if (invalidPatientSegment(patientId)) return null;
+    return { patientId, kind: 'recommendation', leaf: '' };
+  }
+  return null;
+}
 
 // A patient counts as "live" while messages bearing its patientId keep arriving; after this the roster shows "last seen".
 export const PATIENT_LIVE_WINDOW_MS = 10000;
@@ -80,7 +125,13 @@ const pickTier = t => ({
   delivery: t?.delivery ?? null,
 });
 
-export function SleepProvider({ children, patientId = null }) {
+export function SleepProvider({
+  children,
+  patientId = null,
+  role = null,
+  mqttCredentials = null,
+}) {
+  const activeRole = role || (patientId ? 'patient' : 'admin');
 
   // Per-patient/stream view state: currentData, sessionStats, sleepTimeline,
   // spo2History, eventLog. Keyed by payload patientId (deviceId fallback).
@@ -114,16 +165,39 @@ export function SleepProvider({ children, patientId = null }) {
   const pendingRef  = useRef({});                       // pingId → { t0, qos, at }
   const samplesRef  = useRef({ 0: [], 1: [], 2: [] });  // qos → [{ t, value }]
 
-  // The MQTT callback registers once (useEffect []), so it closes over the
-  // FIRST render's patientId — null on the login screen. React reuses this
-  // provider instance across the login → session transition, so the gate
-  // reads the current account through a ref instead of the stale closure.
+  // MQTT callbacks read the current account/role through refs so a late
+  // callback or prop update never sees a stale closure value.
   const patientIdRef = useRef(patientId);
   patientIdRef.current = patientId;
+  const roleRef = useRef(activeRole);
+  roleRef.current = activeRole;
+  const doctorRosterInFlightRef = useRef(false);
 
   // sessionKey → accumulator. seq is per-session, so accumulators must never
   // share state across concurrent publishers.
   const deliveryRef = useRef(new Map());
+
+  const applyDoctorPatientIds = useCallback((ids) => {
+    if (roleRef.current !== 'doctor') return;
+    const unique = [...new Set(
+      (Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && id.length > 0)
+    )];
+    setMqttTopics(unique.map(id => `patient/${id}/#`));
+  }, []);
+
+  const refreshDoctorSubscriptions = useCallback(async () => {
+    if (roleRef.current !== 'doctor' || doctorRosterInFlightRef.current) return;
+    doctorRosterInFlightRef.current = true;
+    try {
+      const roster = await fetchPatients();
+      if (roleRef.current !== 'doctor') return;
+      applyDoctorPatientIds((roster || []).map(p => p && p.id));
+    } catch {
+      // Keep current subscriptions; reconnect or the roster screens retry.
+    } finally {
+      doctorRosterInFlightRef.current = false;
+    }
+  }, [applyDoctorPatientIds]);
 
   const recomputeLatency = () => {
     const next = {};
@@ -230,7 +304,18 @@ export function SleepProvider({ children, patientId = null }) {
   };
 
   const handleMessage = (topic, data) => {
-    if (topic === 'qos/pong') {
+    if (!data || typeof data !== 'object') return;
+    const parsed = parseTopic(topic);
+    if (!parsed) return;
+
+    if (parsed.kind === 'session') return;
+
+    const ownPatientId = roleRef.current === 'patient' && patientIdRef.current
+      ? String(patientIdRef.current).toLowerCase()
+      : null;
+
+    if (parsed.kind === 'qos') {
+      if (parsed.leaf !== 'pong' || !ownPatientId || parsed.patientId !== ownPatientId) return;
       const p = pendingRef.current[data.pingId];
       if (p) {
         const rtt = nowMs() - p.t0;
@@ -244,7 +329,8 @@ export function SleepProvider({ children, patientId = null }) {
       return;
     }
 
-    if (topic === 'sleep/recommendation') {
+    if (parsed.kind === 'recommendation') {
+      if (ownPatientId && parsed.patientId !== ownPatientId) return;
       if (data.patientId) {
         setAiRecommendations(prev => ({
           ...prev,
@@ -254,18 +340,21 @@ export function SleepProvider({ children, patientId = null }) {
       return;
     }
 
-    if (!topic.startsWith('sleep/')) return;
+    if (parsed.kind !== 'sleep') return;
 
     const now = Date.now();
     // sleep/background carries two kinds: periodic statistics (no seq) and
     // genuine readings (seq, classified out-of-band) — only stats is stats-only.
-    const isStatsOnly = topic === 'sleep/background' && data.seq === undefined;
+    const isStatsOnly = parsed.tier === 'background' && data.seq === undefined;
+    const messageTopic = data.topic || topic;
 
     // Patient mode shows only readings attributed to this account; doctor mode
     // (patientId null) sees the whole stream. Link diagnostics and the roster
     // snapshot indexes below stay ungated on purpose.
     const account = patientIdRef.current;
-    const isOwnPatient = !account || data.patientId === account;
+    const topicPatientMatches = !account
+      || parsed.patientId === String(account).toLowerCase();
+    const isOwnPatient = topicPatientMatches && (!account || data.patientId === account);
 
     if (isOwnPatient) {
       const stateKey = data.patientId || data.deviceId || 'unattributed';
@@ -319,7 +408,7 @@ export function SleepProvider({ children, patientId = null }) {
               spo2:      data.spo2,
               hr:        data.heartRate,
               duration:  '—',
-              topic:     data.topic,
+              topic:     messageTopic,
               reason:    data.reason || '',
               patientId: data.patientId || null,
               deviceId:  data.deviceId || null,
@@ -370,7 +459,7 @@ export function SleepProvider({ children, patientId = null }) {
                 spo2:      data.spo2,
                 heartRate: data.heartRate,
                 hrv:       data.hrv,
-                topic:     data.topic,
+                topic:     messageTopic,
                 timestamp: data.timestamp,
               },
         };
@@ -391,7 +480,7 @@ export function SleepProvider({ children, patientId = null }) {
               spo2:      data.spo2,
               heartRate: data.heartRate,
               hrv:       data.hrv,
-              topic:     data.topic,
+              topic:     messageTopic,
               timestamp: data.timestamp,
             }),
             patientId: data.patientId ?? prior.patientId ?? null,
@@ -404,45 +493,68 @@ export function SleepProvider({ children, patientId = null }) {
     }
   };
 
+  const mqttUsername = mqttCredentials?.username;
+  const mqttPassword = mqttCredentials?.password;
+
   useEffect(() => {
+    const ownPatientId = activeRole === 'patient' && patientId
+      ? String(patientId)
+      : null;
+    let initialTopics = [];
+    if (activeRole === 'patient') {
+      initialTopics = ownPatientId ? [`patient/${ownPatientId}/#`] : [];
+    } else if (activeRole === 'admin') {
+      initialTopics = ADMIN_SUBSCRIPTION_TOPICS;
+    }
+
     connectMQTT(handleMessage, (isConn) => {
       setBrokerConnected(isConn);
+      if (isConn && activeRole === 'doctor') refreshDoctorSubscriptions();
+    }, {
+      username: mqttUsername,
+      password: mqttPassword,
+      topics: initialTopics,
     });
 
+    if (activeRole === 'doctor') refreshDoctorSubscriptions();
+
+    let interval = null;
     let pingSeq = 0;
     let cycleIdx = 0;
 
-    const tick = () => {
-      const now = nowMs();
+    if (activeRole === 'patient' && ownPatientId) {
+      const pingTopic = `patient/${ownPatientId}/qos/ping`;
+      const tick = () => {
+        const now = nowMs();
 
-      // Drop unanswered pings (memory guard when echo.py is down)
-      for (const id of Object.keys(pendingRef.current)) {
-        if (now - pendingRef.current[id].at > PING_TIMEOUT_MS) {
-          delete pendingRef.current[id];
+        // Drop unanswered pings (memory guard when echo.py is down)
+        for (const id of Object.keys(pendingRef.current)) {
+          if (now - pendingRef.current[id].at > PING_TIMEOUT_MS) {
+            delete pendingRef.current[id];
+          }
         }
-      }
 
-      // Expire stale samples so the median trails recent conditions and the readout flips to "—" when the echo responder stops.
-      for (const q of [0, 1, 2]) {
-        samplesRef.current[q] = samplesRef.current[q]
-          .filter(s => now - s.t <= SAMPLE_TTL_MS);
-      }
-      recomputeLatency();
+        // Expire stale samples so the median trails recent conditions and the readout flips to "—" when the echo responder stops.
+        for (const q of [0, 1, 2]) {
+          samplesRef.current[q] = samplesRef.current[q]
+            .filter(s => now - s.t <= SAMPLE_TTL_MS);
+        }
+        recomputeLatency();
 
-      const qos = QoS_CYCLE[cycleIdx % QoS_CYCLE.length];
-      cycleIdx += 1;
-      const pingId = `${INSTANCE_ID}-${pingSeq++}`;
-      pendingRef.current[pingId] = { t0: now, qos, at: now };
-      publish('qos/ping', JSON.stringify({ type: 'ping', pingId, qos }), qos);
-    };
-
-    const interval = setInterval(tick, PING_INTERVAL_MS);
+        const qos = QoS_CYCLE[cycleIdx % QoS_CYCLE.length];
+        cycleIdx += 1;
+        const pingId = `${INSTANCE_ID}-${pingSeq++}`;
+        pendingRef.current[pingId] = { t0: now, qos, at: now };
+        publish(pingTopic, JSON.stringify({ type: 'ping', pingId, qos }), qos);
+      };
+      interval = setInterval(tick, PING_INTERVAL_MS);
+    }
 
     return () => {
-      clearInterval(interval);
+      if (interval) clearInterval(interval);
       disconnectMQTT();
     };
-  }, []);
+  }, [activeRole, patientId, mqttUsername, mqttPassword, refreshDoctorSubscriptions]);
 
   const account = patientId || null;
 
@@ -520,6 +632,7 @@ export function SleepProvider({ children, patientId = null }) {
 
   return (
     <SleepContext.Provider value={{
+      patientId: account,
       currentData,
       sessionStats,
       spo2History,
@@ -531,6 +644,7 @@ export function SleepProvider({ children, patientId = null }) {
       patientStates,
       patientSnapshots,
       deviceSnapshots,
+      syncDoctorPatientIds: applyDoctorPatientIds,
       // Raw per-patient map — doctor screens pick their patient's entry here
       // (aiRecommendation below is only for the patient-app provider).
       aiRecommendations,

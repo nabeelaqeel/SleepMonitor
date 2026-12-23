@@ -13,7 +13,7 @@ import ReportExportSheet from '../components/ReportExportSheet';
 import { tierShortLabel, EXPORT_SHEET_TEXT } from '../config/displayText';
 
 export default function ReportScreen() {
-  const { sessionStats, currentData, sleepTimeline, aiRecommendation } = useSleep();
+  const { sessionStats, currentData, sleepTimeline, aiRecommendation, patientId } = useSleep();
   const [exportPickerOpen, setExportPickerOpen] = useState(false);
   const [busyKey, setBusyKey] = useState(null); // '<report>-<share|save>' | null
 
@@ -58,7 +58,7 @@ export default function ReportScreen() {
     },
   ];
 
-  // Pattern report exportable only once a sleep/recommendation band has arrived.
+  // Pattern report exportable only once a recommendation band has arrived.
   const patternAvailable = !!aiRecommendation?.band;
 
   function runExport(key, task) {
@@ -91,6 +91,7 @@ export default function ReportScreen() {
       ? { ...currentData, tier: '—', spo2: 0, heartRate: 0 }
       : currentData,
     sleepTimeline,
+    patientId,
   };
 
   const handleShareSession = () =>

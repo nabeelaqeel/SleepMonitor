@@ -43,6 +43,7 @@ export async function buildSessionReportPdf({
   const patientLine = patientName
     ? ` &nbsp;·&nbsp; ${patientName}${patientId ? ` (${patientId})` : ''}`
     : '';
+  const topicPatient = patientId || '{patient_uuid}';
 
   const html = `
 <!DOCTYPE html>
@@ -135,10 +136,10 @@ export async function buildSessionReportPdf({
 <h2>QoS Transmission Summary</h2>
 <table>
   <tr><th>Topic</th><th>QoS Level</th><th>Messages</th></tr>
-  <tr><td>sleep/critical</td><td>QoS 2 — Exactly once</td><td>${sessionStats.critical}</td></tr>
-  <tr style="background:#f9f9f9"><td>sleep/important</td><td>QoS 1 — At least once</td><td>${sessionStats.important}</td></tr>
-  <tr><td>sleep/normal</td><td>QoS 0 — Best effort</td><td>${sessionStats.normal}</td></tr>
-  <tr style="background:#f9f9f9"><td>sleep/background</td><td>QoS 0 — Best effort</td><td>${sessionStats.background}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/critical</td><td>QoS 2 — Exactly once</td><td>${sessionStats.critical}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/important</td><td>QoS 1 — At least once</td><td>${sessionStats.important}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/normal</td><td>QoS 0 — Best effort</td><td>${sessionStats.normal}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/background</td><td>QoS 0 — Best effort</td><td>${sessionStats.background}</td></tr>
 </table>
 
 ${sleepTimeline.length > 0 ? `

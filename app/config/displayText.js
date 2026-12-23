@@ -2,7 +2,7 @@
 // values; NEVER rename the keys — they are internal identifiers (payload fields,
 // MQTT tier names, storage keys) that the app's logic depends on.
 
-// Keys come from the trained model payload on sleep/recommendation — do not rename.
+// Keys come from the trained model payload on patient/<uuid>/recommendation — do not rename.
 export const AI_BAND_LABELS = {
   healthy:    'No concerning sleep pattern detected',
   monitor:    'Possible sleep pattern to monitor',
@@ -33,8 +33,8 @@ export const TIER_SHORT_LABELS = {
 
 export const OFFLINE_TIER_LABEL = 'Offline — no live session';
 
-// Keys are the REAL broker topics — do not rename; values are only what the UI
-// shows. Set a value back to its key to show the raw topic again.
+// Keys are canonical tier leaf topics — do not rename; values are only what the UI
+// shows. Namespaced `patient/<uuid>/sleep/<tier>` payload topics map to the leaf.
 export const TOPIC_DISPLAY_LABELS = {
   'sleep/critical':   'sleep/urgent',
   'sleep/important':  'sleep/moderate',
@@ -42,15 +42,24 @@ export const TOPIC_DISPLAY_LABELS = {
   'sleep/background': 'sleep/background',
 };
 
+const NAMESPACED_SLEEP_TOPIC_RE = /^patient\/[^/]+\/(sleep\/(?:critical|important|normal|background))$/;
+
+function canonicalTopicKey(topic) {
+  if (typeof topic !== 'string' || topic.length === 0) return null;
+  const match = NAMESPACED_SLEEP_TOPIC_RE.exec(topic);
+  return match ? match[1] : topic;
+}
+
 export function topicDisplayLabel(topic) {
   if (typeof topic !== 'string' || topic.length === 0) return '—';
-  return Object.hasOwn(TOPIC_DISPLAY_LABELS, topic)
-    ? TOPIC_DISPLAY_LABELS[topic]
+  const key = canonicalTopicKey(topic);
+  return Object.hasOwn(TOPIC_DISPLAY_LABELS, key)
+    ? TOPIC_DISPLAY_LABELS[key]
     : topic;
 }
 
 // EventLog cards: what the user reads instead of a topic string. Keys are the
-// REAL broker topics; values are patient-facing (no topics, no QoS numbers).
+// canonical leaf topics; values are patient-facing (no topics, no QoS numbers).
 // Kept separate from TOPIC_DISPLAY_LABELS, which the diagnostics screens still
 // use to show topic-shaped names.
 export const TOPIC_EVENT_LABELS = {
@@ -62,8 +71,9 @@ export const TOPIC_EVENT_LABELS = {
 
 export function topicEventLabel(topic) {
   if (typeof topic !== 'string' || topic.length === 0) return '—';
-  return Object.hasOwn(TOPIC_EVENT_LABELS, topic)
-    ? TOPIC_EVENT_LABELS[topic]
+  const key = canonicalTopicKey(topic);
+  return Object.hasOwn(TOPIC_EVENT_LABELS, key)
+    ? TOPIC_EVENT_LABELS[key]
     : topic;
 }
 

@@ -19,7 +19,7 @@ const TIER_CONFIG = {
   Background: { bg: '#1a1a1a', text: '#9ca3af', border: '#374151',
                 label: tierLongLabel('Background'),  dot: '#6b7280' },
 };
-// Code identifiers (band/tier keys, currentData.tier comparisons, sleep/<tier>
+// Code identifiers (band/tier keys, currentData.tier comparisons, patient/<id>/sleep/<tier>
 // topics) stay untouched — user-facing wording lives in config/displayText.js.
 
 // No-data styling: the SleepContext initial state is a placeholder, so before
