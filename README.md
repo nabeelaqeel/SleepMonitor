@@ -238,6 +238,7 @@ measured delivery and estimated latency.
 | After account/link changes | `./deploy/sync-mqtt-auth.sh` (regenerates `mosquitto/passwd` + `mosquitto/acl`, SIGHUP reload; `--dry-run` / `--no-reload` flags) |
 | Start/stop simulated watches | `./deploy/watch-up.sh --all` / `./deploy/watch-down.sh --all` (`deploy/watches.conf`, containers `sleep-pub-<device>`) |
 | Garmin nightly pull (host cron) | `.venv-dev/bin/python -m garmin.patient_job --all --date YYYY-MM-DD` (see `docs/DEMO_SETUP.md` §6.2) |
+| Install/repair Garmin worker + cron lines | `./deploy/garmin-worker-setup.sh [--dry-run]` — runs automatically in `deploy-staging` on each push to `staging`; logs to repo-local `logs/garmin-worker.log` (see `docs/DEMO_SETUP.md` §6.2, `docs/CI_CD.md`) |
 
 Authenticated tap of the live pipeline (the broker is locked, so anonymous
 `mosquitto_sub` is refused; topics are namespaced per patient):
@@ -375,7 +376,7 @@ SleepMonitor/
 ├── ingest/                           # MQTT patient/+/... → PostgreSQL ingest worker
 ├── api/                              # Auth backend — FastAPI, bcrypt + JWT, MQTT creds, Garmin keys (docs/AUTH_API.md)
 ├── garmin/                           # Recorded-night adapter, Personal API fetcher, nightly patient_job.py
-├── deploy/                           # bootstrap, deploy-update, sync-mqtt-auth, watch-up/down + watches.conf, build-apk
+├── deploy/                           # bootstrap, deploy-update, sync-mqtt-auth, garmin-worker-setup, watch-up/down + watches.conf, build-apk
 ├── mosquitto/                        # Locked broker config (server-local passwd + acl generated, gitignored)
 ├── postgres/init/01_schema.sql       # Database schema (applied on first boot; incl. devices, garmin_keys)
 ├── benchmark/                        # Latency benchmark harness (single-clock)
