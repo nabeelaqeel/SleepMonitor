@@ -138,8 +138,8 @@ Every context consumer re-renders on every MQTT message. At the demo scale (two 
 | Piece | Role |
 |---|---|
 | Watch launcher (`deploy/watches.conf`, `deploy/watch-up.sh`, `deploy/watch-down.sh`) | One config line per simulated watch (`device_id \| patient_id \| csv_path \| loop \| interval`) starts one detached `sleep-pub-<device>` container on the compose stack with `PATIENT_ID` = the patient's account UUID. A non-baked CSV (Garmin night) is host-local and bind-mounted read-only at `/data/watch.csv` (`deploy/watch-up.sh:171-193,217-238`). The publisher derives the patient credential from `PATIENT_ID` + `MQTT_AUTH_SECRET` — no credential editing per watch |
-| Nightly Garmin pull (`garmin/patient_job.py`, host cron) | For each active `garmin_keys` row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`garmin/patient_job.py:272-367`) |
-| Garmin Connect card (`app/screens/DeviceScreen.js:425-559`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:459-483`); `PUT /garmin/key` also auto-binds the caller's `garmin-<patient_uuid>` device row (`api/main.py:505-511,560-587`). The server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status. The Garmin card and the simulated-band bind form render only while `GET /devices` returns an empty list (`DeviceScreen.js:310-311,423-608`) |
+| Garmin pull (`garmin/patient_job.py`, host cron) | Two modes select `garmin_keys` rows. `--queued` (host cron every minute, `flock`) selects `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:168-180,440-447,537-538`) — the flag `PUT /garmin/key` sets on save/re-save (`api/db.py:512-547`) — so a new key fetches the current night within ~1 min (if Garmin has no night yet it records `no_data`; the nightly sweep retries). `--all` (nightly cron) selects every active row (`:155-166`). For each row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`queued \| ok \| no_data \| auth_failed \| rate_limited \| adapter_refused:<Class> \| publish_failed`; `garmin/patient_job.py:131-146,213-229,266-287,290-385`) |
+| Garmin Connect card (`app/screens/DeviceScreen.js:431-565`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:459-483`); `PUT /garmin/key` sets `last_fetch_status='queued'` (`api/db.py:512-547`) and also auto-binds the caller's `garmin-<patient_uuid>` device row (`api/main.py:505-511,560-587`). The server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status; `queued` renders as **Fetch queued** (`DeviceScreen.js:30-37,50-64`). The Garmin card and the simulated-band bind form render only while `GET /devices` returns an empty list (`DeviceScreen.js:316-317,429-613`) |
 
 ---
 
@@ -249,27 +249,28 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
   `POST /auth/link-doctor`, plus the Garmin key endpoints below
   (`apiAuth.js:459-483`).
 - **Option-card visibility:** the **Garmin Connect** card
-  (`DeviceScreen.js:425-559`) and the **Connect watch (simulated band)** bind
-  form (`:561-606`) render only when `GET /devices` has loaded successfully
-  and returned an empty list (`showConnectOptions`, `:310-311`). With any
+  (`DeviceScreen.js:431-565`) and the **Connect watch (simulated band)** bind
+  form (`:567-612`) render only when `GET /devices` has loaded successfully
+  and returned an empty list (`showConnectOptions`, `:316-317`). With any
   device listed, only My Devices and the My Doctor (link-doctor) card remain —
   and Garmin Connect appears before the simulated-band form. Saving a Garmin
   key reloads devices, so the auto-created `garmin-<patient_uuid>` device
-  hides both cards immediately (`handleSaveGarmin`, `:226-254`); removing the
+  hides both cards immediately (`handleSaveGarmin`, `:232-260`); removing the
   last device brings them back.
 - **My Devices:** each row shows display name, `device_id`, connected date, a
-  **Bound** badge and a **Remove** button (`DeviceRow`, `:67-103` →
-  `handleRemoveDevice`, `:274-300`), calling `DELETE /devices/{device_id}`.
+  **Bound** badge and a **Remove** button (`DeviceRow`, `:73-109` →
+  `handleRemoveDevice`, `:280-306`), calling `DELETE /devices/{device_id}`.
   Deleting the caller's derived Garmin row also clears their Garmin key in the
   same transaction, so the Garmin card returns `Not configured`; deleting any
   other device leaves the key untouched. Per-row delete errors render inline;
   a failed devices load renders "Devices unavailable" with a pull-to-refresh
-  hint (`:393-408`).
+  hint (`:399-415`).
 - **Garmin Connect card:** masked Personal API
   key input (secure text entry), optional `YYYY-MM-DD` expiry, Save Key /
   Remove buttons, and a status box showing Configured/Not configured,
   `•••• <key_last4>`, expiry, last fetch night and human-mapped last fetch
-  status (`formatGarminFetchStatus`, `:30-57`). The card carries the terms note
+  status (`formatGarminFetchStatus`, `:30-64`; `queued` → **Fetch queued**,
+  set by `PUT /garmin/key`). The card carries the terms note
   ("Uses your own Garmin Personal API key; recorded overnight data only …").
   The saved key is never displayed; a 503 from the API surfaces inline when
   `GARMIN_KEY_ENC_KEY` is unset.

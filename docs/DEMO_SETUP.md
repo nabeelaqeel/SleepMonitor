@@ -6,7 +6,7 @@ one-server runbook for demo day. Audience: the project owner presenting, and
 evaluators reading the repo.
 
 **Last updated:** 2026-12-23
-**Branch:** `feature/watch-connect-ux` (Device UX: option-card visibility, Garmin auto-device, `DELETE /devices/{device_id}`; base `feature/real-use`)
+**Branch:** `feature/garmin-auto-fetch` (auto-fetch on key save: `last_fetch_status='queued'`, `patient_job --queued` worker + host cron; base `feature/watch-connect-ux`)
 
 > **Cross-references:** database/ingest internals live in
 > [`DATABASE.md`](DATABASE.md), login + seeded accounts + MQTT credential
@@ -274,46 +274,66 @@ runs automatically before the broker's first start (`deploy/bootstrap.sh:285-324
 A newly registered/linked account cannot connect (or an unlinked doctor keeps
 read access) until the next sync.
 
-### 6.2 Garmin Connect key and nightly job (per patient)
+### 6.2 Garmin Connect key, queued fetch and nightly job (per patient)
 
 - **Patient side:** in the app's **My Device → Garmin Connect** card
-  (`app/screens/DeviceScreen.js:425-559`, shown only while `GET /devices`
-  is empty — `:310-311`) the patient pastes their own Garmin Personal API
+  (`app/screens/DeviceScreen.js:431-565`, shown only while `GET /devices`
+  is empty — `:316-317`) the patient pastes their own Garmin Personal API
   key (masked input) and optional expiry date, then Save
   (`PUT /garmin/key`, `app/auth/apiAuth.js:459-469`). Saving auto-binds the
   patient's `garmin-<full-uuid>` device row (`Garmin Connect`) in the same
-  request (`api/main.py:560-587`); the card then hides and the watch appears
-  under My Devices. The server encrypts the key with Fernet
+  request (`api/main.py:560-587`) and stores `last_fetch_status='queued'`
+  (`api/db.py:512-547`; re-saving re-queues with `status='active'`,
+  `updated_at` bumped, `last_fetch_night` preserved); the card then hides and
+  the watch appears under My Devices. The server encrypts the key with Fernet
   (`GARMIN_KEY_ENC_KEY`) and never returns it — while the card is visible it
   shows `•••• <last4>`, last fetch night and last fetch status
-  (`api/main.py:560-608`; `docs/AUTH_API.md`). The card carries the terms note:
-  own Personal API key, recorded overnight data only, personal/non-commercial
-  use. Missing `GARMIN_KEY_ENC_KEY` → card shows the API's 503 error, login
-  still works.
+  (`api/main.py:560-608`; `docs/AUTH_API.md`), with `queued` rendered as
+  **Fetch queued** (`app/screens/DeviceScreen.js:30-37`). The card carries the
+  terms note: own Personal API key, recorded overnight data only,
+  personal/non-commercial use. Missing `GARMIN_KEY_ENC_KEY` → card shows the
+  API's 503 error, login still works.
 - **Changing/removing the key in the app:** tap **Remove** on the
   `garmin-<full-uuid>` device row (`DELETE /devices/{device_id}`,
   `api/main.py:514-528`). That deletes the row and the stored key in one
   transaction (`api/db.py:485-509`); both connect-option cards return and
   Garmin Connect shows `Not configured`. Removing a non-Garmin device leaves
   the key untouched (`tests/test_api_devices.py`).
+- **Immediate fetch after key save (`--queued` worker, host cron):** Save
+  queues the row (`last_fetch_status='queued'`, `api/db.py:512-547`), and the
+  every-minute host cron picks it up: `--queued` selects only rows with
+  `status='active' AND last_fetch_status='queued'`
+  (`garmin/patient_job.py:168-180,440-447,537-538`) and runs the same
+  fetch → adapt → publish path, so a new key fetches the current night ~1 min
+  after save. This assumes the Garmin cloud already has the night (the watch
+  synced in the morning); if Garmin has no data yet the attempt records
+  `no_data` — which consumes the `queued` flag, keeps the key `active`
+  (`garmin/patient_job.py:131-146,213-229,266-287`) — and the nightly `--all`
+  run retries it. `--queued --dry-run` writes fixture/CSV only and leaves the
+  statuses `queued` (`garmin/patient_job.py:266-275,356-362`).
 - **Nightly pull (host cron on the server box):** `garmin/patient_job.py`
   fetches each active patient's previous night via the Personal API, adapts it
   with `garmin/adapter.py` (recorded/batch, `event = unlabeled`), writes raw +
   fixture/CSV under gitignored per-patient dirs, binds device
   `garmin-<patient_uuid>` and publishes once through the unchanged publisher
-  as `p-<patient_uuid>` (`garmin/patient_job.py:272-367`;
+  as `p-<patient_uuid>` (`garmin/patient_job.py:290-385`;
   [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
   `garmin/` stays out of the shared image,
   so the job runs from the repo checkout with the host venv (install
-  `api/requirements.txt` for psycopg2 + cryptography). Recommended cron line
-  (after the morning watch sync; server-local date = Garmin sleep calendar
-  date):
+  `api/requirements.txt` for psycopg2 + cryptography). Install **both** cron
+  lines once on the host (`crontab -e`): the every-minute queued worker
+  (`flock -n` prevents overlapping runs; date pinned to
+  `Asia/Kuala_Lumpur` = Garmin sleep calendar date) and the nightly `--all`
+  sweep after the morning watch sync (`--all` selects every active row,
+  queued included, `garmin/patient_job.py:155-166`; server-local date):
 
   ```cron
+  * * * * * cd /opt/SleepMonitor && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --queued --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> /var/log/sleepmonitor-garmin.log 2>&1
   17 7 * * * cd /opt/SleepMonitor && .venv-dev/bin/python -m garmin.patient_job --all --date "$(date +\%F)"
   ```
 
-  Dry-run one night first (writes fixture/CSV, skips device/publish/status):
+  Dry-run one night first (writes fixture/CSV, skips device/publish/status;
+  `--queued --dry-run` leaves the selected rows `queued`):
 
   ```bash
   .venv-dev/bin/python -m garmin.patient_job --patient-id 00000000-0000-0000-0000-000000000004 --date 2026-12-24 --dry-run
@@ -321,9 +341,10 @@ read access) until the next sync.
 
   Per-patient failure isolation: one patient's error never aborts the loop;
   outcomes are bounded codes recorded on `garmin_keys.last_fetch_status`
-  (`ok | no_data | auth_failed | rate_limited | adapter_refused:<Class> |
-  publish_failed`; `auth_failed` flips the key to `invalid` until the patient
-  re-saves it) (`garmin/patient_job.py:127-142,297-328`). Post-night AI stays
+  (`queued` set by key save, then `ok | no_data | auth_failed | rate_limited |
+  adapter_refused:<Class> | publish_failed`; `auth_failed` flips the key to
+  `invalid` until the patient re-saves it)
+  (`garmin/patient_job.py:131-146,213-229,266-287,290-385`). Post-night AI stays
   **manual** (`ai.recommend --patient-id <uuid> --publish`).
 
 ---
@@ -375,7 +396,7 @@ flip of the active `DATABASE_URL` line (`docker-compose.aws.yml:6-15,28-33`).
 | 4 | Alerts tab | Persisted history merged with live Critical/Important events, no duplicates | `DoctorAlertsScreen.js:55`, `alertHistory.js:19-23` |
 | 5 | Logout → login `patient@sleep.com` / `1234` | Own live readings, timeline, stats | `app/App.js:204-207`, `SleepContext.js:611-631` |
 | 6 | New account via Google | Zeros / `Waiting...` placeholder — by design (no stream is aimed at that account id) | `HomeScreen.js:37-39` |
-| 7 | My Device (empty device list) → Garmin Connect | Save a Personal API key → `garmin-<patient_uuid>` (`Garmin Connect`) appears under My Devices and both option cards hide; tap Remove on that device row → notice `Watch removed; Garmin key cleared`, both cards return with Garmin Connect `Not configured` | `DeviceScreen.js:310-311,425-559`, `api/main.py:514-528,560-587` |
+| 7 | My Device (empty device list) → Garmin Connect | Save a Personal API key → `garmin-<patient_uuid>` (`Garmin Connect`) appears under My Devices and both option cards hide; tap Remove on that device row → notice `Watch removed; Garmin key cleared`, both cards return with Garmin Connect `Not configured` | `DeviceScreen.js:316-317,431-565`, `api/main.py:514-528,560-587` |
 | 8 | (Optional) `--ai-demo` stack | AI band card cycles healthy → monitor → apnea for the demo patient | `docker-compose.aws.yml:143-155`, `SleepContext.js:332-341` |
 
 ### 7.3 Watch the wire while presenting
@@ -506,8 +527,8 @@ single-stream (§8).
   device between patients is a database operation, not a feature.
 - **Device option cards hide once any device is listed.** My Device renders
   the Garmin Connect card and the Connect watch (simulated band) form only
-  when `GET /devices` returns no rows (`app/screens/DeviceScreen.js:310-311,
-  423-608`); the Garmin key path auto-binds `garmin-<full-uuid>` on first
+  when `GET /devices` returns no rows (`app/screens/DeviceScreen.js:316-317,
+  431-613`); the Garmin key path auto-binds `garmin-<full-uuid>` on first
   save, so changing/removing the key in the app means tapping **Remove** on
   that device row (`DELETE /devices/{device_id}`, which clears the key in the
   same transaction) and then saving again. Removing a non-Garmin device keeps

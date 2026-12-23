@@ -147,7 +147,7 @@ def test_put_encrypts_at_rest_and_status_never_returns_key(pg, garmin_key):
     assert key_last4 == "1234"
     assert expires_on == "2027-01-31"
     assert status == "active"
-    assert fetch_status is None
+    assert fetch_status == "queued"
 
     stored = api.db.get_garmin_key_encrypted(patient_id)
     assert stored is not None
@@ -170,7 +170,7 @@ def test_put_encrypts_at_rest_and_status_never_returns_key(pg, garmin_key):
     assert status_body["expires_on"] == "2027-01-31"
     assert status_body["last_fetch_at"] is None
     assert status_body["last_fetch_night"] is None
-    assert status_body["last_fetch_status"] is None
+    assert status_body["last_fetch_status"] == "queued"
     assert plaintext not in s.text
     assert "api_key" not in status_body
 
@@ -244,7 +244,8 @@ def test_put_does_not_steal_conflicting_garmin_device(pg, garmin_key):
     assert client.get("/devices", headers=_auth(token)).json()["devices"] == []
 
 
-def test_put_replaces_key_and_clears_stale_fetch_status(pg, garmin_key):
+@pytest.mark.parametrize("previous_status", ["ok", "auth_failed"])
+def test_put_replaces_key_and_queues_fetch(pg, garmin_key, previous_status):
     patient_id, token = _make_user(pg, "patient")
     first = client.put(
         "/garmin/key", json={"api_key": "first-key-1111"}, headers=_auth(token)
@@ -255,10 +256,10 @@ def test_put_replaces_key_and_clears_stale_fetch_status(pg, garmin_key):
         UPDATE garmin_keys
         SET status = 'invalid', last_fetch_at = NOW(),
             last_fetch_night = DATE '2026-12-22',
-            last_fetch_status = 'auth_failed'
+            last_fetch_status = %s
         WHERE patient_id = %s::uuid
         """,
-        (patient_id,),
+        (previous_status, patient_id),
     )
     r = client.put(
         "/garmin/key",
@@ -279,8 +280,11 @@ def test_put_replaces_key_and_clears_stale_fetch_status(pg, garmin_key):
     encrypted, status, fetch_status, fetch_night = rows[0]
     assert Fernet(garmin_key).decrypt(bytes(encrypted)) == b"second-key-2222"
     assert status == "active"
-    assert fetch_status is None
+    assert fetch_status == "queued"
     assert fetch_night == "2026-12-22"
+    assert client.get(
+        "/garmin/status", headers=_auth(token)
+    ).json()["last_fetch_status"] == "queued"
 
 
 def test_delete_is_idempotent_and_scoped_to_caller(pg, garmin_key):

@@ -271,6 +271,12 @@ python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<
 > Personal API fetcher is `garmin/fetch_personal_api.py`
 > (`tests/test_fetch_personal_api.py`); the per-patient nightly pull is
 > `garmin/patient_job.py` (`docs/design/real-use-hardening.md` §C).
+> The job has two host-cron modes: `--queued` (every minute, `flock`) selects
+> rows with `status='active' AND last_fetch_status='queued'`
+> (`garmin/patient_job.py:168-180,440-447,537-538`) — the flag set by
+> `PUT /garmin/key` on save/re-save (`api/db.py:512-547`) — and `--all` sweeps
+> active rows nightly (`docs/DEMO_SETUP.md` §6.2). `--queued --dry-run` leaves
+> the selected rows `queued` (`garmin/patient_job.py:266-275`).
 
 ### Column Headers
 
@@ -331,9 +337,11 @@ minute, spo2, hr, hrv, motion, event
   (`patientStates`). No ingest or schema change is involved
   (`tests/test_dual_stream.py`). The launcher `deploy/watch-up.sh` starts both
   watch containers from `deploy/watches.conf` (`docs/DEMO_SETUP.md` §7.4).
-- Per-patient Garmin nights fetched by the nightly job live under gitignored
+- Per-patient Garmin nights fetched by the job (`--queued` within ~1 min of a
+  key save via `last_fetch_status='queued'`, `api/db.py:512-547`, or the
+  nightly `--all`) live under gitignored
   `data/garmin/patients/<uuid>/<night>.json|.csv` and publish as device
-  `garmin-<full-uuid>` (`garmin/patient_job.py:103-105,272-367`); the replayed
+  `garmin-<full-uuid>` (`garmin/patient_job.py:107-109,290-385`); the replayed
   CSV keeps the same `minute,spo2,hr,hrv,motion,event` contract above.
 
 ---

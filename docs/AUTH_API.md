@@ -106,7 +106,7 @@ and provision accounts separately). Three consequences:
 | POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller — `{device}` or 401/403/409/422 |
 | DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key |
 | PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest and auto-bind their `garmin-<patient_uuid>` device row — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
-| GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` or 401/403/503 |
+| GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` (`last_fetch_status` is `queued` right after a key save) or 401/403/503 |
 | DELETE | `/garmin/key` (patient) | Remove the stored Garmin key (idempotent) — `{configured: false}` or 401/403/503 |
 | GET | `/admin/users` (admin) | Every account — id, name, email, role, created_at |
 | POST | `/admin/users` (admin) | Provision an account with any role (admin included) |
@@ -189,8 +189,8 @@ malformed (`api/main.py:259-276`).
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'`, clears stale `last_fetch_status`, then auto-binds the caller's `garmin-<patient_uuid>` device (`Garmin Connect`) |
-| `GET` | `/garmin/status` | — | `200 {configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}`; `configured: false` with nulls when no row exists |
+| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'` and `last_fetch_status='queued'` (a re-save re-queues; `updated_at` bumped, `last_fetch_night` preserved; `api/db.py:512-547`), then auto-binds the caller's `garmin-<patient_uuid>` device (`Garmin Connect`) |
+| `GET` | `/garmin/status` | — | `200 {configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}`; `last_fetch_status` may be `"queued"` after a key save; `configured: false` with nulls when no row exists |
 | `DELETE` | `/garmin/key` | — | `200 {configured: false}` (idempotent, deletes only the caller's row) |
 
 - The API key is encrypted with `cryptography.fernet.Fernet` using
@@ -202,10 +202,14 @@ malformed (`api/main.py:259-276`).
   `expires_on` date) are 422 (`api/main.py:183-185`, `tests/test_api_garmin.py`).
 - Each patient can touch only their own row (`claims["sub"]`); admin/doctor
   have no endpoint to read any key (`api/main.py:560-608`).
-- The nightly host job records outcomes on `last_fetch_at` / `last_fetch_night`
-  / `last_fetch_status` (`ok | no_data | auth_failed | rate_limited |
-  adapter_refused:<Class> | publish_failed`); HTTP 401/403 flips `status` to
-  `invalid` until the patient saves a key again, which resets it to `active`.
+- The host job records outcomes on `last_fetch_at` / `last_fetch_night` /
+  `last_fetch_status` (`queued` is set by `PUT /garmin/key`, then the worker
+  writes `ok | no_data | auth_failed | rate_limited | adapter_refused:<Class> |
+  publish_failed`; `garmin/patient_job.py:131-146,213-229,440-447,537-538`);
+  HTTP 401/403 flips `status` to `invalid` until the patient saves a key
+  again, which resets it to `active` and re-queues the fetch. The
+  every-minute `--queued` host cron (`docs/DEMO_SETUP.md` §6.2) consumes the
+  `queued` flag; `--queued --dry-run` leaves it `queued`.
 
 ---
 
@@ -475,7 +479,7 @@ startup.
   only — the real invalidation signal is HTTP 401/403 from Garmin.
 * **Garmin card visibility depends on an empty device list.** The Garmin
   Connect card (save/replace/remove key) renders only when `GET /devices`
-  returns no rows (`app/screens/DeviceScreen.js:310-311,423`); once the
+  returns no rows (`app/screens/DeviceScreen.js:316-317,431`); once the
   auto-created `garmin-<patient_uuid>` row is listed, the patient removes that
   device row (which also clears the key in the same transaction) and re-saves.
   `PUT`/`DELETE /garmin/key` remain available independently via the API.

@@ -10,6 +10,7 @@ import json
 import logging
 import subprocess
 import sys
+import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from garmin import patient_job
 
 PATIENT_ID = "11111111-2222-4333-8444-555555555555"
 OTHER_PATIENT_ID = "99999999-8888-4777-8666-555555555555"
+THIRD_PATIENT_ID = "22222222-3333-4444-8555-666666666666"
 NIGHT = "2026-12-23"
 FAKE_KEY = "sentinel-personal-api-key-123"
 FAKE_TOKEN = "aGVhZGVy.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln"
@@ -135,15 +137,30 @@ class FakeStore:
         records: list[patient_job.KeyRecord],
         *,
         device_conflicts: set[str] | None = None,
+        row_status: dict[str, tuple[str, str | None]] | None = None,
     ):
         self.records = {record.patient_id: record for record in records}
         self.active = list(records)
         self.device_conflicts = device_conflicts or set()
         self.device_binds: list[tuple[str, str]] = []
         self.outcomes: list[dict[str, Any]] = []
+        # patient_id -> (status, last_fetch_status); unset rows are active.
+        defaults = {record.patient_id: ("active", None) for record in records}
+        self.row_status = defaults | (row_status or {})
 
     def list_active_keys(self) -> list[patient_job.KeyRecord]:
-        return list(self.active)
+        return [
+            record
+            for record in self.active
+            if self.row_status[record.patient_id][0] == "active"
+        ]
+
+    def list_queued_keys(self) -> list[patient_job.KeyRecord]:
+        return [
+            record
+            for record in self.active
+            if self.row_status[record.patient_id] == ("active", "queued")
+        ]
 
     def get_key(self, patient_id: str) -> patient_job.KeyRecord | None:
         return self.records.get(patient_id)
@@ -162,6 +179,11 @@ class FakeStore:
                 "status": status,
                 "invalidate_key": invalidate_key,
             }
+        )
+        current, _ = self.row_status[patient_id]
+        self.row_status[patient_id] = (
+            "invalid" if invalidate_key else current,
+            status,
         )
 
 
@@ -702,7 +724,7 @@ def test_cli_help_documents_options(capsys):
         patient_job.main(["--help"])
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
-    for flag in ("--all", "--patient-id", "--date", "--dry-run"):
+    for flag in ("--all", "--queued", "--patient-id", "--date", "--dry-run"):
         assert flag in out
 
 
@@ -710,15 +732,24 @@ def test_cli_parser_requires_exclusive_selection():
     parser = patient_job.build_parser()
     args = parser.parse_args(["--all", "--date", NIGHT])
     assert args.all is True
+    assert args.queued is False
     assert args.patient_id is None
     assert args.date == NIGHT
     args = parser.parse_args(["--patient-id", PATIENT_ID, "--date", NIGHT])
     assert args.patient_id == PATIENT_ID
     assert args.all is False
+    assert args.queued is False
+    args = parser.parse_args(["--queued", "--date", NIGHT])
+    assert args.queued is True
+    assert args.all is False
+    assert args.patient_id is None
+    assert args.date == NIGHT
 
     for bad in (
         [],
         ["--all", "--patient-id", PATIENT_ID],
+        ["--queued", "--all"],
+        ["--queued", "--patient-id", PATIENT_ID],
         ["--date", NIGHT],
     ):
         with pytest.raises(SystemExit) as excinfo:
@@ -820,3 +851,225 @@ def test_cli_main_all_with_no_active_keys_is_noop(tmp_path, monkeypatch, capsys)
     )
     assert code == 0
     assert capsys.readouterr().out == ""
+
+
+# ── --queued selection and status consumption ────────────────
+
+
+def test_postgres_store_list_queued_keys_query_filters_active_and_queued(
+    monkeypatch,
+):
+    executed: list[str] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append(sql)
+
+        def fetchall(self):
+            return [(PATIENT_ID, memoryview(b"cipher"))]
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    fake_psycopg2 = types.SimpleNamespace(connect=lambda _dsn: FakeConnection())
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_psycopg2)
+    store = patient_job.PostgresKeyStore("postgresql://unused")
+
+    assert store.list_queued_keys() == [
+        patient_job.KeyRecord(patient_id=PATIENT_ID, api_key_enc=b"cipher")
+    ]
+    queued_sql = " ".join(executed[-1].split())
+    assert "status = 'active'" in queued_sql
+    assert "last_fetch_status = 'queued'" in queued_sql
+    assert "ORDER BY patient_id" in queued_sql
+
+    assert store.list_active_keys() == [
+        patient_job.KeyRecord(patient_id=PATIENT_ID, api_key_enc=b"cipher")
+    ]
+    active_sql = " ".join(executed[-1].split())
+    assert "status = 'active'" in active_sql
+    assert "last_fetch_status" not in active_sql
+
+
+def test_cli_main_queued_selects_only_active_queued_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    queued = make_record(PATIENT_ID, enc_key=enc_key)
+    already_fetched = make_record(OTHER_PATIENT_ID, enc_key=enc_key)
+    invalid_queued = make_record(THIRD_PATIENT_ID, enc_key=enc_key)
+    store = FakeStore(
+        [queued, already_fetched, invalid_queued],
+        row_status={
+            PATIENT_ID: ("active", "queued"),
+            OTHER_PATIENT_ID: ("active", "ok"),
+            THIRD_PATIENT_ID: ("invalid", "queued"),
+        },
+    )
+    transport = FakeTransport(data_responses(make_raw()))
+
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT],
+        store=store,
+        transport=transport,
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out.splitlines() == [f"{PATIENT_ID} {NIGHT} ok"]
+    assert store.outcomes == [
+        {
+            "patient_id": PATIENT_ID,
+            "night": NIGHT,
+            "status": "ok",
+            "invalidate_key": False,
+        }
+    ]
+    assert store.row_status[PATIENT_ID] == ("active", "ok")
+    assert store.row_status[OTHER_PATIENT_ID] == ("active", "ok")
+    assert store.row_status[THIRD_PATIENT_ID] == ("invalid", "queued")
+
+
+def test_cli_main_all_still_includes_queued_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    record = make_record(enc_key=enc_key)
+    store = FakeStore([record], row_status={PATIENT_ID: ("active", "queued")})
+    transport = FakeTransport(data_responses(make_raw()))
+
+    code = patient_job.main(
+        ["--all", "--date", NIGHT],
+        store=store,
+        transport=transport,
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert f"{PATIENT_ID} {NIGHT} ok" in capsys.readouterr().out
+    assert store.row_status[PATIENT_ID] == ("active", "ok")
+
+
+def test_cli_main_queued_no_data_consumes_queue_and_stays_active(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    record = make_record(enc_key=enc_key)
+    store = FakeStore([record], row_status={PATIENT_ID: ("active", "queued")})
+    raw = make_raw()
+    raw["sleep"] = {}
+    transport = FakeTransport(data_responses(raw))
+
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT],
+        store=store,
+        transport=transport,
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert f"{PATIENT_ID} {NIGHT} no_data" in capsys.readouterr().out
+    assert store.row_status[PATIENT_ID] == ("active", "no_data")
+    assert store.outcomes[0]["invalidate_key"] is False
+    assert store.list_queued_keys() == []
+
+
+def test_cli_main_queued_auth_failed_flips_key_invalid(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    record = make_record(enc_key=enc_key)
+    store = FakeStore([record], row_status={PATIENT_ID: ("active", "queued")})
+    responses = data_responses(make_raw())
+    responses[fetcher.TOKEN_PATH] = (401, b"unauthorized")
+    transport = FakeTransport(responses)
+
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT],
+        store=store,
+        transport=transport,
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert f"{PATIENT_ID} {NIGHT} auth_failed" in capsys.readouterr().out
+    assert store.row_status[PATIENT_ID] == ("invalid", "auth_failed")
+    assert store.outcomes[0]["invalidate_key"] is True
+
+
+def test_cli_main_queued_dry_run_leaves_status_unchanged(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    record = make_record(enc_key=enc_key)
+    store = FakeStore([record], row_status={PATIENT_ID: ("active", "queued")})
+    transport = FakeTransport(data_responses(make_raw()))
+
+    def fail_publish(_csv: Path, _patient_id: str) -> bool:
+        raise AssertionError("publisher must not run in dry-run")
+
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT, "--dry-run"],
+        store=store,
+        transport=transport,
+        publish=fail_publish,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert f"{PATIENT_ID} {NIGHT} ok" in capsys.readouterr().out
+    assert store.row_status[PATIENT_ID] == ("active", "queued")
+    assert store.outcomes == []
+    assert store.device_binds == []
+    assert (tmp_path / "patients" / PATIENT_ID / f"{NIGHT}.csv").is_file()
+
+
+def test_cli_main_queued_empty_queue_prints_summary_and_exits_zero(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+
+    class FailOnFetchTransport:
+        def __call__(self, *_args, **_kwargs):
+            raise AssertionError("empty queue must not fetch")
+
+    store = FakeStore([])
+    code = patient_job.main(
+        ["--queued", "--date", NIGHT],
+        store=store,
+        transport=FailOnFetchTransport(),
+        publish=lambda _csv, _pid: False,
+        enc_key=new_enc_key(),
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "no queued garmin_keys rows" in captured.out
+    assert store.outcomes == []

@@ -230,7 +230,7 @@ upgrade on API start):
 | `status` | VARCHAR(16) NOT NULL, default `'active'` | `CHECK (status IN ('active', 'invalid'))` — `invalid` only after HTTP 401/403 from Garmin; re-saving the key resets to `active` |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last key save |
 | `last_fetch_at` / `last_fetch_night` | TIMESTAMPTZ / DATE | Last nightly job attempt and its sleep calendar date |
-| `last_fetch_status` | VARCHAR(120) | Bounded code: `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:127-142,297-328`) |
+| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:512-547`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:131-146,213-229,266-287`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:168-180,440-447,537-550`; `docs/DEMO_SETUP.md` §6.2) |
 
 The API's `/garmin/key|status` endpoints are patient-only and return only
 `key_last4` + status fields (`api/main.py:560-608`, `api/db.py:512-600`); the

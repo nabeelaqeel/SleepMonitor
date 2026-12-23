@@ -29,6 +29,7 @@ const LINKED_DOCTOR_KEY = 'linked_doctor';
 
 const GARMIN_FETCH_STATUS_LABELS = {
   ok: 'OK',
+  queued: 'Fetch queued',
   no_data: 'No data',
   auth_failed: 'Key invalid',
   rate_limited: 'Rate limited',
@@ -51,7 +52,12 @@ function garminFetchStatusColor(status) {
   const code = String(status);
   if (code === 'ok') return '#4ade80';
   if (code === 'auth_failed' || code === 'publish_failed') return '#f87171';
-  if (code === 'no_data' || code === 'rate_limited' || code.startsWith('adapter_refused:')) {
+  if (
+    code === 'queued' ||
+    code === 'no_data' ||
+    code === 'rate_limited' ||
+    code.startsWith('adapter_refused:')
+  ) {
     return '#fbbf24';
   }
   return '#9ca3af';

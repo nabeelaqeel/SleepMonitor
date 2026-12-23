@@ -7,6 +7,7 @@ and adapter modules remain stdlib-only.
 
 CLI:
     .venv-dev/bin/python -m garmin.patient_job --all --date 2026-12-24
+    .venv-dev/bin/python -m garmin.patient_job --queued --date 2026-12-24
     .venv-dev/bin/python -m garmin.patient_job --patient-id <uuid> --date 2026-12-24
 """
 
@@ -64,6 +65,9 @@ class KeyStore(Protocol):
 
     def list_active_keys(self) -> list[KeyRecord]:
         """Return every garmin_keys row with status='active'."""
+
+    def list_queued_keys(self) -> list[KeyRecord]:
+        """Return every active garmin_keys row queued by a key save."""
 
     def get_key(self, patient_id: str) -> KeyRecord | None:
         """Return the patient's garmin_keys row regardless of status."""
@@ -155,6 +159,20 @@ class PostgresKeyStore:
             cur.execute(
                 "SELECT patient_id::text, api_key_enc FROM garmin_keys "
                 "WHERE status = 'active' ORDER BY patient_id"
+            )
+            return [
+                KeyRecord(patient_id=row[0], api_key_enc=bytes(row[1]))
+                for row in cur.fetchall()
+            ]
+
+    def list_queued_keys(self) -> list[KeyRecord]:
+        import psycopg2
+
+        with psycopg2.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT patient_id::text, api_key_enc FROM garmin_keys "
+                "WHERE status = 'active' AND last_fetch_status = 'queued' "
+                "ORDER BY patient_id"
             )
             return [
                 KeyRecord(patient_id=row[0], api_key_enc=bytes(row[1]))
@@ -420,6 +438,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="process every garmin_keys row whose status is active",
     )
     selection.add_argument(
+        "--queued",
+        action="store_true",
+        help=(
+            "process only garmin_keys rows whose status is active and "
+            "last_fetch_status is queued"
+        ),
+    )
+    selection.add_argument(
         "--patient-id",
         metavar="UUID",
         help="process one patient's garmin_keys row regardless of status",
@@ -508,6 +534,8 @@ def main(
                 print(f"error: no garmin_keys row for patient {patient_id}", file=sys.stderr)
                 return 2
             records = [record]
+        elif args.queued:
+            records = store.list_queued_keys()
         else:
             records = store.list_active_keys()
     except Exception as exc:  # noqa: BLE001 - driver/DB errors
@@ -515,7 +543,10 @@ def main(
         return 2
 
     if not records:
-        log.info("no active garmin_keys rows — nothing to do")
+        if args.queued:
+            print("no queued garmin_keys rows — nothing to do")
+        else:
+            log.info("no active garmin_keys rows — nothing to do")
         return 0
 
     outcomes = run_job(

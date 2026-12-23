@@ -515,10 +515,11 @@ def upsert_garmin_key(
     key_last4: str,
     expires_on: date | None,
 ) -> dict:
-    """Store a patient's encrypted Garmin API key and reset fetch status.
+    """Store a patient's encrypted Garmin API key and queue a fetch.
 
-    Re-saving a key flips status back to active and clears any stale
-    last_fetch_status; the plaintext key never reaches the DB layer.
+    Re-saving a key flips status back to active and marks last_fetch_status
+    'queued' so the host worker picks up the fresh credentials immediately;
+    the plaintext key never reaches the DB layer.
     """
     with connection() as conn, conn.cursor() as cur:
         cur.execute(
@@ -526,14 +527,14 @@ def upsert_garmin_key(
             INSERT INTO garmin_keys
                 (patient_id, api_key_enc, key_last4, expires_on,
                  status, updated_at, last_fetch_status)
-            VALUES (%s, %s, %s, %s, 'active', NOW(), NULL)
+            VALUES (%s, %s, %s, %s, 'active', NOW(), 'queued')
             ON CONFLICT (patient_id) DO UPDATE
             SET api_key_enc = EXCLUDED.api_key_enc,
                 key_last4 = EXCLUDED.key_last4,
                 expires_on = EXCLUDED.expires_on,
                 status = 'active',
                 updated_at = NOW(),
-                last_fetch_status = NULL
+                last_fetch_status = 'queued'
             RETURNING key_last4, expires_on, updated_at
             """,
             (patient_id, psycopg2.Binary(api_key_enc), key_last4, expires_on),
