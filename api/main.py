@@ -17,9 +17,10 @@ Endpoints:
     PATCH /auth/me            → rename self (name only) | 401 | 422
     POST /devices/bind        → patient binds a device (registry) | 401 | 403 | 409 | 422
     GET  /devices             → the patient's bound devices | 401 | 403
+    DELETE /devices/{device_id} → patient removes own device (Garmin clears key) | 401 | 403 | 404
     GET  /patients            → the doctor's roster (linked patients + data snapshot) | 401 | 403
     GET  /alerts              → the doctor's alert history | 401 | 403
-    PUT  /garmin/key          → patient saves encrypted Garmin API key | 401 | 403 | 422 | 503
+    PUT  /garmin/key          → patient saves encrypted Garmin API key (auto-binds Garmin device) | 401 | 403 | 422 | 503
     GET  /garmin/status       → patient Garmin key/fetch status (no key) | 401 | 403 | 503
     DELETE /garmin/key        → patient deletes Garmin key (idempotent) | 401 | 403 | 503
     GET  /auth/verify         → Bearer-token claims echo  |  401
@@ -61,6 +62,7 @@ from api.db import (
     bind_device,
     create_user,
     db_health,
+    delete_device,
     delete_garmin_key,
     ensure_setup,
     find_user_by_pairing_code,
@@ -500,6 +502,32 @@ def list_my_devices(authorization: str = Header(default="")):
     return {"devices": list_devices(str(claims["sub"]))}
 
 
+_GARMIN_DEVICE_PREFIX = "garmin-"
+_GARMIN_DEVICE_DISPLAY_NAME = "Garmin Connect"
+
+
+def _garmin_device_id(patient_id: str) -> str:
+    """Must match garmin/patient_job.py's DEVICE_ID_PREFIX + full patient UUID."""
+    return f"{_GARMIN_DEVICE_PREFIX}{patient_id}"
+
+
+@app.delete("/devices/{device_id}")
+def remove_my_device(device_id: str, authorization: str = Header(default="")):
+    """Remove the calling patient's own device row (404 otherwise).
+
+    Deleting the derived Garmin device also clears the caller's Garmin key in
+    the same transaction so the nightly job stops.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients remove their devices")
+    patient_id = str(claims["sub"])
+    is_garmin_device = device_id == _garmin_device_id(patient_id)
+    if not delete_device(patient_id, device_id, clear_garmin_key=is_garmin_device):
+        raise HTTPException(status_code=404, detail="Device not found")
+    return {"removed": True, "garmin_key_cleared": is_garmin_device}
+
+
 @app.get("/patients")
 def patients_roster(authorization: str = Header(default="")):
     """The calling doctor's linked patients with their device/data snapshot.
@@ -540,13 +568,17 @@ def save_garmin_key(req: GarminKeyRequest, authorization: str = Header(default="
     if claims.get("role") != "patient":
         raise HTTPException(status_code=403, detail="Only patients manage Garmin keys")
     fernet = _garmin_fernet()
+    patient_id = str(claims["sub"])
     api_key = req.api_key
     row = upsert_garmin_key(
-        str(claims["sub"]),
+        patient_id,
         fernet.encrypt(api_key.encode()),
         api_key[-4:],
         req.expires_on,
     )
+    # Auto-register the Garmin device row before the nightly job runs; a row
+    # owned by another patient is left untouched and the key still saves.
+    bind_device(patient_id, _garmin_device_id(patient_id), _GARMIN_DEVICE_DISPLAY_NAME)
     return {
         "configured": True,
         "key_last4": row["key_last4"],

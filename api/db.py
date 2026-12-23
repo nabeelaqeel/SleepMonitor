@@ -482,6 +482,33 @@ def list_devices(patient_id: str) -> list[dict]:
     return [dict(zip(_DEVICE_COLS, row)) for row in rows]
 
 
+def delete_device(
+    patient_id: str, device_id: str, *, clear_garmin_key: bool = False
+) -> bool:
+    """Delete the caller's device row; optionally clear their Garmin key atomically.
+
+    Returns False when the device is absent or owned by another patient so
+    callers cannot distinguish the two cases.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM devices
+            WHERE device_id = %s AND patient_id = %s
+            RETURNING device_id
+            """,
+            (device_id, patient_id),
+        )
+        if cur.fetchone() is None:
+            return False
+        if clear_garmin_key:
+            cur.execute(
+                "DELETE FROM garmin_keys WHERE patient_id = %s",
+                (patient_id,),
+            )
+    return True
+
+
 def upsert_garmin_key(
     patient_id: str,
     api_key_enc: bytes,

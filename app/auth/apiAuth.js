@@ -427,6 +427,15 @@ export async function bindDevice(deviceId, displayName) {
   return body.device;
 }
 
+/** DELETE /devices/{id} (patient) — removes one of the caller's own devices;
+ *  deleting the derived Garmin device also clears the stored Garmin key. */
+export async function deleteDevice(deviceId) {
+  return authedFetch(`/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+    fallback: 'Could not remove device',
+  });
+}
+
 /** GET /auth/pairing-code (doctor) — the code the doctor shares with a patient. */
 export async function getPairingCode() {
   const body = await authedFetch('/auth/pairing-code', { fallback: 'Could not fetch pairing code' });

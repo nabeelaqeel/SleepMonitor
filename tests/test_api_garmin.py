@@ -188,6 +188,62 @@ def test_put_without_expiry_and_short_key_last4(pg, garmin_key):
     assert s.json()["expires_on"] is None
 
 
+def test_put_auto_registers_garmin_device(pg, garmin_key):
+    patient_id, token = _make_user(pg, "patient")
+    device_id = f"garmin-{patient_id}"
+    r = client.put(
+        "/garmin/key",
+        json={"api_key": "garmin-device-key-1234"},
+        headers=_auth(token),
+    )
+    assert r.status_code == 200
+    assert r.json()["configured"] is True
+
+    listed = client.get("/devices", headers=_auth(token))
+    assert listed.status_code == 200
+    devices = listed.json()["devices"]
+    assert [d["device_id"] for d in devices] == [device_id]
+    assert devices[0]["patient_id"] == patient_id
+    assert devices[0]["display_name"] == "Garmin Connect"
+
+    again = client.put(
+        "/garmin/key",
+        json={"api_key": "garmin-device-key-5678"},
+        headers=_auth(token),
+    )
+    assert again.status_code == 200
+    assert pg.query(
+        "SELECT patient_id::text, display_name FROM devices WHERE device_id = %s",
+        (device_id,),
+    ) == [(patient_id, "Garmin Connect")]
+    assert len(client.get("/devices", headers=_auth(token)).json()["devices"]) == 1
+
+
+def test_put_does_not_steal_conflicting_garmin_device(pg, garmin_key):
+    patient_id, token = _make_user(pg, "patient")
+    other_id, _ = _make_user(pg, "patient")
+    device_id = f"garmin-{patient_id}"
+    pg.execute(
+        "INSERT INTO devices (device_id, patient_id, display_name) "
+        "VALUES (%s, %s::uuid, %s)",
+        (device_id, other_id, "Other Garmin"),
+    )
+
+    r = client.put(
+        "/garmin/key",
+        json={"api_key": "conflict-key-1234"},
+        headers=_auth(token),
+    )
+    assert r.status_code == 200
+    assert r.json()["configured"] is True
+    assert client.get("/garmin/status", headers=_auth(token)).json()["configured"] is True
+    assert pg.query(
+        "SELECT patient_id::text, display_name FROM devices WHERE device_id = %s",
+        (device_id,),
+    ) == [(other_id, "Other Garmin")]
+    assert client.get("/devices", headers=_auth(token)).json()["devices"] == []
+
+
 def test_put_replaces_key_and_clears_stale_fetch_status(pg, garmin_key):
     patient_id, token = _make_user(pg, "patient")
     first = client.put(
