@@ -7,17 +7,22 @@
 
 `index.js` calls `registerRootComponent(App)` which mounts `App.js` as the root.
 
-On mount, `App` runs an async `useEffect` that calls `getStoredUser()` (reads `AsyncStorage`). During this check a splash screen is shown. Once resolved, the tree renders into one of three mutually exclusive branches:
+On mount, `App` runs an async `useEffect` that calls `getStoredUser()` (reads `AsyncStorage`) and `getStoredMqttCredentials()` (SecureStore). During this check a splash screen is shown. Once resolved, the tree renders into one of four mutually exclusive branches:
 
 ```
 App
  ├── [loading]  → Splash (MaterialCommunityIcons "sleep" + ActivityIndicator)
- ├── [!user]    → SafeAreaProvider > SleepProvider > LoginScreen
+ ├── [!user]    → SafeAreaProvider > LoginScreen
  ├── [doctor]   → SafeAreaProvider > SleepProvider > DoctorNavigator
+ ├── [admin]    → SafeAreaProvider > SleepProvider > AdminNavigator
  └── [patient]  → SafeAreaProvider > SleepProvider > PatientNavigator
 ```
 
-`SleepProvider` wraps all post-login trees. It establishes the MQTT connection on mount and tears it down on unmount. Note that it also wraps `LoginScreen`, meaning the MQTT connection opens before the user logs in — a minor inefficiency.
+`SleepProvider` wraps only the post-login trees (`app/App.js:169-212`), receives
+`role`, `patientId` (patient only) and `mqttCredentials`, establishes the MQTT
+connection on mount and tears it down on unmount. Mounting it before login was
+removed: the pre-login provider would have run in unscoped mode and carried
+another patient's data across the login boundary (`app/App.js:169-172`).
 
 ---
 
@@ -76,23 +81,29 @@ patientSnapshots: {              // keyed by payload patientId (doctor roster)
 
 ```
 onMessage(topic, data)
-  0. if topic === 'qos/pong'  → RTT/2 → window → median → latencyStats; return
-  1. sleep/background is stats-only — skips steps 2–5 (live vital updates)
-  2. setCurrentData(data fields)
-  3. setSessionStats(data.stats)         — if present
-  4. setSpo2History(prev → [...prev, data.spo2].slice(-10))
-  5. setEventLog(...)                    — Critical and Important only; prepend; cap at 50
-  6. setNetworkStats(...)               — count distinct seqs; delivery from data.stats delta
+  0. parsed = parseTopic(topic)         — null/unknown namespace → dropped
+  1. kind === 'qos' (pong only, own namespace, matching pingId) → RTT/2 → median → latencyStats; return
+  2. kind === 'session' or 'recommendation' → handled separately (recommendations keyed by payload patientId); return
+  3. sleep/background with no seq is stats-only — skips the vital updates
+  4. role/topic scoping: patient accepts only its own topic patient + payload patientId match
+  5. setPatientStates[patientId]         — currentData, spo2History, sleepTimeline, eventLog (Critical/Important only)
+  6. setSessionStats(data.stats)         — if present
+  7. recordDelivery(...)                 — distinct seq per session; delivery from data.stats delta
+  8. update patientSnapshots / deviceSnapshots (roster LIVE overlay)
 ```
 
+`parseTopic(topic)` (`app/context/SleepContext.js:33-62`) accepts
+`patient/<uuid>/sleep/<tier>`, `patient/<uuid>/session/start|end`,
+`patient/<uuid>/qos/ping|pong` and `patient/<uuid>/recommendation` only.
 `sessionStats` is authoritative from the publisher (embedded in every payload) — the app never counts messages itself. `networkStats[tier].count` is the number of **distinct** `seq` values received since the app joined the session, and `delivery` is `count / (stats[tier] - baseline)` expressed as a percentage, where `baseline` is `stats[tier] - 1` at the first message for that tier. Recording the baseline at join means a late-joining app still reads near 100%, and resetting on `sessionId` change keeps the window aligned to one session.
 
 ### Estimated latency (RTT/2)
 
-`mqttService.connectMQTT` exposes `publish()`, which the context uses to emit a `qos/ping` every second (cycling QoS 2 → 1 → 0). `publisher/echo.py`, running beside the broker, republishes each ping verbatim to `qos/pong`; the context times the round trip with the **monotonic** `performance.now()` clock and stores `RTT / 2` per QoS. Both timestamps originate on the phone, so phone↔laptop clock skew cancels.
+`mqttService.connectMQTT` exposes `publish()`, which the context uses to emit a `patient/<own-uuid>/qos/ping` every second (cycling QoS 2 → 1 → 0; patient accounts only, `app/context/SleepContext.js:525-551`). `publisher/echo.py`, running beside the broker, replies on `patient/<uuid>/qos/pong` (`publisher/echo.py:57-69,120`); the context accepts a pong only in its own namespace and matching a pending `pingId`, times the round trip with the **monotonic** `performance.now()` clock and stores `RTT / 2` per QoS. Both timestamps originate on the phone, so phone↔laptop clock skew cancels.
 
 - The per-QoS window holds up to 21 samples; samples older than 15 s are dropped, and the displayed value is the **window median** (rounded to 2 dp, so sub-millisecond values are shown).
 - If the window is empty (echo responder stopped), the readout is `—`.
+- Doctor/admin accounts have read-only broker ACLs (no `qos/ping` write), so their Network latency readout stays `—`; a `qos/pong` from another namespace is ignored.
 - These numbers are an **on-device indicator only**; the authoritative latency measurements come from the single-clock benchmark.
 
 ### useSleep() hook
@@ -113,13 +124,22 @@ Every context consumer re-renders on every MQTT message. At the demo scale (two 
 
 | Aspect | Behaviour |
 |---|---|
+| Credentials | Per-account derived `{username, password}` passed by `SleepProvider` (`connectMQTT(onMessage, onStatus, {username, password, topics})`). On the locked stack they come from the login/register/Google response (`mqtt` block) or `GET /auth/mqtt-credentials` and are stored in SecureStore (`mqtt_credentials`); on the anonymous local broker `mqtt` is `null` and the connection carries no credentials. No `EXPO_PUBLIC_MQTT_*` values exist |
 | Client ID | Random per install, persisted in `AsyncStorage` (`mqtt_client_id`) so the session is stable across restarts and two installs don't collide |
 | Session | `cleanSession: false` (explicit) — with Mosquitto `persistence true`, QoS 1/2 messages queued while the app is offline are delivered on reconnect |
-| Subscribe | `sleep/#` at QoS 2 and `qos/pong` at QoS 2 (single wildcard; effective QoS = min(publish QoS, 2)) |
-| Publish | `publish(topic, payload, qos)` — used for latency probes; no-op when disconnected |
-| Reconnect | `onConnectionLost` sets `connected = false` and retries with exponential backoff (1 s → 10 s cap) |
+| Subscribe | Role-scoped topic list at QoS 2 (`mqttService.js:124-155`): patient `patient/<own-uuid>/#`; doctor one `patient/<linked-id>/#` per linked roster patient (`fetchPatients`, refreshed on connect/roster change); admin the read grants `patient/+/sleep/#`, `patient/+/session/#`, `patient/+/recommendation` (`SleepContext.js:20-24,499-519`). `setTopics` diffs the desired set for roster changes |
+| Publish | `publish(topic, payload, qos)` — used for patient latency probes on `patient/<own-uuid>/qos/ping`; no-op when disconnected |
+| Reconnect | `onConnectionLost` sets `connected = false` and retries with exponential backoff (1 s → 10 s cap), then re-subscribes the desired topic set |
 
-> **Note:** the broker host comes from `EXPO_PUBLIC_BROKER_IP` in `app/.env.development` (template: `app/.env.example`). Expo inlines it at bundle time, so restart Metro after changing it. Only one app instance per browser profile should run, since browser tabs share the persisted client ID.
+> **Note:** the broker host comes from `EXPO_PUBLIC_BROKER_IP` / `EXPO_PUBLIC_MQTT_URL` in `app/.env.development` (template: `app/.env.example`). Expo inlines it at bundle time, so restart Metro after changing it. Only one app instance per browser profile should run, since browser tabs share the persisted client ID.
+
+### Data flow additions (pilot hardening)
+
+| Piece | Role |
+|---|---|
+| Watch launcher (`deploy/watches.conf`, `deploy/watch-up.sh`, `deploy/watch-down.sh`) | One config line per simulated watch (`device_id \| patient_id \| csv_path \| loop \| interval`) starts one detached `sleep-pub-<device>` container on the compose stack with `PATIENT_ID` = the patient's account UUID. A non-baked CSV (Garmin night) is host-local and bind-mounted read-only at `/data/watch.csv` (`deploy/watch-up.sh:171-193,217-238`). The publisher derives the patient credential from `PATIENT_ID` + `MQTT_AUTH_SECRET` — no credential editing per watch |
+| Nightly Garmin pull (`garmin/patient_job.py`, host cron) | For each active `garmin_keys` row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`garmin/patient_job.py:272-367`) |
+| Garmin Connect card (`app/screens/DeviceScreen.js:346-528`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:450-474`); the server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status |
 
 ---
 
@@ -132,18 +152,17 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 1. `LoginScreen` awaits `login(email, password)` from `apiAuth.js`.
 2. That POSTs `{email, password}` to `${EXPO_PUBLIC_API_URL}/auth/login` — set in `app/.env.development` with the same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP` (restart Metro after changing it). The API binds `0.0.0.0:8000`, so devices reach it over the LAN: `.venv-dev/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000`.
 3. The FastAPI service (`api/main.py`) bcrypt-verifies against `users.password_hash` and issues a 12-hour HS256 JWT. The hash never leaves the server; unknown email and wrong password return the same 401 message (no user enumeration).
-4. The app stores the user in AsyncStorage (`current_user`) and the JWT in
-   `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage
-   fallback on web, where SecureStore has no build) under `auth_token`;
-   `logout()` clears both. Restoring a session also requires the stored
-   JWT to be present and unexpired — stale pairs are wiped.
+4. The response also carries `mqtt: {username, password}` — that account's derived broker credential when `MQTT_AUTH_SECRET` is set, `null` on the anonymous local dev stack (`api/main.py:196-211`). The app stores the user in AsyncStorage (`current_user`), the JWT in `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build) under `auth_token`, and the MQTT credential JSON under `mqtt_credentials`; `logout()` clears all three. Restoring a session also requires the stored JWT to be present and unexpired — stale pairs are wiped; `App.js` then refreshes the credential best-effort via `GET /auth/mqtt-credentials` (`app/App.js:101-119`).
 
 | Function | Behaviour |
 |---|---|
-| `login(email, password)` | `POST /auth/login`. Resolves with the DB user `{id, email, name, role}`, `null` on 401, throws on network/server errors so the screen can show a distinct message. |
+| `login(email, password)` | `POST /auth/login`. Resolves with the DB user `{id, email, name, role}`, `null` on 401, throws on network/server errors so the screen can show a distinct message. Stores the JWT + returned `mqtt` credential |
 | `storeUser(user)` | `AsyncStorage.setItem('current_user', JSON.stringify(user))` |
 | `getStoredUser()` | Checks AsyncStorage + the stored JWT's `exp` — the session is restored only when the token exists and is unexpired; anything stale clears both (Force re-login) |
-| `logout()` | `AsyncStorage.multiRemove(['current_user', 'auth_token'])` |
+| `storeMqttCredentials(creds)` / `getStoredMqttCredentials()` | Persist/read the per-account MQTT credential in SecureStore (AsyncStorage fallback on web); `null`/invalid clears it (`apiAuth.js:32-54`) |
+| `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` — refreshes the caller's credential after restore/secret rotation and updates storage (`apiAuth.js:388-397`) |
+| `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:450-474`), used by the My Device screen |
+| `logout()` | `AsyncStorage.multiRemove(['current_user', 'auth_token'])` + clears the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
 
 ### Seeded credentials (bcrypt hashes stored in the database)
 
@@ -158,7 +177,7 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 no physical profile (detail screen shows `—`), seeded unlinked (appears in
 the doctor roster only after `POST /auth/link-doctor`).
 
-Hashes are seeded idempotently at API startup (`api/db.ensure_setup`) — only when a row's `password_hash` is still empty — so the API must start at least once before anyone can log in, and a passwords changed later are never overwritten by a restart.
+Hashes are seeded idempotently at API startup (`api/db.ensure_setup`) — only when a row's `password_hash` is still empty — so the API must start at least once before anyone can log in, and the broker credentials for the four seeded accounts are derived at login / broker-sync time (`api/mqtt_auth.py`; `docs/MQTT_SETUP.md` §6.1).
 
 ---
 
@@ -171,22 +190,28 @@ Bottom tab navigator (`@react-navigation/bottom-tabs`). Each tab is a flat scree
 | Tab | Screen | Icon |
 |---|---|---|
 | Home | `HomeScreen` | `home` |
+| Device | `DeviceScreen` | `watch-variant` |
 | Alerts | `AlertsScreen` | `bell-alert` |
 | Report | `ReportScreen` | `chart-bar` |
-| Network | `NetworkScreen` | `wifi` |
+| Profile | `ProfileScreen` | `account-circle` (`App.js:67-88`) |
 
-Logout button injected via `screenOptions.headerRight` — visible on all tabs.
+Logout button injected via `screenOptions.headerRight` — visible on all tabs; the Profile tab also offers logout/profile rename.
 
 ### DoctorNavigator (`app/navigation/DoctorNavigator.js`)
 
-Bottom tab navigator with two tabs, mirroring the patient-side tab bar:
+Bottom tab navigator with mirroring structure (`app/navigation/DoctorNavigator.js`):
 
 | Tab | Content |
 |---|---|
 | Patients | Native stack (`@react-navigation/native-stack`): `PatientList` (title "Doctor Dashboard") → `PatientDetail` (title: `patient.name`) |
 | Alerts | `DoctorAlertsScreen` — the live session's event log |
+| Profile | `ProfileScreen` (rename, logout) |
 
 The tab navigator sets `headerShown: false`: the Patients stack renders its own headers (logout button on the roster), and the Alerts screen renders its own in-screen header.
+
+`AdminNavigator` (`app/navigation/AdminNavigator.js`) mounts the admin role:
+`System` stack (`SystemStack` → `NetworkScreen`, live broker/pipeline view),
+`Users` (`AdminUsersScreen`), and `Profile`.
 
 `PatientListScreen` calls `navigation.navigate('PatientDetail', { patient: item })` — the full patient object is passed as a route param.
 
@@ -214,6 +239,21 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Reads:** `networkStats`, `sessionStats`, `latencyStats`
 - **Key UI:** Broker card (address resolved at build time from `EXPO_PUBLIC_BROKER_IP` via `getMqttEndpoint()` — `app/screens/admin/NetworkScreen.js:7-17`, rendered `:88`, "Not configured" fallback), per-topic delivery bars (TopicCard), QoS comparison table, "Why QoS matters" explanation panel.
 - **Note:** Delivery is measured from distinct `seq` vs the publisher's `stats` delta; latency is the estimated `RTT/2` from the ping/echo probe. Both are labelled as estimates — authoritative latency figures come from the single-clock benchmark.
+
+### DeviceScreen (patient — "My Device")
+
+- **Reads/writes:** `GET /devices`, `POST /devices/bind`, `GET /auth/my-doctor`,
+  `POST /auth/link-doctor` (`app/screens/DeviceScreen.js:107-200`) plus the
+  Garmin key endpoints below.
+- **Key UI:** Linked doctor card (`My Doctor`), bound-watches list, bind form,
+  and a **Garmin Connect** card (`DeviceScreen.js:346-528`): masked Personal API
+  key input (secure text entry), optional `YYYY-MM-DD` expiry, Save Key /
+  Remove buttons, and a status box showing Configured/Not configured,
+  `•••• <key_last4>`, expiry, last fetch night and human-mapped last fetch
+  status (`formatGarminFetchStatus`, `:30-57`). The card carries the terms note
+  ("Uses your own Garmin Personal API key; recorded overnight data only …").
+  The saved key is never displayed; a 503 from the API surfaces inline when
+  `GARMIN_KEY_ENC_KEY` is unset.
 
 ### LoginScreen
 - **Reads:** nothing from context

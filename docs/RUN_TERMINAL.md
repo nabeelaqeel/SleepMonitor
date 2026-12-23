@@ -27,8 +27,14 @@ All Python commands run **from the repository root** — the scripts resolve
 ## Prerequisites
 
 **1. Env file (first time only).** `.env.development` is gitignored — copy
-`.env.example`, then set `MQTT_USER=sm`, a real `MQTT_PASSWORD`,
-`POSTGRES_PASSWORD`, and a `JWT_SECRET` (generate one with the snippet below):
+`.env.example`, then set `POSTGRES_PASSWORD` and a `JWT_SECRET` (generate one
+with the snippet below). The local native broker is anonymous, so leave
+`MQTT_AUTH_SECRET` **empty** (when unset the API returns `mqtt: null` and the
+app/Python services connect without credentials; topics are still namespaced).
+Set `GARMIN_KEY_ENC_KEY` if you want the My Device → Garmin Connect card to
+work locally (generate with
+`openssl rand -base64 32 | tr '+/' '-_'`; the card shows the API's 503 error
+until it is set — login is unaffected):
 
 ```bash
 cp .env.example .env.development
@@ -95,7 +101,9 @@ docker ps --filter name=sleep-postgres   # wait until STATUS shows "healthy"
 Startup seeds bcrypt hashes for the demo users (`doctor@sleep.com`,
 `patient@sleep.com`, `admin@sleep.com`, `patient2@sleep.com`; only when
 empty) and then serves `POST /auth/login` on port 8000 — the app's
-`EXPO_PUBLIC_API_URL` must point at this host's LAN IP.
+`EXPO_PUBLIC_API_URL` must point at this host's LAN IP. Locally
+`MQTT_AUTH_SECRET` is unset, so the login response carries `"mqtt": null`
+and the app connects to the anonymous broker without credentials.
 
 ## Terminal 4 — Echo responder (optional, leave running)
 
@@ -103,8 +111,10 @@ empty) and then serves `POST /auth/login` on port 8000 — the app's
 .venv-dev/bin/python publisher/echo.py
 ```
 
-It answers the app's latency probes. Without it the Network screen shows `—`
-for latency; everything else keeps working.
+It subscribes `patient/+/qos/ping` (QoS 2) and answers the app's latency
+probes on `patient/<uuid>/qos/pong` — no credentials needed against the
+anonymous local broker (`MQTT_AUTH_SECRET` unset). Without it the Network
+screen shows `—` for latency; everything else keeps working.
 
 ## Terminal 5 — Publisher (leave running)
 
@@ -113,7 +123,12 @@ for latency; everything else keeps working.
 ```
 
 You should see `Loaded 526 rows from data/sleep_data_realistic.csv`, then one
-line per published reading. For a fast replay (handy for DB demos):
+line per published reading into
+`patient/<PATIENT_ID>/sleep/<tier>`. Set `PATIENT_ID` in `.env.development` to
+the logged-in patient's account UUID (`00000000-0000-0000-0000-000000000002`
+for `patient@sleep.com`) — it is both the topic namespace and the name the app's
+patient gate compares (`SleepContext.js:355-357`); the template default
+`patient-001` is a dev placeholder. For a fast replay (handy for DB demos):
 
 ```bash
 PUBLISH_INTERVAL=0.05 .venv-dev/bin/python publisher/publisher.py
@@ -132,10 +147,12 @@ delivery and estimated latency.
 ## Sanity check (optional)
 
 ```bash
-# Raw MQTT tap — prints every message the broker routes
-mosquitto_sub -h localhost -p 1883 -t "sleep/#" -v
+# Raw MQTT tap — prints every message the broker routes (namespaced topics)
+mosquitto_sub -h localhost -p 1883 -t "patient/+/sleep/#" -v
 ```
 
+The local broker is anonymous (no ACL isolation); per-account credentials and
+ACLs are enforced only on the container stack (`docs/MQTT_SETUP.md` §6).
 Start order does not matter — the app can join a publisher session mid-stream
 (the delivery baseline is recorded when the app joins).
 
@@ -158,10 +175,10 @@ To re-apply schema changes, wipe the volume with
 from `postgres/init/` on the next boot.
 
 > The echo responder (`publisher/echo.py`) powers the estimated latency
-> readout (it relays `qos/ping` → `qos/pong`). For the broker to retain app
-> sessions long enough to survive a disconnect, add
-> `persistent_client_expiration 2h` to `/etc/mosquitto/mosquitto.conf` and
-> restart Mosquitto — abandoned sessions get reaped while queued QoS 1/2
+> readout (it relays `patient/<uuid>/qos/ping` → `patient/<uuid>/qos/pong`).
+> For the broker to retain app sessions long enough to survive a disconnect,
+> add `persistent_client_expiration 2h` to `/etc/mosquitto/mosquitto.conf`
+> and restart Mosquitto — abandoned sessions get reaped while queued QoS 1/2
 > messages still survive.
 
 See [`docs/DATABASE.md`](DATABASE.md) for the schema, payload fields, and
@@ -175,7 +192,14 @@ One-time setup of the system-installed broker that the host-venv flow uses.
 (Skipped on the containerized flow — the README's
 [Run the Full Stack](../README.md#run-the-full-stack) starts
 `eclipse-mosquitto:2.1.2-alpine` configured by `mosquitto/mosquitto.conf`, already
-locked, credentials via `mosquitto/passwd`.)
+locked, per-account credentials via `mosquitto/passwd` + `mosquitto/acl` synced
+from the DB by `deploy/sync-mqtt-auth.sh`.)
+
+> **Dev-only:** this anonymous broker enforces **no ACL isolation** — every client
+> can subscribe every `patient/+/...` topic. Per-patient isolation is a property
+> of the locked container stack only (`docs/MQTT_SETUP.md` §6; `docs/NFR_EVIDENCE.md`
+> §5). Topics are namespaced on both paths, so app/publisher/ingest code is
+> identical.
 
 ### 1. Install Mosquitto
 
@@ -241,10 +265,15 @@ default if the variable is missing.
 ### 4. Verify the broker is routing messages
 
 ```bash
-# Terminal 1 — subscribe to all sleep topics
-mosquitto_sub -h <YOUR_IP> -p 1883 -t "sleep/#" -v
+# Terminal 1 — subscribe to the demo patient's sleep namespace
+mosquitto_sub -h <YOUR_IP> -p 1883 -t "patient/+/sleep/#" -v
 
 # Terminal 2 — publish a test message
-mosquitto_pub -h <YOUR_IP> -p 1883 -t "sleep/normal" \
-  -m '{"tier":"Normal","spo2":97,"heartRate":62,"hrv":40,"motion":0,"timestamp":"01:00 AM","reason":"","stats":{"critical":0,"important":0,"normal":1,"background":0,"total":1},"qos":0,"topic":"sleep/normal"}'
+mosquitto_pub -h <YOUR_IP> -p 1883 \
+  -t "patient/00000000-0000-0000-0000-000000000002/sleep/normal" \
+  -m '{"patientId":"00000000-0000-0000-0000-000000000002","tier":"Normal","spo2":97,"heartRate":62,"hrv":40,"motion":0,"timestamp":"01:00 AM","reason":"","stats":{"critical":0,"important":0,"normal":1,"background":0,"total":1},"qos":0,"topic":"patient/00000000-0000-0000-0000-000000000002/sleep/normal"}'
 ```
+
+The app's patient mode only accepts a topic in its own namespace whose payload
+`patientId` also matches the logged-in account (`SleepContext.js:355-357`), so
+log in as `patient@sleep.com` (`…0002`) when testing with this sample.

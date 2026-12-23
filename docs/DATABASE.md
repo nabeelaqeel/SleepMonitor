@@ -3,8 +3,8 @@
 How MQTT readings are persisted to PostgreSQL, and how end-to-end QoS
 delivery is measured.
 
-**Last updated:** 2026-11-04
-**Branch:** `feature/db-backed-login`
+**Last updated:** 2026-12-23
+**Branch:** `feature/real-use` (per-patient MQTT namespace + `garmin_keys`; base doc from `feature/db-backed-login`)
 
 ---
 
@@ -32,11 +32,12 @@ schema is covered in [Users & Login](#users--login) below.
 
 ```
 publisher/publisher.py
-      │  session/start ──────────────┐
-      │  sleep/{critical,important,normal} (QoS 2/1/0, seq, publishedAt)
-      │  sleep/background (QoS 0)      │
-      │  session/end (+ totalReadings) │
-      │  MQTT Last Will → session/end  │   (crash safety)
+      │  patient/<uuid>/session/start ──┐
+      │  patient/<uuid>/sleep/{critical,important,normal} (QoS 2/1/0, seq, publishedAt)
+      │  patient/<uuid>/sleep/background (QoS 0) │
+      │  patient/<uuid>/session/end (+ totalReadings) │
+      │  MQTT Last Will → patient/<uuid>/session/end  │   (crash safety)
+      │                                │
       ▼                                │
 Mosquitto broker  :1883                │  persistent session
       │  TCP                           │  (clean_start=False,
@@ -44,8 +45,12 @@ Mosquitto broker  :1883                │  persistent session
 ingest/worker.py  ─── queue.Queue ────►│  Paho network thread enqueues
       │                                │  single writer thread drains
       ▼                                │
-PostgreSQL  :5432  (sessions, readings, alerts, session_stats)
+PostgreSQL  :5432  (sessions, readings, alerts, session_stats; garmin_keys)
 ```
+
+The topic patient UUID is authoritative for attribution (`ingest/worker.py:287-319`);
+the payload `patientId` must match the topic or the message is dropped, and the
+`devices` registry is cross-checked (warn-keep).
 
 ---
 
@@ -119,12 +124,14 @@ since the DB-backed login work — the auth API in `api/`).
 | `JWT_SECRET` | api | HS256 secret that signs login JWTs (`api/config.py`); set in `.env.development`. Must be ≥ 32 chars and not a placeholder — the API refuses to start otherwise |
 | `SEED_DEMO_USERS` | api | Default `true`: seeds the demo accounts (`api/db.py` `SEED_USERS`: doctor, patient, admin, patient2). Set `false` beyond the demo deployment to provision users separately |
 | `MQTT_HOST` / `MQTT_PORT` | worker, publisher | Broker address |
-| `MQTT_USER` / `MQTT_PASSWORD` | worker, publisher | Empty for the anonymous local broker |
+| `MQTT_AUTH_SECRET` | api, worker, publisher, echo, ai | Per-account broker credential secret (`api/config.py:41-43`; `api/mqtt_auth.py:48-57`). Empty = anonymous local dev; on the container stack it derives `p-<uuid>` / `d-<uuid>` / `a-<uuid>` / `svc-*` passwords and the sync script writes `mosquitto/passwd` + `mosquitto/acl` (`docs/MQTT_SETUP.md` §6) |
+| `MQTT_USER` / `MQTT_PASSWORD` | worker, publisher, echo, ai | **Optional ad-hoc override only** — normally unset (accounts derive their own credentials from `MQTT_AUTH_SECRET`); empty for the anonymous local broker |
+| `GARMIN_KEY_ENC_KEY` | api, host Garmin job | Fernet key (urlsafe-base64 32 bytes) encrypting `garmin_keys.api_key_enc` (`api/config.py:45-47`). Unset/invalid → `/garmin/*` answers 503; login unaffected |
 | `INGEST_CLIENT_ID` | worker | Fixed client ID required to resume the persistent session |
 | `SESSION_EXPIRY` | worker | MQTTv5 `SessionExpiryInterval` (seconds) — how long the broker queues QoS 1/2 while the worker is down |
 | `FLUSH_INTERVAL` / `FLUSH_MAX` | worker | Batch flush trigger (seconds / rows) |
-| `PATIENT_UUID` | worker | FK target; matches the seeded patient (`…0002`) |
-| `DEVICE_ID` | worker, publisher | Session device label |
+| `PATIENT_UUID` | *(legacy)* | Still present in the env templates (`…0002`) but no longer read by the ingest worker — the old unbound-device fallback was removed; the topic patient is authoritative (`ingest/worker.py:287-319`) |
+| `DEVICE_ID` | worker, publisher | Session device label (only the payload fallback; attribution is from the topic) |
 | `CSV_PATH` | publisher | Dataset path (relative to the working directory); set in `.env.development` |
 | `LOOP_CSV` / `PUBLISH_INTERVAL` | publisher | Replay once (`false`) or loop; seconds between rows |
 
@@ -168,7 +175,7 @@ The `users` table backs the app's login screen (full service guide:
 The `users` table is also the FK parent of everything the ingest pipeline
 writes: `sessions`, `readings`, and `alerts` all reference `users(user_id)`
 with `ON DELETE CASCADE`, and `doctor_patients` links the seeded doctor
-(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:149-150`);
+(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:166-167`);
 `patient2@sleep.com` (`…0004`) starts unlinked and is added by
 `POST /auth/link-doctor`.
 
@@ -193,6 +200,38 @@ Demo credentials: `doctor@sleep.com`, `patient@sleep.com`,
 `admin@sleep.com`, `patient2@sleep.com` — password `1234` (bcrypt of it,
 plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 
+### Devices & Garmin keys
+
+`devices` is unchanged by the pilot hardening — the same
+`device_id` → `patient_id` registry (`01_schema.sql:56-61`, `api/db.py:118-127`,
+`POST /devices/bind` refuses cross-patient rebinds with 409). Ingest uses it as
+a cross-check only; the MQTT topic namespace identifies the patient
+(`docs/DATA_MODEL.md`).
+
+`garmin_keys` is the one additive pilot table for per-patient Garmin Personal
+API keys (`postgres/init/01_schema.sql:140-155`; mirror migration in
+`api/db.py:128-143` with `CREATE TABLE IF NOT EXISTS`, so existing databases
+upgrade on API start):
+
+| Column | Type | Notes |
+|---|---|---|
+| `patient_id` | UUID (PK), FK `users(user_id)` `ON DELETE CASCADE` | One key row per patient |
+| `api_key_enc` | BYTEA NOT NULL | **Fernet** token of the Personal API key (`GARMIN_KEY_ENC_KEY`); never selected into API responses and never logged |
+| `key_last4` | VARCHAR(4) | Display hint only (`•••• 1234`), never the key |
+| `expires_on` | DATE, nullable | Optional patient-supplied advisory expiry |
+| `status` | VARCHAR(16) NOT NULL, default `'active'` | `CHECK (status IN ('active', 'invalid'))` — `invalid` only after HTTP 401/403 from Garmin; re-saving the key resets to `active` |
+| `updated_at` | TIMESTAMPTZ NOT NULL | Last key save |
+| `last_fetch_at` / `last_fetch_night` | TIMESTAMPTZ / DATE | Last nightly job attempt and its sleep calendar date |
+| `last_fetch_status` | VARCHAR(120) | Bounded code: `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:127-142,297-328`) |
+
+The API's `/garmin/key|status` endpoints are patient-only and return only
+`key_last4` + status fields (`api/main.py:532-576`, `api/db.py:485-583`); the
+plaintext key exists only inside the PUT request (encrypted immediately) and
+inside the nightly host job (decrypted in memory just before the token
+exchange, `garmin/patient_job.py:108-124`). Secrets env names:
+`MQTT_AUTH_SECRET` and `GARMIN_KEY_ENC_KEY` (`api/config.py:41-47`,
+`.env.example:42-46,81-84`).
+
 ---
 
 ## Publisher Changes
@@ -200,7 +239,7 @@ plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 The publisher now owns the session lifecycle. This was a deliberate choice:
 the device is the only party that knows when a session truly begins and ends.
 
-### New payload fields (every `sleep/*` reading)
+### New payload fields (every `patient/<uuid>/sleep/*` reading)
 
 | Field | Type | Purpose |
 |---|---|---|
@@ -208,7 +247,7 @@ the device is the only party that knows when a session truly begins and ends.
 | `seq` | integer | Monotonic per-session counter starting at 0; enables gap detection |
 | `publishedAt` | integer (epoch ms) | Send time; the basis for real latency (`ts - published_at`) |
 
-Background (`sleep/background`) messages carry `sessionId` and `publishedAt` but
+Background (`patient/<uuid>/sleep/background`) messages carry `sessionId` and `publishedAt` but
 **no `seq`** — they are statistics, not sensor readings, and the worker ignores
 them entirely.
 
@@ -216,17 +255,17 @@ them entirely.
 
 | Topic | QoS | Payload |
 |---|---|---|
-| `session/start` | 1 | `{sessionId, event, patientId, deviceId, startedAt}` |
-| `session/end` | 1 | `{sessionId, event, patientId, deviceId, endedAt, totalReadings, reason?}` |
+| `patient/<uuid>/session/start` | 1 | `{sessionId, event, patientId, deviceId, startedAt}` |
+| `patient/<uuid>/session/end` | 1 | `{sessionId, event, patientId, deviceId, endedAt, totalReadings, reason?}` |
 
 `totalReadings` is `stats.total` — the exact number of readings the publisher
 sent. The worker uses it as `expected_readings` so a dropped **trailing** run of
 QoS 0 packets is still counted (deriving `expected` from `max(seq)+1` cannot see
 them).
 
-A **Last Will** is registered on `session/end` (QoS 1, retain off). If the
-publisher process dies, the broker publishes it on the publisher's behalf, so the
-session is still closed.
+A **Last Will** is registered on `patient/<uuid>/session/end` (QoS 1, retain
+off; `publisher/publisher.py:135-138`). If the publisher process dies, the
+broker publishes it on the publisher's behalf, so the session is still closed.
 
 ### Callback API fix
 
@@ -236,12 +275,28 @@ the existing `on_disconnect` signature is VERSION2-shaped, so under VERSION1 it
 silently received the wrong arguments. `on_connect`/`on_disconnect` now test
 `reason_code.is_failure`.
 
-Authentication is applied only when `MQTT_USER` is non-empty, so the anonymous
-local broker needs no credentials.
+Authentication is resolved per service: an explicit `MQTT_USER`/`MQTT_PASSWORD`
+override wins; otherwise the publisher derives `p-<PATIENT_ID>`, the ingest
+worker `svc-ingest`, echo `svc-echo` and the AI publisher `svc-ai` from
+`MQTT_AUTH_SECRET` (`publisher/publisher.py:68-81`, `ingest/worker.py:115-126`,
+`publisher/echo.py:71-85`, `ai/mqtt.py:33-46`). When `MQTT_AUTH_SECRET` is unset
+the connection is anonymous, so the local broker needs no credentials.
 
 ---
 
 ## Ingest Worker Design
+
+### Subscriptions and attribution
+
+The worker subscribes `patient/+/sleep/#` at QoS 2 and `patient/+/session/#` at
+QoS 1 (`ingest/worker.py:136-144`). `parse_topic` (`ingest/worker.py:104-112`)
+extracts the patient UUID from the topic; an unknown/malformed topic is dropped
+with a warning, and a payload `patientId` that contradicts the topic patient is
+dropped without persisting either identity (`ingest/worker.py:166-172`). The
+topic patient is verified against `users` before inserts (`ingest/db.py:79-85`),
+and the device registry is cross-checked — a mismatched or unbound device warns
+while the topic patient still wins (`ingest/worker.py:287-319`). The old
+unbound-device fallback to seeded `PATIENT_UUID` is removed.
 
 ### Persistent session
 
@@ -390,4 +445,11 @@ of urgent data under an unreliable consumer.
   (`docs/PROJECT_OVERVIEW.md`, Issue 3). True RMSSD values arrive with the watch.
 * **`.env.development` is reused** as the compose env-file and the worker's
   dotenv source; a production setup should separate these.
-* **No automated tests.** Verified manually via the two scenarios above.
+* **Broker auth files are synced, not live.** `mosquitto/passwd` + `mosquitto/acl`
+  are generated from `users` + `doctor_patients` by `./deploy/sync-mqtt-auth.sh`;
+  account/link changes take effect only after the next sync + reload
+  (`docs/MQTT_SETUP.md` §6.3, `docs/DEMO_SETUP.md` §6.1). The laptop dev broker
+  stays anonymous with no isolation.
+* **No automated tests.** Verified manually via the two scenarios above
+  *(historical note: a pytest suite now covers the server logic — see
+  `docs/NFR_EVIDENCE.md` §4).*

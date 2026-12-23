@@ -63,12 +63,12 @@ SleepMonitor classifies sleep readings into four tiers and transmits them over M
 
 | Tier | Trigger Condition | MQTT Topic | QoS | Colour |
 |---|---|---|---|---|
-| Critical | SpO2 < 90% OR HR < 40 OR HR > 100 bpm | `sleep/critical` | 2 — Exactly once | Red |
-| Important | 90 ≤ SpO2 < 95% OR 40 ≤ HR < 50 OR 90 < HR ≤ 100 bpm OR HRV < 20 ms | `sleep/important` | 1 — At least once | Amber |
-| Normal | 95 ≤ SpO2 ≤ 100% AND 50 ≤ HR ≤ 90 bpm AND HRV ≥ 20 ms | `sleep/normal` | 0 — Best effort | Green |
-| Background | All other readings + periodic session stats | `sleep/background` | 0 — Best effort | Grey |
+| Critical | SpO2 < 90% OR HR < 40 OR HR > 100 bpm | `patient/<uuid>/sleep/critical` | 2 — Exactly once | Red |
+| Important | 90 ≤ SpO2 < 95% OR 40 ≤ HR < 50 OR 90 < HR ≤ 100 bpm OR HRV < 20 ms | `patient/<uuid>/sleep/important` | 1 — At least once | Amber |
+| Normal | 95 ≤ SpO2 ≤ 100% AND 50 ≤ HR ≤ 90 bpm AND HRV ≥ 20 ms | `patient/<uuid>/sleep/normal` | 0 — Best effort | Green |
+| Background | All other readings + periodic session stats | `patient/<uuid>/sleep/background` | 0 — Best effort | Grey |
 
-The Python publisher reads `data/sleep_data_realistic.csv`, assigns a tier, and publishes JSON payloads to the Mosquitto broker. The React Native app in `app/` subscribes over WebSocket and renders live vitals, an event log, session reports, and network diagnostics.
+`<uuid>` is the patient account UUID (`PATIENT_ID`). The Python publisher reads `data/sleep_data_realistic.csv`, assigns a tier, and publishes JSON payloads to the Mosquitto broker. The React Native app in `app/` subscribes over WebSocket (role-scoped namespaced topics, per-account credentials from login) and renders live vitals, an event log, session reports, and network diagnostics.
 
 ---
 
@@ -79,34 +79,36 @@ data/sleep_data_realistic.csv
       │
       ▼
 Python Publisher  (publisher/)
-  Reads rows → applies tier rules → publishes JSON
+  Reads rows → applies tier rules → publishes JSON to patient/<uuid>/...
       │
-      │  TCP :1883
+      │  TCP :1883 (per-account credentials on the locked stack)
       ▼
-Mosquitto Broker  (your laptop LAN IP)
+Mosquitto Broker  (locked container stack: passwd + ACL; laptop dev: anonymous)
       │
-      │  WebSocket :9001
+      │  WebSocket :9001 (client gets its mqtt credential at login)
       ▼
-app/services/mqttService.js  (Paho JS client)
+app/services/mqttService.js  (Paho JS client — per-role topic subscriptions)
       │
       ▼
-app/context/SleepContext.js  (React Context — single source of truth)
+app/context/SleepContext.js  (React Context — parseTopic + per-patient state)
       │
       ├── HomeScreen    — live vitals + SpO2 sparkline
+      ├── DeviceScreen  — watch binding + Garmin Connect key card
       ├── AlertsScreen  — filterable Critical/Important event log
       ├── ReportScreen  — session statistics + tier distribution
-      └── NetworkScreen — broker status + measured per-topic delivery/latency
+      └── AdminNavigator — System (NetworkScreen: broker status + delivery/latency) + Users
 ```
 
 ### Role-based routing
 
-`App.js` checks `AsyncStorage` for a persisted session on launch, then renders one of three branches:
+`App.js` checks `AsyncStorage` / SecureStore for a persisted session on launch, then renders one of four branches:
 
 | State | Rendered UI |
 |---|---|
 | Not logged in | `LoginScreen` |
-| `role === 'doctor'` | `DoctorNavigator` — stack: Patient List → Patient Detail |
-| `role === 'patient'` | `PatientNavigator` — bottom tabs: Home / Alerts / Report / Network |
+| `role === 'doctor'` | `DoctorNavigator` — tabs: Patients (list → detail), Alerts, Profile |
+| `role === 'admin'` | `AdminNavigator` — System (live Network view), Users, Profile |
+| `role === 'patient'` | `PatientNavigator` — bottom tabs: Home / Device / Alerts / Report / Profile |
 
 ---
 
@@ -157,7 +159,8 @@ deploys to AWS, so a laptop rehearsal exercises the real deployment). The
 only process you still run by hand is the Expo app.
 
 **Prerequisites:** Docker is running, and the one-time setup below is done
-(`.env.development`, `mosquitto/passwd`, `app/.env.development`).
+(`.env.development` with `MQTT_AUTH_SECRET` + `GARMIN_KEY_ENC_KEY`,
+`mosquitto/passwd` + `mosquitto/acl`, `app/.env.development`).
 
 > The app **cannot log in unless Postgres and the Auth API are up** —
 > credentials are bcrypt-verified against the database. The stack starts
@@ -165,33 +168,43 @@ only process you still run by hand is the Expo app.
 
 ### One-time setup (fresh laptop)
 
-> **One command does steps 1–2 below *and* starts the whole stack**
-> (generates fresh secrets, never overwrites an existing env):
+> **One command does all of the below *and* starts the whole stack**
+> (generates fresh secrets, syncs the broker auth files from the seeded
+> accounts, never overwrites an existing env):
 > `./deploy/bootstrap.sh`
-> The script prints the `app/.env.development` values to paste, so step 3
-> stays the only manual bit. The manual recipe below is kept for reference.
+> The script prints the `app/.env.development` values to paste (broker IP +
+> API URL only — MQTT credentials are issued per account at login). The manual
+> recipe below is kept for reference.
 
 ```bash
 # 0. No system Mosquitto may hold ports 1883/9001 — retire it (sudo, once):
 sudo systemctl disable --now mosquitto
 
-# 1. Repo env (gitignored — see .env.example). Set MQTT_USER=sm, a real
-#    MQTT_PASSWORD, JWT_SECRET, POSTGRES_PASSWORD:
+# 1. Repo env (gitignored — see .env.example). Set POSTGRES_PASSWORD,
+#    JWT_SECRET, MQTT_AUTH_SECRET (per-account broker credential secret),
+#    GARMIN_KEY_ENC_KEY (Fernet key for patient Garmin keys):
 cp .env.example .env.development
+#   generate: JWT_SECRET / MQTT_AUTH_SECRET via `openssl rand -hex 32`;
+#             GARMIN_KEY_ENC_KEY via `openssl rand -base64 32 | tr '+/' '-_'`
 
-# 2. Broker credential file — the stack's broker is LOCKED (allow_anonymous
-#    false), so it refuses to start without ./mosquitto/passwd:
-MQPW="$(grep '^MQTT_PASSWORD=' .env.development | cut -d= -f2-)"
-docker run --rm -v "$PWD/mosquitto:/mosquitto/config" eclipse-mosquitto:2.1.2-alpine \
-  mosquitto_passwd -c -b /mosquitto/config/passwd sm "$MQPW"
-docker run --rm -v "$PWD/mosquitto:/mosquitto/config" eclipse-mosquitto:2.1.2-alpine \
-  sh -c 'chown 1883:1883 /mosquitto/config/passwd && chmod 600 /mosquitto/config/passwd'
+# 2. Broker auth files — the stack's broker is LOCKED (allow_anonymous false,
+#    password_file + acl_file), so it refuses to start without
+#    ./mosquitto/passwd AND ./mosquitto/acl. They are generated from the
+#    database's users + doctor_patients rows (not hand-written):
+docker compose -f docker-compose.aws.yml --env-file .env.development \
+  --profile local-db up -d postgres
+./deploy/sync-mqtt-auth.sh --no-reload    # DB → passwd + acl (owner 1883, mode 600)
 
 # 3. App env (copy app/.env.example → app/.env.development): set
-#    EXPO_PUBLIC_BROKER_IP + EXPO_PUBLIC_API_URL to this laptop's LAN IP and
-#    uncomment EXPO_PUBLIC_MQTT_USER / EXPO_PUBLIC_MQTT_PASSWORD with the same
-#    server values — the locked broker rejects unauthenticated phone clients.
+#    EXPO_PUBLIC_BROKER_IP + EXPO_PUBLIC_API_URL to this laptop's LAN IP.
+#    No MQTT user/password keys — the login response supplies each account's
+#    derived broker credential; the laptop's anonymous broker needs none.
 ```
+
+Re-run `./deploy/sync-mqtt-auth.sh` after creating/linking accounts (then
+reload the broker — the script does it by default; `--no-reload` skips).
+`./deploy/bootstrap.sh --rotate-mqtt-password` rotates `MQTT_AUTH_SECRET` and
+resyncs the broker files.
 
 ### Every run
 
@@ -222,15 +235,23 @@ measured delivery and estimated latency.
 | Stop the stack | `docker compose -f docker-compose.aws.yml --env-file .env.development --profile local-db down` |
 | Reset the database | Same `down -v` — schema reapplies from `postgres/init/` on the next boot |
 | Recreate after env/code edits | Re-run `up -d --build` — compose only remakes changed containers |
+| After account/link changes | `./deploy/sync-mqtt-auth.sh` (regenerates `mosquitto/passwd` + `mosquitto/acl`, SIGHUP reload; `--dry-run` / `--no-reload` flags) |
+| Start/stop simulated watches | `./deploy/watch-up.sh --all` / `./deploy/watch-down.sh --all` (`deploy/watches.conf`, containers `sleep-pub-<device>`) |
+| Garmin nightly pull (host cron) | `.venv-dev/bin/python -m garmin.patient_job --all --date YYYY-MM-DD` (see `docs/DEMO_SETUP.md` §6.2) |
 
 Authenticated tap of the live pipeline (the broker is locked, so anonymous
-`mosquitto_sub` is refused):
+`mosquitto_sub` is refused; topics are namespaced per patient):
 
 ```bash
-MQPW="$(grep '^MQTT_PASSWORD=' .env.development | cut -d= -f2-)"
+SECRET="$(grep '^MQTT_AUTH_SECRET=' .env.development | cut -d= -f2-)"
+PW="$(MQTT_AUTH_SECRET="$SECRET" .venv-dev/bin/python -c \
+  'import os; from api.mqtt_auth import credentials_for_service; print(credentials_for_service("ingest", os.environ["MQTT_AUTH_SECRET"])["password"])')"
 docker run --rm --network host eclipse-mosquitto:2.1.2-alpine \
-  mosquitto_sub -h 127.0.0.1 -p 1883 -u sm -P "$MQPW" -t 'sleep/#' -v
+  mosquitto_sub -h 127.0.0.1 -p 1883 -u svc-ingest -P "$PW" -t 'patient/+/sleep/#' -v
 ```
+
+(`svc-ingest` is read-only for `patient/+/sleep/#` + `patient/+/session/#`; the
+credential is derived from `MQTT_AUTH_SECRET` — see `docs/MQTT_SETUP.md` §6.)
 
 To run any service by hand instead (host venv, system Mosquitto), follow
 [`docs/RUN_TERMINAL.md`](docs/RUN_TERMINAL.md) — including switching the
@@ -277,8 +298,12 @@ the optional dual-stream demo uses the seeded second patient
 replay (`docs/design/garmin-venu3-integration.md`).
 
 Sessions persist across app restarts: the user object via `AsyncStorage`
-and the 12-hour JWT via `expo-secure-store` (device Keychain/Keystore,
-with an AsyncStorage fallback on web). Logout clears both.
+and the 12-hour JWT + per-account MQTT credential via `expo-secure-store`
+(device Keychain/Keystore, with an AsyncStorage fallback on web). Logout clears
+them. On the locked stack each login also returns that account's derived MQTT
+credential (`mqtt: {username, password}` — no broker password is baked into
+the app); re-run `./deploy/sync-mqtt-auth.sh` after creating or linking
+accounts so the broker accepts them.
 
 ---
 
@@ -287,12 +312,15 @@ with an AsyncStorage fallback on web). Logout clears both.
 Every reading is classified into one of four tiers (see the table in
 [Overview](#overview)) and published as a JSON payload containing the vitals,
 a classifier `reason` for alerts, cumulative session stats, and the QoS level
-used. The app subscribes `sleep/#` at QoS 2 with `cleanSession: false`, so the
-broker never downgrades critical traffic and queues QoS 1/2 messages while the
-app is offline.
+used. Topics are namespaced per patient (`patient/<uuid>/sleep/<tier>`); the
+app subscribes its role's namespaced topics at QoS 2 with
+`cleanSession: false`, so the broker never downgrades critical traffic and
+queues QoS 1/2 messages while the app is offline. On the locked stack the
+broker enforces per-account ACLs (patient own namespace; doctor linked
+patients; admin read-only; service accounts per topic).
 
-Full payload schema, field reference, QoS rationale, and reconnection
-behaviour: [`docs/MQTT_SETUP.md`](docs/MQTT_SETUP.md).
+Full payload schema, field reference, topic map, credential/ACL model, and
+reconnection behaviour: [`docs/MQTT_SETUP.md`](docs/MQTT_SETUP.md).
 
 ---
 
@@ -340,17 +368,21 @@ SleepMonitor/
 │   └── generate_data.py              # Writes sleep_data_realistic.csv
 │
 ├── publisher/                 # MQTT publisher
-│   ├── publisher.py                  # Session lifecycle, seq/publishedAt, stats
+│   ├── publisher.py                  # Namespaced topics, session lifecycle, seq/publishedAt, derived creds
 │   ├── tier_rules.py                 # Single source of truth: tier thresholds + QoS
-│   └── echo.py                       # qos/ping → qos/pong latency relay
+│   └── echo.py                       # patient/<uuid>/qos/ping → qos/pong latency relay
 │
-├── ingest/                           # MQTT → PostgreSQL ingest worker
-├── api/                              # Auth backend — FastAPI, bcrypt + JWT (docs/AUTH_API.md)
-├── postgres/init/01_schema.sql       # Database schema (applied on first boot)
+├── ingest/                           # MQTT patient/+/... → PostgreSQL ingest worker
+├── api/                              # Auth backend — FastAPI, bcrypt + JWT, MQTT creds, Garmin keys (docs/AUTH_API.md)
+├── garmin/                           # Recorded-night adapter, Personal API fetcher, nightly patient_job.py
+├── deploy/                           # bootstrap, deploy-update, sync-mqtt-auth, watch-up/down + watches.conf, build-apk
+├── mosquitto/                        # Locked broker config (server-local passwd + acl generated, gitignored)
+├── postgres/init/01_schema.sql       # Database schema (applied on first boot; incl. devices, garmin_keys)
 ├── benchmark/                        # Latency benchmark harness (single-clock)
-├── docker-compose.yml                # PostgreSQL service (Docker)
+├── docker-compose.yml                # PostgreSQL service (Docker, host-venv dev)
+├── docker-compose.aws.yml            # Full server-side stack (broker + Postgres + services)
 ├── .env.example                      # Python env template (copy to .env.development)
-└── docs/                             # ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_SETUP, RUN_TERMINAL
+└── docs/                             # ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_SETUP, DEMO_SETUP, …
 ```
 
 ---
@@ -359,14 +391,19 @@ SleepMonitor/
 
 | Doc | Contents |
 |---|---|
-| [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md) | Project status, verification results, demo-day plan |
+| [`docs/PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md) | Project status, verification results, roadmap |
+| [`docs/DEMO_SETUP.md`](docs/DEMO_SETUP.md) | Demo accounts, data path, runbook, env, limitations |
+| [`docs/DEVICE_TESTING.md`](docs/DEVICE_TESTING.md) | Manual on-device QA checklist (incl. isolation, Garmin card, launcher) |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | App bootstrapping, state shape, component responsibilities |
-| [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) | Payload fields and app state mapping |
-| [`docs/MQTT_SETUP.md`](docs/MQTT_SETUP.md) | Broker configuration, payload schema, QoS rationale, reconnection |
-| [`docs/DATABASE.md`](docs/DATABASE.md) | Postgres schema, ingest worker, QoS delivery accounting; users + password_hash |
-| [`docs/AUTH_API.md`](docs/AUTH_API.md) | Login API: endpoints, JWT design, bcrypt/HS256 security matrix |
+| [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) | Payload fields, topic namespace, app state mapping |
+| [`docs/MQTT_SETUP.md`](docs/MQTT_SETUP.md) | Broker configuration, topic map, credentials/ACLs, payload schema, QoS rationale |
+| [`docs/DATABASE.md`](docs/DATABASE.md) | Postgres schema, ingest worker, QoS delivery accounting; users + garmin_keys |
+| [`docs/AUTH_API.md`](docs/AUTH_API.md) | Login API: endpoints (incl. MQTT creds + Garmin key), JWT design, security matrix |
 | [`docs/RUN_TERMINAL.md`](docs/RUN_TERMINAL.md) | Docker-free, one-terminal-each run (host venv), incl. Mosquitto broker setup |
+| [`docs/NFR_EVIDENCE.md`](docs/NFR_EVIDENCE.md) | Citable NFR evidence and stated limitations |
+| [`docs/CI_CD.md`](docs/CI_CD.md) | CI/CD pipeline, server setup, deploy/rollback |
 | [`docs/BENCHMARK_V1_HISTORY.md`](docs/BENCHMARK_V1_HISTORY.md) | History of the v1 latency benchmark |
+| [`docs/design/real-use-hardening.md`](docs/design/real-use-hardening.md) | Pilot hardening design (isolation, launcher, Garmin per-user pull) |
 | [`ai/README.md`](ai/README.md) | AI recommendation module: nightly guidance bands + demo mode |
 | [`benchmark/README.md`](benchmark/README.md) | Latency benchmark harness: single-clock methodology, results |
 
@@ -376,7 +413,10 @@ SleepMonitor/
 
 | Issue | Impact | Planned Fix |
 |---|---|---|
-| ~~Mock authentication~~ | **Fixed — DB-backed login** (`api/` FastAPI): bcrypt (cost 12) in `users.password_hash`, 12h HS256 JWT; demo password `1234` is still weak, and dev transport is plain HTTP | Change demo password + rotate `JWT_SECRET` + add TLS (reverse proxy or `uvicorn --ssl-*`) before a real deployment |
-| Two-account on-device checklist pending | Roster is API-backed (`GET /patients`) with a device-bound live overlay and per-patient state/alerts; two concurrent patients/streams are covered by `tests/test_dual_stream.py`, but the two-account on-device checklist has not been run | Run the checklist in `docs/design/garmin-venu3-integration.md` (Verification) before demo day |
-| No tests | No safety net for regressions | Add Jest unit tests + Maestro E2E |
+| ~~Mock authentication~~ | **Fixed — DB-backed login** (`api/` FastAPI): bcrypt (cost 12) in `users.password_hash`, 12h HS256 JWT, per-account MQTT credentials at login; demo password `1234` is still weak, and dev transport is plain HTTP | Change demo password + rotate `JWT_SECRET`/`MQTT_AUTH_SECRET` + add TLS (reverse proxy or `uvicorn --ssl-*`) before a real deployment |
+| Broker ACLs are a static snapshot | New accounts cannot connect and new doctor links cannot read until `./deploy/sync-mqtt-auth.sh` runs; an unlinked doctor keeps read access until the same re-sync; one shared `MQTT_AUTH_SECRET` mitigates to coarse revocation | Run the sync after onboarding changes (closed-pilot runbook, `docs/DEMO_SETUP.md` §6.1); dynamic auth deferred |
+| Local dev has no MQTT isolation | The laptop native broker is anonymous with no ACLs; per-patient isolation is enforced on the locked container stack only | Verify isolation on the stack (`docs/DEVICE_TESTING.md` §I); local dev pattern stays documented |
+| Garmin is nightly batch, not live | Each patient's own Personal API key is stored Fernet-encrypted and pulled by a host-cron job after the night (`garmin/patient_job.py`); `garmin/` stays out of the public image and the job needs the host venv | Approved pilot scope expansion; recorded/batch replay only, never a live-wearable claim |
+| Two-account on-device checklist pending | Roster is API-backed (`GET /patients`) with a device-bound live overlay, per-patient state/alerts and linked-patient MQTT subscriptions; two concurrent patients/streams are covered by `tests/test_dual_stream.py`, but the two-account on-device checklist has not been run | Run the checklists in `docs/DEVICE_TESTING.md` before demo day |
+| No app tests | No JS safety net for regressions (server logic has pytest suites) | Add Jest unit tests + Maestro E2E |
 | Android package is `com.anonymous.*` | Cannot be submitted to Play Store | Update `app.json` before release |

@@ -3,7 +3,7 @@
 Manual QA for the installed APK (current build: `app/builds/SleepMonitor-0.1.0-release-*`).
 Everything the automated suite cannot reach lives here — UI behaviour, the
 Android SAF pickers, Bluetooth gaps, broker Last-Will fallout, and 12-hour
-token expiry (a 60-test DB-free pytest suite covers the server logic; see
+token expiry (a DB-free pytest suite covers the server logic; see
 `tests/`, `ai/tests/`, `benchmark/tests/`).
 
 Goal: turn the rows still marked **Untested** / "on-device check pending" in
@@ -13,26 +13,41 @@ Goal: turn the rows still marked **Untested** / "on-device check pending" in
 
 ## Prerequisites
 
-1. **Stack up** — run the terminals from `docs/RUN_TERMINAL.md`:
-   postgres → ingest worker → auth API → echo → publisher.
+1. **Stack up** — run the terminals from `docs/RUN_TERMINAL.md`
+   (postgres → ingest worker → auth API → echo → publisher), or the
+   containerized stack from the README. On the container stack run
+   `./deploy/bootstrap.sh` first (generates `MQTT_AUTH_SECRET` +
+   `GARMIN_KEY_ENC_KEY`, syncs `mosquitto/passwd` + `mosquitto/acl`).
 2. **Broker + API reachable** — phone and host on the same LAN. The app's
    addresses are `EXPO_PUBLIC_*` values baked into the APK at BUILD time
-   from the gitignored `app/.env.development`: `EXPO_PUBLIC_BROKER_IP`
-   (+ MQTT user/password) read in `app/services/mqttService.js`,
-   `EXPO_PUBLIC_API_URL` in `app/auth/apiAuth.js` (unset keys fall back
-   to hardcoded defaults in those files). Nothing on the phone or host
-   retargets an installed build afterwards — before testing, verify the
-   addresses baked into the current APK, or rebuild it with matching
+   from the gitignored `app/.env.development`: `EXPO_PUBLIC_BROKER_IP` /
+   `EXPO_PUBLIC_MQTT_URL` via `app/config/appConfig.js` (consumer:
+   `app/services/mqttService.js`), `EXPO_PUBLIC_API_URL` in
+   `app/config/appConfig.js` (consumer: `app/auth/apiAuth.js`). Nothing on the
+   phone or host retargets an installed build afterwards — before testing,
+   verify the addresses baked into the current APK, or rebuild it with matching
    values (`deploy/build-apk.sh --env-file app/.env.development`).
+   **No MQTT credentials are baked into the app**: on the locked stack the
+   login response (and `GET /auth/mqtt-credentials`) supplies each account's
+   derived credential; the laptop's anonymous broker needs none.
 3. **Demo data flowing** — publisher streaming `data/sleep_data_realistic.csv`
    (tier rules live in `publisher/tier_rules.py`, so the app's tier card
-   should agree exactly with what the publisher computes).
+   should agree exactly with what the publisher computes). For the dual-stream
+   demo use the launcher: `./deploy/watch-up.sh --all` (entries in
+   `deploy/watches.conf`; stop with `./deploy/watch-down.sh --all`).
+   Set `PATIENT_ID` to the patient's account UUID — it is the topic namespace
+   and the patient gate key.
 4. **Demo credentials** (bcrypt-seeded in `api/db.py` `SEED_USERS`):
    `doctor@sleep.com`, `patient@sleep.com`, `admin@sleep.com`,
    `patient2@sleep.com` — all / `1234` (`patient2` is the seeded Garmin
-   replay patient, unlinked until `POST /auth/link-doctor`).
+   replay patient, unlinked until `POST /auth/link-doctor`). **On the locked
+   stack run `./deploy/sync-mqtt-auth.sh` after any register/link/admin
+   change** — the broker ACL is static until re-synced.
 5. **Optional AI demo** — `deploy/bootstrap.sh --ai-demo` (needs
    `AI_DEMO_PATIENT_ID`; see `ai/README.md`).
+6. **Garmin Connect card** — server must have `GARMIN_KEY_ENC_KEY` set in
+   `.env.development` (bootstrap appends it if missing); otherwise
+   `/garmin/*` answers 503 and the card shows that error.
 
 Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 
@@ -62,14 +77,14 @@ Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 |---|------|----------|--------|
 | C1 | While the publisher streams, open Patient — Home | Live vitals cards update, SpO2 sparkline advances, tier card matches the publisher's tier | |
 | C2 | Numbers plausibility | SpO2 within ~85–100%, HR 30–120, HRV tens of ms — no `NaN`, no frozen 35 ms HRV (the restored-HRV bug) | |
-| C3 | Stop the publisher (session/end arrives) | Session view stops cleanly; nothing publishes after end | |
+| C3 | Stop the publisher (`patient/<uuid>/session/end` arrives) | Session view stops cleanly; nothing publishes after end | |
 | C4 | Keep app open with publisher down | Backoff reconnect churn is quiet; no battery-melting reconnect loop visualised | |
 
 ## D. Network metrics (patient — Network tab)
 
 | # | Step | Expected | Result |
 |---|------|----------|--------|
-| D1 | Open Network while streaming | Delivery % tracks `seq` vs publisher stats; latency shows the `RTT/2` estimate via `echo.py` | |
+| D1 | Open Network while streaming | Delivery % tracks `seq` vs publisher stats; latency shows the `RTT/2` estimate via `echo.py` (patient-only ping; locked stack needs the account's derived `p-<uuid>` credential) | |
 | D2 | Kill the echo responder briefly | Latency column degrades gracefully (no crash/NaN rendering) | |
 
 ## E. Alerts & recommendations
@@ -102,12 +117,34 @@ Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 
 | # | Step | Expected | Result |
 |---|------|----------|--------|
-| H1 | Kill the **publisher hard** (`kill -9`; a SIGTERM ends the session cleanly and no will is sent) mid-session, broker stays up | The broker publishes the publisher's Last Will — a `session/end` with reason "publisher disconnected unexpectedly" — and ingest/app reflect the aborted session instead of silently stalling. (Killing the *broker* for LWT delivery is a false test: the will is published BY the broker and nothing delivers during its outage — that scenario lives in H2) | |
+| H1 | Kill the **publisher hard** (`kill -9`; a SIGTERM ends the session cleanly and no will is sent) mid-session, broker stays up | The broker publishes the publisher's Last Will — a `patient/<uuid>/session/end` with reason "publisher disconnected unexpectedly" — and ingest/app reflect the aborted session instead of silently stalling. (Killing the *broker* for LWT delivery is a false test: the will is published BY the broker and nothing delivers during its outage — that scenario lives in H2) | |
 | H2 | Restart the broker, then the publisher | QoS 1/2 messages queued while down are redelivered and ingested; `session_stats` recovery counts make sense | |
 | H3 | Background the app for minutes, return | The persistent MQTT session (per-install client id, `cleanSession: false`) resumes without losing the stream | |
 | H4 | Rotate screen / dark mode on every screen | No layout explosions | |
 
-## I. Release-build sanity
+## I. Pilot hardening — per-account isolation, Garmin card, launcher
+
+Run these on the **locked container stack** (broker auth + ACLs active; the
+local anonymous dev broker has no isolation). Every check assumes
+`./deploy/sync-mqtt-auth.sh` ran after the accounts/links were set up.
+
+| # | Step | Expected | Result |
+|---|------|----------|--------|
+| I1 | Log in `patient@sleep.com`, check the login response / connection | Login returns `mqtt.username = p-00000000-0000-0000-0000-000000000002`; patient app connects and sees its own stream only | |
+| I2 | Log in `patient2@sleep.com` on a second device (or same device after logout) | Connects with `p-…0004`; sees only its own namespace — never `patient@sleep.com`'s readings/alerts | |
+| I3 | Doctor login while two streams run | Roster shows only linked patients; live view covers just linked patients (`GET /patients` ids); doctor never sees unlinked `patient2` before `link-doctor` + sync | |
+| I4 | Doctor Network tab | Latency shows `—` (no `qos/ping` write for doctor/admin); no crash | |
+| I5 | Admin live view (`admin@sleep.com`) | Sees `patient/+/sleep/#`, `patient/+/session/#`, `patient/+/recommendation`; Network latency shows `—` | |
+| I6 | New account registered, **before** `sync-mqtt-auth.sh` | Broker rejects its derived credential / it cannot subscribe; after sync + reload it connects | |
+| I7 | My Device → Garmin Connect: paste a Personal API key, Save | Card shows `Configured`, `•••• <last4>`, last-fetch row; terms note visible; key input cleared and never shown | |
+| I8 | Remove Garmin key | Card shows `Not configured`; re-save works (idempotent DELETE) | |
+| I9 | Garmin card with `GARMIN_KEY_ENC_KEY` unset on the server | Card shows the API's 503 "Garmin key storage not configured" error (login and live data unaffected) | |
+| I10 | `./deploy/watch-up.sh --all` with both watches configured | Two `sleep-pub-*` containers start; both streams appear under their own namespaces; `watch-down.sh --all` removes them; a missing Garmin CSV aborts before any container starts | |
+| I11 | `./deploy/sync-mqtt-auth.sh --dry-run` | Prints account counts + usernames only; no passwords; no files written | |
+| I12 | Rotate `MQTT_AUTH_SECRET` (`./deploy/bootstrap.sh --rotate-mqtt-password`), then run the sync | Old credentials are rejected by the broker; after re-login / `GET /auth/mqtt-credentials` refresh the app reconnects; Python services need a restart to pick up the new secret | |
+| I13 | Local anonymous dev path (`MQTT_AUTH_SECRET` unset) | Login returns `mqtt: null`; app connects anonymously; namespaced topics still work (no isolation — documented limitation) | |
+
+## J. Release-build sanity
 
 | # | Step | Expected | Result |
 |---|------|----------|--------|

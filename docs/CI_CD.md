@@ -73,8 +73,12 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
 
 ## Server setup (one-time per box)
 
-1. `./deploy/bootstrap.sh` as today — generates `.env.development` and
-   `mosquitto/passwd` once, both gitignored.
+1. `./deploy/bootstrap.sh` as today — generates `.env.development`
+   (including `MQTT_AUTH_SECRET` and `GARMIN_KEY_ENC_KEY`), then runs
+   `deploy/sync-mqtt-auth.sh --no-reload` to build the server-local
+   `mosquitto/passwd` + `mosquitto/acl` from the DB's `users` +
+   `doctor_patients` before the locked broker's first start. All three files
+   are gitignored.
 2. Checkout at `/opt/SleepMonitor` (the deploy one-liner `cd`s there,
    ci.yml:271, 292).
 3. `.deployment-role` file in the repo root: `production` on the prod box;
@@ -84,6 +88,30 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    `authorized_keys` (key-only auth).
 5. EC2 SG allows :22 from GitHub runner IPs; `0.0.0.0/0` accepted for FYP
    (design decision 5).
+
+**Existing server upgrade to pilot hardening** (no CI step does this):
+
+1. Pull the branch, run `./deploy/bootstrap.sh` — on an existing
+   `.env.development` it appends the generated `MQTT_AUTH_SECRET` +
+   `GARMIN_KEY_ENC_KEY` (`deploy/bootstrap.sh:78-107`) and, since
+   `mosquitto/acl` does not exist yet, syncs `mosquitto/passwd` + `mosquitto/acl`
+   from the local TEST Postgres (`deploy/bootstrap.sh:285-324`).
+2. Deploy/recreate the services so the API, ingest, publisher and echo
+   containers inherit the two new env keys — `bootstrap.sh` already restarts a
+   running `sleep-broker` and runs `deploy-update.sh --skip-pull`
+   (`deploy/bootstrap.sh:344-366`); if the sync ran separately, `up -d` /
+   `deploy-update.sh` afterwards.
+3. Confirm one login returns a non-null `mqtt` credential block; if not, the
+   API container did not pick up `MQTT_AUTH_SECRET`.
+
+**Ongoing onboarding sync (manual, outside demo minutes):** the broker auth
+files are static DB snapshots. After `/auth/register`, `/auth/google` first
+sign-in, `/admin/users`, account deletion or `/auth/link-doctor` changes, run
+`./deploy/sync-mqtt-auth.sh` — it regenerates both files atomically, sets
+owner 1883:1883 / mode 600 and reloads `sleep-broker` via SIGHUP with a
+compose-restart fallback (`deploy/sync-mqtt-auth.sh:299-324`). `--dry-run`
+prints counts/usernames only; `--no-reload` writes without touching the
+broker. The reload may briefly disrupt live traffic.
 
 ## Deploy-time behavior
 
@@ -107,8 +135,15 @@ On the server, `--image` (deploy-update.sh:16-25):
 - runs the full existing verification unchanged: container states, the
   3-layer broker proof, and the `/auth/login` round-trip
   (deploy-update.sh:316; `verify_broker` at 407, `login_roundtrip` at 486).
+  The broker proof taps the namespaced `patient/+/sleep/#` topic with a
+  `svc-ingest` credential derived from `MQTT_AUTH_SECRET` (explicit
+  `MQTT_USER`/`MQTT_PASSWORD` override wins; anonymous only if neither is
+  set) — `deploy/deploy-update.sh:395-440,499-525` — and feeds the credential
+  to `mosquitto_sub` via stdin, never argv.
 - mode-aware as ever: TEST waits up to 60 s for `sleep-postgres [healthy]`
-  before verifying.
+  before verifying. The deploy does **not** run `sync-mqtt-auth.sh`: account /
+  link changes and secret rotations are operator steps (see "Ongoing onboarding
+  sync" above).
 
 `image_role_guard` (deploy-update.sh:225-240): a server marked `production`
 refuses `staging-*` image tags — `prod-<sha>` (including a `prod-<old-sha>`
@@ -128,13 +163,15 @@ ssh <host> 'cd /opt/SleepMonitor && ./deploy/deploy-update.sh --branch v1.3'
 
 ## Invariants
 
-- Secrets stay server-local: `.env.development` and `mosquitto/passwd` are
-  per-server, gitignored, bootstrap-generated. CI never sees, builds, or
-  ships them — no build args are passed; the image is code + demo CSV only
+- Secrets stay server-local: `.env.development` (incl. `MQTT_AUTH_SECRET` +
+  `GARMIN_KEY_ENC_KEY`) and the generated `mosquitto/passwd` + `mosquitto/acl`
+  are per-server, gitignored, bootstrap/sync-generated. CI never sees, builds,
+  or ships them — no build args are passed; the image is code + demo CSV only
   (ci.yml:22-26).
-- Broker untouched: pinned `eclipse-mosquitto:2.1.2-alpine` with the locked
-  `mosquitto/mosquitto.conf` and server-local passwd; not part of our image
-  and never touched by the workflow.
+- Broker untouched by CI: pinned `eclipse-mosquitto:2.1.2-alpine` with the
+  locked `mosquitto/mosquitto.conf` (approved amendment: `acl_file` at
+  `mosquitto/mosquitto.conf:25-26`) and server-local passwd/acl; not part of
+  our image and never touched by the workflow.
 - Locked decisions (`publisher/tier_rules.py`, `benchmark/README.md`,
   `mosquitto/mosquitto.conf`) are modified by no CI path.
 - Git-based deploy (`git pull`/`--branch` + `up -d --build`) remains a

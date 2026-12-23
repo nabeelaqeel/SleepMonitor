@@ -127,11 +127,17 @@ unconditionally.
 ## 4. Enforcement
 
 The evidence is pinned by tests, not just recorded. Suite status re-verified
-2026-12-23: **239 passed / 0 failed / 0 skipped** in 37 s across `tests/`,
+2026-12-23 (pre-hardening sweep on `staging`): **239 passed / 0 failed / 0 skipped** in 37 s across `tests/`,
 `benchmark/tests/`, `ai/tests/`
 (`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`, local
 Postgres up — includes the 44 new tests in `tests/test_garmin_adapter.py` and
-`tests/test_dual_stream.py`). The earlier same-day sweep without Postgres —
+`tests/test_dual_stream.py`). The pilot-hardening branch (`feature/real-use`)
+sweep on 2026-12-23: **428 passed / 0 failed / 0 skipped** in 42 s with the same
+command — adds `tests/test_mqtt_auth.py`, `tests/test_mqtt_sync.py`,
+`tests/test_api_mqtt_credentials.py`, `tests/test_api_garmin.py`,
+`tests/test_garmin_patient_job.py`, `tests/test_echo.py` and the namespaced
+publisher/ingest/dual-stream updates; broker ACL enforcement itself is a manual
+stack check (`docs/DEVICE_TESTING.md` §I). The earlier same-day sweep without Postgres —
 **134 passed / 0 failed / 61 skipped** — carried the single environmental skip
 reason "local Postgres unreachable" (DB-backed API tests; expected on the
 host-venv flow, not a gate failure); those DB-backed tests plus the 4 in
@@ -153,7 +159,7 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
 - The guarantee was tested under netem impairment and broker outages of
   severity p25/p50/p75 with persistent sessions — i.e. a broker that comes
   back. It does **not** cover broker downtime beyond the session expiry
-  window (`persistent_client_expiration 2h`, `docs/DATABASE.md:259`), a
+  window (`persistent_client_expiration 2h`, `docs/DATABASE.md:306`), a
   disk-full broker, or disk loss of the queued messages.
 - Evaluation and benchmark scope is **single-stream on the synthetic
   corpus**: one publisher, one `DEVICE_ID`, `data/sleep_data_realistic.csv`.
@@ -170,16 +176,33 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   `data/generate_data.py → data/sleep_data_realistic.csv`, transmitted via
   `publisher/` (`docs/DEMO_SETUP.md` §8). The demo additionally accepts an
   optional **recorded Garmin Venu 3 overnight session** replayed through the
-  same publisher path (`data/garmin/<night>.csv`, normalised by
-  `garmin/adapter.py` from a redacted fixture, `event = unlabeled`). It is a
-  batch export replayed after the night — not live wearable monitoring — and
-  no Garmin API, vendor service or physical hardware streams into this
+  same publisher path (`data/garmin/<night>.csv` or the per-patient
+  `data/garmin/patients/<uuid>/<night>.csv`, normalised by
+  `garmin/adapter.py` from a redacted fixture, `event = unlabeled`). Garmin
+  data is pulled in **batch** by the host job `garmin/patient_job.py` using
+  each patient's own encrypted Personal API key (pilot scope expansion,
+  `docs/design/real-use-hardening.md` §C) — it is never live wearable
+  monitoring and nothing streams continuously from the vendor API into the
   pipeline. One real Venu 3 night (2026-12-23) has been captured and is
   replayed **locally only** as a privacy-held fixture (not committed; the
-  redacted JSON/CSV stay gitignored, raw API responses under the gitignored
-  `data/garmin/raw/`; the 12-minute hand-written sample
-  `data/garmin/sample_night.json` remains the committed test fixture). No
-  apnea-validation claim is made on Garmin data.
+  redacted JSON/CSV and per-patient raw/patient files stay gitignored, raw API
+  responses under the gitignored `data/garmin/raw/`; the 12-minute
+  hand-written sample `data/garmin/sample_night.json` remains the committed
+  test fixture). No apnea-validation claim is made on Garmin data.
+- **Pilot hardening is not part of the measured NFR claims above.** Per-account
+  MQTT credential derivation + broker ACLs (`api/mqtt_auth.py`,
+  `deploy/sync-mqtt-auth.sh`, `mosquitto/acl`) and the namespaced topics are
+  verified by offline tests (`tests/test_mqtt_auth.py`, `tests/test_mqtt_sync.py`,
+  `tests/test_echo.py`, `tests/test_api_mqtt_credentials.py`) and a manual
+  stack check; the measured delivery/soak corpora (`benchmark/results_v2*/`,
+  `benchmark/soak_results/`) were recorded before/independently of the
+  namespacing and are **not** re-measured here. Limits: the broker ACL is a
+  static snapshot synced only by `deploy/sync-mqtt-auth.sh` (new accounts/links
+  lag until the next sync; an unlinked doctor keeps read access until re-sync),
+  one shared `MQTT_AUTH_SECRET` derives every credential (coarse per-user
+  revocation), the patient app and simulated watch share the patient
+  credential, and the laptop's anonymous dev broker enforces **no isolation**
+  (`docs/MQTT_SETUP.md` §6, `docs/DEMO_SETUP.md` §6.1/§8).
 - Broker-crash semantics: the publisher's Last Will is published **by the
   broker**, so nothing delivers during the broker's own outage — killing the
   broker to test LWT delivery is a false test (`docs/DEVICE_TESTING.md`,

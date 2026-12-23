@@ -2,14 +2,18 @@
 
 ## MQTT Message Payload
 
-All four MQTT topics share the same JSON payload schema. The publisher constructs and sends this; `SleepContext.js` parses and consumes it.
+All four sleep topics live under the per-patient namespace
+(`patient/<patient_uuid>/sleep/<tier>`) and share the same JSON payload
+schema. The publisher constructs and sends this; `SleepContext.js` parses the
+topic with `parseTopic` and consumes the payload. Legacy un-namespaced topics
+(`sleep/*`, `session/*`, `qos/ping|pong`, `sleep/recommendation`) are retired.
 
 ### Full Schema
 
 ```json
 {
   "sessionId":   "9b87cfb7-5159-4eed-9722-edecd5d4de3f",
-  "patientId":   "patient-001",
+  "patientId":   "00000000-0000-0000-0000-000000000002",
   "seq":         42,
   "publishedAt": 1760342451533,
   "tier":      "Critical",
@@ -20,7 +24,7 @@ All four MQTT topics share the same JSON payload schema. The publisher construct
   "timestamp": "02:14 AM",
   "reason":    "SpO2 below critical threshold (88%)",
   "qos":       2,
-  "topic":     "sleep/critical",
+  "topic":     "patient/00000000-0000-0000-0000-000000000002/sleep/critical",
   "stats": {
     "critical":   5,
     "important":  12,
@@ -36,7 +40,7 @@ All four MQTT topics share the same JSON payload schema. The publisher construct
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `sessionId` | string (UUID) | Yes | Session the reading belongs to; minted per publisher run. Used by the ingest worker as one half of the dedup key `(session_id, seq)` |
-| `patientId` | string | Yes | Identifies the monitored patient. In the live app this is the patient's **app account UUID** (e.g. `00000000-0000-0000-0000-000000000002`), so patient-mode state and the patient gate (`app/context/SleepContext.js:268-271`) isolate each patient; the doctor roster matches devices, not `patientId` (`docs/DEMO_SETUP.md` §4) |
+| `patientId` | string | Yes | Identifies the monitored patient. In the live app this is the patient's **app account UUID** (e.g. `00000000-0000-0000-0000-000000000002`); it must equal the topic's patient segment (ingest drops a mismatch, `ingest/worker.py:166-172`) and patient-mode state gates on it (`app/context/SleepContext.js:355-357`). The doctor roster matches devices, not `patientId` (`docs/DEMO_SETUP.md` §4) |
 | `seq` | number | Yes | Monotonic per-session counter starting at 0. Gaps reveal QoS 0 loss |
 | `publishedAt` | number | Yes | Publish time as epoch milliseconds. Enables real end-to-end latency (`ts - published_at`) |
 | `tier` | string | Yes | `"Critical"` / `"Important"` / `"Normal"` / `"Background"` — drives all UI logic |
@@ -47,34 +51,44 @@ All four MQTT topics share the same JSON payload schema. The publisher construct
 | `timestamp` | string | Yes | Formatted time string displayed in the event log (e.g. `"02:14 AM"`) |
 | `reason` | string | No | Human-readable classifier explanation. Defaults to `""` if absent |
 | `qos` | number | Yes | QoS level used (0, 1, or 2). Used by the app to assign a display latency value |
-| `topic` | string | Yes | MQTT topic name, echoed inside the payload and shown in the event log |
+| `topic` | string | Yes | **Full namespaced** MQTT topic (e.g. `patient/00000000-0000-0000-0000-000000000002/sleep/critical`), echoed inside the payload; the app derives tier/kind from the topic via `parseTopic` |
 | `stats` | object | No | Cumulative session counters maintained by the publisher |
 
 There is no `deviceModel` or recording-window field in the payload today: those
 are Stage 8 optional proposals (`docs/design/garmin-venu3-integration.md`),
 **not implemented**.
 
-`sleep/background` carries two message types: **Background-tier readings**
+`patient/<uuid>/sleep/background` carries two message types: **Background-tier readings**
 (out-of-band values classified by `tier_rules.py`) and **periodic statistics**:
 the statistics message carries `sessionId`, `patientId` and `publishedAt` but
 **no `seq`**. Consumers must distinguish by `seq` presence — readings (any
 tier, with `seq`) are persisted and shown live; stats messages are skipped for
-storage and the vitals display, but still update session/network statistics.
-See `docs/DATABASE.md`.
+storage and the vitals display, but still update session/network statistics
+(`app/context/SleepContext.js:346-348`). See `docs/DATABASE.md`.
 
 ### Session Lifecycle Messages
 
-The publisher owns the session lifecycle and publishes to a separate `session/#`
-topic namespace, so the app's per-topic statistics are unaffected.
+The publisher owns the session lifecycle and publishes to the patient's
+`session/` sub-namespace (`patient/<uuid>/session/...`), so the app's per-topic
+statistics are unaffected.
 
 | Topic | QoS | Fields |
 |---|---|---|
-| `session/start` | 1 | `sessionId`, `event: "start"`, `patientId`, `deviceId`, `startedAt` |
-| `session/end` | 1 | `sessionId`, `event: "end"`, `patientId`, `deviceId`, `endedAt`, `totalReadings`, `reason` (optional) |
+| `patient/<uuid>/session/start` | 1 | `sessionId`, `event: "start"`, `patientId`, `deviceId`, `startedAt` |
+| `patient/<uuid>/session/end` | 1 | `sessionId`, `event: "end"`, `patientId`, `deviceId`, `endedAt`, `totalReadings`, `reason` (optional) |
 
-A **MQTT Last Will** is registered on `session/end` (QoS 1) so a crashed publisher
-still closes its session. `totalReadings` is the exact reading count, used by the
-worker to compute delivery loss.
+A **MQTT Last Will** is registered on `patient/<uuid>/session/end` (QoS 1;
+`publisher/publisher.py:135-138`) so a crashed publisher still closes its
+session. `totalReadings` is the exact reading count, used by the worker to
+compute delivery loss.
+
+### Other namespaced topics
+
+| Topic | QoS | Payload |
+|---|---|---|
+| `patient/<uuid>/qos/ping` | probe's QoS (0/1/2) | `{type: "ping", pingId, qos}` — patient app only |
+| `patient/<uuid>/qos/pong` | probe's QoS | Ping relayed verbatim by `publisher/echo.py` (`publisher/echo.py:57-69,120`) |
+| `patient/<uuid>/recommendation` | 1 | AI nightly band (`ai/recommend.py`, `ai/demo.py`), keyed by payload `patientId` |
 
 ### `stats` Sub-object
 
@@ -102,10 +116,13 @@ not Important):
 
 | # | Condition | Tier | Topic | QoS |
 |---|---|---|---|---|
-| 1 | SpO2 < 90% OR HR < 40 bpm OR HR > 100 bpm | Critical | `sleep/critical` | 2 |
-| 2 | 90 ≤ SpO2 < 95% OR 40 ≤ HR < 50 bpm OR 90 < HR ≤ 100 bpm OR HRV < 20 ms | Important | `sleep/important` | 1 |
-| 3 | 95 ≤ SpO2 ≤ 100% AND 50 ≤ HR ≤ 90 bpm AND HRV ≥ 20 ms | Normal | `sleep/normal` | 0 |
-| 4 | All other readings (out-of-band values) | Background | `sleep/background` | 0 |
+| 1 | SpO2 < 90% OR HR < 40 bpm OR HR > 100 bpm | Critical | `patient/<uuid>/sleep/critical` | 2 |
+| 2 | 90 ≤ SpO2 < 95% OR 40 ≤ HR < 50 bpm OR 90 < HR ≤ 100 bpm OR HRV < 20 ms | Important | `patient/<uuid>/sleep/important` | 1 |
+| 3 | 95 ≤ SpO2 ≤ 100% AND 50 ≤ HR ≤ 90 bpm AND HRV ≥ 20 ms | Normal | `patient/<uuid>/sleep/normal` | 0 |
+| 4 | All other readings (out-of-band values) | Background | `patient/<uuid>/sleep/background` | 0 |
+
+`<uuid>` is the publisher's `PATIENT_ID` (the patient's app account UUID).
+Thresholds and QoS mapping in `publisher/tier_rules.py` are unchanged.
 
 Boundary convention: the checks are exclusive on the Critical side
 (SpO2 = 90%, HR = 40/100 bpm land in **Important**) and inclusive on the
@@ -119,8 +136,14 @@ upgrade path but not used by the rule-based tiers.
 ## SleepContext State — Derived from Payload
 
 The context keeps **per-patient state** in `patientStates`, keyed by payload
-`patientId` (with `deviceId` fallback; `app/context/SleepContext.js:270-271`).
-Patient mode reads only its own account's entry; doctor mode reads all entries.
+`patientId` (with `deviceId` fallback; `app/context/SleepContext.js:138,361-435`).
+`parseTopic(topic)` (`app/context/SleepContext.js:33-62`) maps
+`patient/<uuid>/sleep|session|qos/<leaf>` and
+`patient/<uuid>/recommendation` to `{patientId, kind, tier}` and rejects
+anything outside the namespace. Role scoping is enforced by subscriptions and
+the broker ACL: patient sees its own `patient/<own-uuid>/#` (payload gate as
+defence in depth), doctor subscribes the linked roster patients
+(`app/context/SleepContext.js:180-200`), admin reads the granted wildcards.
 The table maps each payload field to the state it updates:
 
 | Payload field | Context state updated |
@@ -240,11 +263,14 @@ python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<
 > 2026-12-23) is captured and adapted **locally only** as a privacy-held
 > fixture (`data/garmin/2026-12-23.json` / `.csv`, gitignored — not
 > committed; raw Personal API responses under the gitignored
-> `data/garmin/raw/`). It yields a sparse 41-row replay (hourly SpO2
-> averages, no motion, sleep-stage totals only, `event = unlabeled`). The
-> committed fixture remains the 12-minute hand-written sample
-> `data/garmin/sample_night.json` used by the tests. The Stage 8 Personal
-> API fetcher is `garmin/fetch_personal_api.py` (`tests/test_fetch_personal_api.py`).
+> `data/garmin/raw/`; per-patient job output under the gitignored
+> `data/garmin/raw/<uuid>/` and `data/garmin/patients/<uuid>/`). It yields a
+> sparse 41-row replay (hourly SpO2 averages, no motion, sleep-stage totals
+> only, `event = unlabeled`). The committed fixture remains the 12-minute
+> hand-written sample `data/garmin/sample_night.json` used by the tests. The
+> Personal API fetcher is `garmin/fetch_personal_api.py`
+> (`tests/test_fetch_personal_api.py`); the per-patient nightly pull is
+> `garmin/patient_job.py` (`docs/design/real-use-hardening.md` §C).
 
 ### Column Headers
 
@@ -282,21 +308,29 @@ minute, spo2, hr, hrv, motion, event
 ### Dual-stream identity convention
 
 - `PATIENT_ID` of each publisher instance is the **app account UUID** of its
-  patient (`app/context/SleepContext.js:268-271`). The seeded synthetic patient
-  is `patient@sleep.com` (`00000000-0000-0000-0000-000000000002`); the Garmin
-  replay patient is the seeded `patient2@sleep.com`
-  (`00000000-0000-0000-0000-000000000004`, `Patient Two`, no physical
-  profile), seeded unlinked and linked to the doctor with
-  `POST /auth/link-doctor`.
+  patient (`app/context/SleepContext.js:355-357`) and is the topic namespace
+  `patient/<PATIENT_ID>/...`; the publisher derives its `p-<PATIENT_ID>`
+  credential from `MQTT_AUTH_SECRET` (`publisher/publisher.py:68-81`). The
+  seeded synthetic patient is `patient@sleep.com`
+  (`00000000-0000-0000-0000-000000000002`); the Garmin replay patient is the
+  seeded `patient2@sleep.com` (`00000000-0000-0000-0000-000000000004`,
+  `Patient Two`, no physical profile), seeded unlinked and linked to the doctor
+  with `POST /auth/link-doctor`.
 - Each patient owns its bound device (`POST /devices/bind`): `sleepband-001`
   for the synthetic stream, `venu3-001` (example) for the Garmin replay; the
-  registry (`devices`) attributes Postgres rows per session.
+  registry (`devices`) cross-checks attribution while the topic patient is
+  authoritative (`ingest/worker.py:287-319`).
 - Two concurrent publishers produce two independent `sessions` rows (distinct
   `patient_id`/`device_id`), each keyed by its own `sessionId`; readings,
   alerts and `session_stats` are per session, and the app keeps per-session
   delivery accounting (`networkStatsBySession`) and per-patient state
   (`patientStates`). No ingest or schema change is involved
-  (`tests/test_dual_stream.py`).
+  (`tests/test_dual_stream.py`). The launcher `deploy/watch-up.sh` starts both
+  watch containers from `deploy/watches.conf` (`docs/DEMO_SETUP.md` §7.4).
+- Per-patient Garmin nights fetched by the nightly job live under gitignored
+  `data/garmin/patients/<uuid>/<night>.json|.csv` and publish as device
+  `garmin-<full-uuid>` (`garmin/patient_job.py:103-105,272-367`); the replayed
+  CSV keeps the same `minute,spo2,hr,hrv,motion,event` contract above.
 
 ---
 
@@ -311,7 +345,7 @@ minute, spo2, hr, hrv, motion, event
   spo2:      number,
   hr:        number,
   duration:  string,   // always '—' in Phase 1 (not yet calculated)
-  topic:     string,   // MQTT topic name
+  topic:     string,   // full namespaced MQTT topic
   reason:    string,
   patientId: string|null,  // payload patientId (app account UUID)
   deviceId:  string|null,  // payload deviceId
