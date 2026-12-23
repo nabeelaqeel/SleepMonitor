@@ -139,7 +139,7 @@ Every context consumer re-renders on every MQTT message. At the demo scale (two 
 |---|---|
 | Watch launcher (`deploy/watches.conf`, `deploy/watch-up.sh`, `deploy/watch-down.sh`) | One config line per simulated watch (`device_id \| patient_id \| csv_path \| loop \| interval`) starts one detached `sleep-pub-<device>` container on the compose stack with `PATIENT_ID` = the patient's account UUID. A non-baked CSV (Garmin night) is host-local and bind-mounted read-only at `/data/watch.csv` (`deploy/watch-up.sh:171-193,217-238`). The publisher derives the patient credential from `PATIENT_ID` + `MQTT_AUTH_SECRET` — no credential editing per watch |
 | Nightly Garmin pull (`garmin/patient_job.py`, host cron) | For each active `garmin_keys` row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`garmin/patient_job.py:272-367`) |
-| Garmin Connect card (`app/screens/DeviceScreen.js:346-528`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:450-474`); the server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status |
+| Garmin Connect card (`app/screens/DeviceScreen.js:425-559`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:459-483`); `PUT /garmin/key` also auto-binds the caller's `garmin-<patient_uuid>` device row (`api/main.py:505-511,560-587`). The server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status. The Garmin card and the simulated-band bind form render only while `GET /devices` returns an empty list (`DeviceScreen.js:310-311,423-608`) |
 
 ---
 
@@ -152,7 +152,7 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 1. `LoginScreen` awaits `login(email, password)` from `apiAuth.js`.
 2. That POSTs `{email, password}` to `${EXPO_PUBLIC_API_URL}/auth/login` — set in `app/.env.development` with the same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP` (restart Metro after changing it). The API binds `0.0.0.0:8000`, so devices reach it over the LAN: `.venv-dev/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000`.
 3. The FastAPI service (`api/main.py`) bcrypt-verifies against `users.password_hash` and issues a 12-hour HS256 JWT. The hash never leaves the server; unknown email and wrong password return the same 401 message (no user enumeration).
-4. The response also carries `mqtt: {username, password}` — that account's derived broker credential when `MQTT_AUTH_SECRET` is set, `null` on the anonymous local dev stack (`api/main.py:196-211`). The app stores the user in AsyncStorage (`current_user`), the JWT in `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build) under `auth_token`, and the MQTT credential JSON under `mqtt_credentials`; `logout()` clears all three. Restoring a session also requires the stored JWT to be present and unexpired — stale pairs are wiped; `App.js` then refreshes the credential best-effort via `GET /auth/mqtt-credentials` (`app/App.js:101-119`).
+4. The response also carries `mqtt: {username, password}` — that account's derived broker credential when `MQTT_AUTH_SECRET` is set, `null` on the anonymous local dev stack (`api/main.py:198-215`). The app stores the user in AsyncStorage (`current_user`), the JWT in `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build) under `auth_token`, and the MQTT credential JSON under `mqtt_credentials`; `logout()` clears all three. Restoring a session also requires the stored JWT to be present and unexpired — stale pairs are wiped; `App.js` then refreshes the credential best-effort via `GET /auth/mqtt-credentials` (`app/App.js:101-119`).
 
 | Function | Behaviour |
 |---|---|
@@ -161,7 +161,8 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 | `getStoredUser()` | Checks AsyncStorage + the stored JWT's `exp` — the session is restored only when the token exists and is unexpired; anything stale clears both (Force re-login) |
 | `storeMqttCredentials(creds)` / `getStoredMqttCredentials()` | Persist/read the per-account MQTT credential in SecureStore (AsyncStorage fallback on web); `null`/invalid clears it (`apiAuth.js:32-54`) |
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` — refreshes the caller's credential after restore/secret rotation and updates storage (`apiAuth.js:388-397`) |
-| `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:450-474`), used by the My Device screen |
+| `fetchDevices()` / `bindDevice(deviceId, displayName?)` / `deleteDevice(deviceId)` | Patient device registry endpoints (`apiAuth.js:411-437`): `GET /devices`, `POST /devices/bind`, `DELETE /devices/{id}` (deleting the caller's Garmin device also clears the key), used by the My Device screen |
+| `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:459-483`), used by the My Device screen |
 | `logout()` | `AsyncStorage.multiRemove(['current_user', 'auth_token'])` + clears the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
 
 ### Seeded credentials (bcrypt hashes stored in the database)
@@ -242,11 +243,29 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 
 ### DeviceScreen (patient — "My Device")
 
-- **Reads/writes:** `GET /devices`, `POST /devices/bind`, `GET /auth/my-doctor`,
-  `POST /auth/link-doctor` (`app/screens/DeviceScreen.js:107-200`) plus the
-  Garmin key endpoints below.
-- **Key UI:** Linked doctor card (`My Doctor`), bound-watches list, bind form,
-  and a **Garmin Connect** card (`DeviceScreen.js:346-528`): masked Personal API
+- **Reads/writes:** `GET /devices`, `POST /devices/bind`, `DELETE /devices/{device_id}`
+  (`fetchDevices` / `bindDevice` / `deleteDevice`, `app/auth/apiAuth.js:411-437`;
+  screen calls `app/screens/DeviceScreen.js:129-200,274-300`), `GET /auth/my-doctor`,
+  `POST /auth/link-doctor`, plus the Garmin key endpoints below
+  (`apiAuth.js:459-483`).
+- **Option-card visibility:** the **Garmin Connect** card
+  (`DeviceScreen.js:425-559`) and the **Connect watch (simulated band)** bind
+  form (`:561-606`) render only when `GET /devices` has loaded successfully
+  and returned an empty list (`showConnectOptions`, `:310-311`). With any
+  device listed, only My Devices and the My Doctor (link-doctor) card remain —
+  and Garmin Connect appears before the simulated-band form. Saving a Garmin
+  key reloads devices, so the auto-created `garmin-<patient_uuid>` device
+  hides both cards immediately (`handleSaveGarmin`, `:226-254`); removing the
+  last device brings them back.
+- **My Devices:** each row shows display name, `device_id`, connected date, a
+  **Bound** badge and a **Remove** button (`DeviceRow`, `:67-103` →
+  `handleRemoveDevice`, `:274-300`), calling `DELETE /devices/{device_id}`.
+  Deleting the caller's derived Garmin row also clears their Garmin key in the
+  same transaction, so the Garmin card returns `Not configured`; deleting any
+  other device leaves the key untouched. Per-row delete errors render inline;
+  a failed devices load renders "Devices unavailable" with a pull-to-refresh
+  hint (`:393-408`).
+- **Garmin Connect card:** masked Personal API
   key input (secure text entry), optional `YYYY-MM-DD` expiry, Save Key /
   Remove buttons, and a status box showing Configured/Not configured,
   `•••• <key_last4>`, expiry, last fetch night and human-mapped last fetch

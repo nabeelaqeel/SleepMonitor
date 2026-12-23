@@ -316,10 +316,14 @@ minute, spo2, hr, hrv, motion, event
   seeded `patient2@sleep.com` (`00000000-0000-0000-0000-000000000004`,
   `Patient Two`, no physical profile), seeded unlinked and linked to the doctor
   with `POST /auth/link-doctor`.
-- Each patient owns its bound device (`POST /devices/bind`): `sleepband-001`
-  for the synthetic stream, `venu3-001` (example) for the Garmin replay; the
-  registry (`devices`) cross-checks attribution while the topic patient is
-  authoritative (`ingest/worker.py:287-319`).
+- Each patient's devices live in the `devices` registry, owned per patient:
+  `sleepband-001` for the synthetic stream, `venu3-001` for the
+  `watch-up.sh` Garmin replay (bound via `POST /devices/bind`), or
+  `garmin-<full-uuid>` auto-created by `PUT /garmin/key` for the nightly job
+  path (`api/main.py:505-528,560-587`). `DELETE /devices/{device_id}` removes
+  a caller-owned row; deleting the caller's `garmin-<full-uuid>` also clears
+  their Garmin key. The registry cross-checks attribution while the topic
+  patient is authoritative (`ingest/worker.py:287-319`).
 - Two concurrent publishers produce two independent `sessions` rows (distinct
   `patient_id`/`device_id`), each keyed by its own `sessionId`; readings,
   alerts and `session_stats` are per session, and the app keeps per-session

@@ -47,7 +47,10 @@ Goal: turn the rows still marked **Untested** / "on-device check pending" in
    `AI_DEMO_PATIENT_ID`; see `ai/README.md`).
 6. **Garmin Connect card** — server must have `GARMIN_KEY_ENC_KEY` set in
    `.env.development` (bootstrap appends it if missing); otherwise
-   `/garmin/*` answers 503 and the card shows that error.
+   `/garmin/*` answers 503 and the card shows that error. The Garmin Connect
+   card and the Connect watch (simulated band) form render only while My
+   Devices is empty (`app/screens/DeviceScreen.js:310-311`); saving a Garmin
+   key auto-adds a `garmin-<patient_uuid>` device and hides both cards.
 
 Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 
@@ -122,7 +125,7 @@ Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 | H3 | Background the app for minutes, return | The persistent MQTT session (per-install client id, `cleanSession: false`) resumes without losing the stream | |
 | H4 | Rotate screen / dark mode on every screen | No layout explosions | |
 
-## I. Pilot hardening — per-account isolation, Garmin card, launcher
+## I. Pilot hardening — per-account isolation, Garmin/device UX, launcher
 
 Run these on the **locked container stack** (broker auth + ACLs active; the
 local anonymous dev broker has no isolation). Every check assumes
@@ -136,13 +139,15 @@ local anonymous dev broker has no isolation). Every check assumes
 | I4 | Doctor Network tab | Latency shows `—` (no `qos/ping` write for doctor/admin); no crash | |
 | I5 | Admin live view (`admin@sleep.com`) | Sees `patient/+/sleep/#`, `patient/+/session/#`, `patient/+/recommendation`; Network latency shows `—` | |
 | I6 | New account registered, **before** `sync-mqtt-auth.sh` | Broker rejects its derived credential / it cannot subscribe; after sync + reload it connects | |
-| I7 | My Device → Garmin Connect: paste a Personal API key, Save | Card shows `Configured`, `•••• <last4>`, last-fetch row; terms note visible; key input cleared and never shown | |
-| I8 | Remove Garmin key | Card shows `Not configured`; re-save works (idempotent DELETE) | |
-| I9 | Garmin card with `GARMIN_KEY_ENC_KEY` unset on the server | Card shows the API's 503 "Garmin key storage not configured" error (login and live data unaffected) | |
-| I10 | `./deploy/watch-up.sh --all` with both watches configured | Two `sleep-pub-*` containers start; both streams appear under their own namespaces; `watch-down.sh --all` removes them; a missing Garmin CSV aborts before any container starts | |
-| I11 | `./deploy/sync-mqtt-auth.sh --dry-run` | Prints account counts + usernames only; no passwords; no files written | |
-| I12 | Rotate `MQTT_AUTH_SECRET` (`./deploy/bootstrap.sh --rotate-mqtt-password`), then run the sync | Old credentials are rejected by the broker; after re-login / `GET /auth/mqtt-credentials` refresh the app reconnects; Python services need a restart to pick up the new secret | |
-| I13 | Local anonymous dev path (`MQTT_AUTH_SECRET` unset) | Login returns `mqtt: null`; app connects anonymously; namespaced topics still work (no isolation — documented limitation) | |
+| I7 | Patient with **no devices listed** → My Device | My Devices shows `No watch connected`; both option cards render — **Garmin Connect first**, then **Connect watch (simulated band)**; only My Devices + My Doctor cards otherwise | |
+| I8 | Connect watch (simulated band): enter a device ID, Connect Watch | Row appears under My Devices; **both option cards hide** (only My Devices + My Doctor remain); tap **Remove** on the row → notice `Watch removed`, row disappears, both cards return | |
+| I9 | Garmin Connect (cards visible): paste a Personal API key, Save | `garmin-<patient_uuid>` (`Garmin Connect`) appears under My Devices automatically; both option cards hide; key input cleared and never shown; `GET /garmin/status` reports `configured: true` + last4 only (no manual `venu3-001` bind for this path) | |
+| I10 | My Device: tap **Remove** on the `garmin-<patient_uuid>` row | Notice `Watch removed; Garmin key cleared`; row disappears; both option cards return with Garmin Connect `Not configured` (`GET /garmin/status` → `configured: false`); re-saving a key works | |
+| I11 | Garmin card with `GARMIN_KEY_ENC_KEY` unset on the server (device list empty so the card is visible) | Card shows the API's 503 "Garmin key storage not configured" error (login and live data unaffected) | |
+| I12 | `./deploy/watch-up.sh --all` with both watches configured (manual `sleepband-001`/`venu3-001` binds for this launcher path; Garmin key path uses auto-created `garmin-<uuid>`) | Two `sleep-pub-*` containers start; both streams appear under their own namespaces; `watch-down.sh --all` removes them; a missing Garmin CSV aborts before any container starts | |
+| I13 | `./deploy/sync-mqtt-auth.sh --dry-run` | Prints account counts + usernames only; no passwords; no files written | |
+| I14 | Rotate `MQTT_AUTH_SECRET` (`./deploy/bootstrap.sh --rotate-mqtt-password`), then run the sync | Old credentials are rejected by the broker; after re-login / `GET /auth/mqtt-credentials` refresh the app reconnects; Python services need a restart to pick up the new secret | |
+| I15 | Local anonymous dev path (`MQTT_AUTH_SECRET` unset) | Login returns `mqtt: null`; app connects anonymously; namespaced topics still work (no isolation — documented limitation) | |
 
 ## J. Release-build sanity
 

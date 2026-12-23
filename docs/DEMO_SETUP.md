@@ -6,7 +6,7 @@ one-server runbook for demo day. Audience: the project owner presenting, and
 evaluators reading the repo.
 
 **Last updated:** 2026-12-23
-**Branch:** `feature/real-use` (per-patient MQTT isolation, watch launcher, Garmin keys/job; base doc from `feature/login`)
+**Branch:** `feature/watch-connect-ux` (Device UX: option-card visibility, Garmin auto-device, `DELETE /devices/{device_id}`; base `feature/real-use`)
 
 > **Cross-references:** database/ingest internals live in
 > [`DATABASE.md`](DATABASE.md), login + seeded accounts + MQTT credential
@@ -91,7 +91,7 @@ curl -s http://<SERVER_IP>:8000/auth/login -H 'Content-Type: application/json' \
 
 On the locked stack the login body now also carries the caller's
 `"mqtt":{"username":"p-00000000-0000-0000-0000-000000000002","password":"…"}`
-block (`api/main.py:196-211`).
+block (`api/main.py:198-215`).
 
 ---
 
@@ -106,7 +106,7 @@ block (`api/main.py:196-211`).
 | 5. Topics | `publisher/publisher.py:213,253,279` | `patient/<PATIENT_ID>/sleep/<tier>` (`session/start\|end` at :213, Last Will :138); stats to `patient/<PATIENT_ID>/sleep/background` (:279). Latency probe: app → `patient/<own-uuid>/qos/ping`, `publisher/echo.py:54-69` → `patient/<uuid>/qos/pong`; recommendation `patient/<uuid>/recommendation` (`ai/mqtt.py:23-30`) |
 | 6. Ingest | `ingest/worker.py:136-172,209` | Subscribes `patient/+/sleep/#` (QoS 2) + `patient/+/session/#` (QoS 1); topic patient is authoritative, payload `patientId` mismatch dropped (:166-172); drops seq-less stats (:209); idempotent on `(session_id, seq)` (:17); measures QoS-0 loss at session end as `missing = expected − received` (`ingest/db.py:148-196`, `docs/DATABASE.md:344`) |
 | 7. Postgres | `postgres/init/01_schema.sql:73,96` | `readings` and `alerts` (Critical/Important only, `UNIQUE (session_id, seq)`); alert bulk-insert `ingest/db.py:126-146` |
-| 8. API | `api/main.py` | FastAPI surfaces: `GET /patients` roster (:513), `GET /alerts` (:516-529), auth endpoints, `GET /auth/mqtt-credentials` (:442-459), `/garmin/*` (:532-576) |
+| 8. API | `api/main.py` | FastAPI surfaces: `GET /patients` roster (:531-541), `GET /alerts` (:544-557), auth endpoints, `GET /auth/mqtt-credentials` (:444-461), device registry `/devices*` (:479-528), `/garmin/*` (:560-608) |
 | 9. App | `app/App.js:180-212` | `<SleepProvider>` mounts per role: doctor/admin (no `patientId`), patient (`patientId={user.patientId \|\| user.id}` :204-207) with `mqttCredentials` from the login response |
 
 Dataset verification (exact):
@@ -147,7 +147,7 @@ Implemented in `app/context/SleepContext.js` this session:
   three read lines per `doctor_patients` link (`api/mqtt_auth.py:163-174`).
   The roster joins live traffic through **bound devices**, not patientId:
   `GET /patients` rows carry `devices[]`
-  (`app/screens/doctor/rosterLive.js:11-32`; endpoint `api/main.py:513`), and
+  (`app/screens/doctor/rosterLive.js:11-32`; endpoint `api/main.py:531-541`), and
   `pickLiveDevice` marks a patient LIVE when any bound device has a snapshot
   fresher than the live window (`rosterLive.js:35-47`, window
   `PATIENT_LIVE_WINDOW_MS` at `SleepContext.js:65`). The roster therefore
@@ -161,8 +161,12 @@ Implemented in `app/context/SleepContext.js` this session:
   `patient/+/recommendation` (`api/mqtt_auth.py:176-185`,
   `SleepContext.js:20-24`); no ping write, so the admin Network screen shows
   `—` for latency.
-- **Binding and attribution:** the demo patient binds the device in-app
-  (`app/screens/DeviceScreen.js` → `POST /devices/bind`, `api/main.py:477-491`).
+- **Binding and attribution:** the demo patient binds the simulated band in-app
+  from My Device (`app/screens/DeviceScreen.js` → `POST /devices/bind`,
+  `api/main.py:479-493`), or saves a Garmin Personal API key whose auto-bind
+  creates `garmin-<full-uuid>` (`api/main.py:560-587`). My Devices rows carry
+  a **Remove** button (`DELETE /devices/{device_id}`, `api/main.py:514-528`);
+  removing the Garmin device also clears the saved key.
   Ingest now attributes each session **from the topic patient**; the device
   registry is a cross-check only (`ingest/worker.py:287-319`): a device bound
   to a different patient warns and keeps the topic patient; an unbound device
@@ -174,21 +178,24 @@ Implemented in `app/context/SleepContext.js` this session:
   of its patient (`docs/design/garmin-venu3-integration.md`, decisions 7–8) —
   the seeded synthetic patient is `patient@sleep.com` (`…0002`) on
   `sleepband-001`, and the second patient is the seeded `patient2@sleep.com`
-  (`…0004`) on `venu3-001` with `CSV_PATH=data/garmin/<night>.csv` and
-  `LOOP_CSV=false`. Each device is bound to its own patient
-  (`POST /devices/bind`); `patient2@sleep.com` is seeded unlinked and is
-  linked with the doctor pairing code (`POST /auth/link-doctor`) so
-  `GET /patients` lists both. The publisher derives its `p-<patient-uuid>`
-  credential from `PATIENT_ID` + `MQTT_AUTH_SECRET`, so two watches need no
-  credential edits — only synced accounts/links and bound devices
-  (`deploy/watch-up.sh`, §7.4). Sessions, readings, alerts and `session_stats`
-  are keyed by `session_id` and attributed per session from the topic patient
-  (`tests/test_dual_stream.py`). The replay is a recorded night played back
-  through the live MQTT pipeline — not live wearable monitoring.
+  (`…0004`): the `watch-up.sh` replay path uses `venu3-001` with
+  `CSV_PATH=data/garmin/<night>.csv` and `LOOP_CSV=false`, while the nightly
+  Garmin-key path auto-creates `garmin-<full-uuid>` on key save (no manual
+  bind; §7.4). Devices are patient-owned (`POST /devices/bind` for the
+  simulated band, or the `PUT /garmin/key` auto-bind for Garmin);
+  `patient2@sleep.com` is seeded unlinked and is linked with the doctor
+  pairing code (`POST /auth/link-doctor`) so `GET /patients` lists both. The
+  publisher derives its `p-<patient-uuid>` credential from `PATIENT_ID` +
+  `MQTT_AUTH_SECRET`, so two watches need no credential edits — only synced
+  accounts/links and bound devices (`deploy/watch-up.sh`, §7.4). Sessions,
+  readings, alerts and `session_stats` are keyed by `session_id` and
+  attributed per session from the topic patient (`tests/test_dual_stream.py`).
+  The replay is a recorded night played back through the live MQTT pipeline —
+  not live wearable monitoring.
 - **Rebind semantics (stated plainly):** `POST /devices/bind` **refuses** to
   rebind a device that belongs to a different patient — HTTP 409
-  (`api/main.py:489-490`, `api/db.py:423-439`, "no hijacking"). Same-patient
-  rebind only refreshes `display_name` (`api/db.py:423-439`). So per-account
+  (`api/main.py:491-492`, `api/db.py:423-466`, "no hijacking"). Same-patient
+  rebind only refreshes `display_name` (`api/db.py:423-466`). So per-account
   data ownership in Postgres follows the topic namespace + registry, while
   what an app account sees *live* follows the broker ACL + topic namespace;
   the dual-stream demo adds a second patient and device rather than moving
@@ -204,7 +211,7 @@ Implemented in `app/context/SleepContext.js` this session:
 | Emitted | `publisher/tier_rules.py:55-83` | Critical/Important classification (SpO₂ < 90 / HR < 40 or > 100; SpO₂ 90–94, HR 40–50 or 90–100, HRV < 20) |
 | Live in app | `app/context/SleepContext.js:401-421` | Critical/Important readings append to the patient's `eventLog` (cap 50, per-patient `patientStates`), carrying `patientId`/`deviceId`/`sessionId` and stamped with `tsMs = data.publishedAt` for later dedupe |
 | Persisted | `ingest/worker.py:229-237`, `ingest/db.py:110-118` | Same messages mirrored into `alerts` idempotently, attributed to the topic patient |
-| History API | `api/main.py:516-529` | `GET /alerts`, doctor-role only (403 otherwise), `list_doctor_alerts` (`api/db.py:697-746`): `ts DESC LIMIT 50`, scoped by the `doctor_patients` join so unlinked patients never leak |
+| History API | `api/main.py:544-557` | `GET /alerts`, doctor-role only (403 otherwise), `list_doctor_alerts` (`api/db.py:724-765`): `ts DESC LIMIT 50`, scoped by the `doctor_patients` join so unlinked patients never leak |
 | Merged view | `app/screens/doctor/DoctorAlertsScreen.js:14-75` | `mergeAlerts(eventLog, history, roster)` (`app/screens/doctor/alertHistory.js`) — history rows deduped against live keys on `patientId \| tier \| floor(ts/1000) \| spo2 \| hr` (`alertHistory.js:21-22`); live rows win (`:69-79`); each row is labelled with its patient (`eventPatientLabel`, `:30-40`) |
 
 Evaluator-visible result: an alert that fired during the stream appears once —
@@ -231,7 +238,7 @@ manual edit needed. The full variable table lives in `docs/DATABASE.md`
 | `SEED_DEMO_USERS` | `true` (demo) / `false` (real deployments) | Seeding gate (`api/config.py:52-54`; template `deploy/bootstrap.sh:179`) |
 | `GOOGLE_CLIENT_ID` | the Web OAuth client ID | Server-side verifier audience (`api/google_auth.py:112`); must **equal** the app's baked `EXPO_PUBLIC_GOOGLE_CLIENT_ID` (`app/.env.example:37-42`; baked via `deploy/build-apk.sh:271-282`, which refuses the placeholder). Unset = `/auth/google` answers 503, login stays email/password (`api/config.py:56-58`) |
 | `MQTT_AUTH_SECRET` | generated by bootstrap (`openssl rand -hex 32`) | Server-only secret deriving every broker credential (`api/config.py:41-43`; `api/mqtt_auth.py:48-57`; `deploy/sync-mqtt-auth.sh`). Empty = anonymous local dev (the container broker is locked, so it must be set there). Shared `MQTT_USER=sm`/`MQTT_PASSWORD` are **gone**; `MQTT_USER`/`MQTT_PASSWORD` remain optional per-run overrides only (`.env.example:47-50`) |
-| `GARMIN_KEY_ENC_KEY` | generated by bootstrap (urlsafe-b64 32 bytes) | Fernet key encrypting per-patient Garmin API keys at rest (`api/config.py:45-47`; `api/main.py:257-274`). Missing/invalid → `/garmin/*` answers 503, email/password login unaffected. Losing it makes saved keys undecryptable (patients re-save) |
+| `GARMIN_KEY_ENC_KEY` | generated by bootstrap (urlsafe-b64 32 bytes) | Fernet key encrypting per-patient Garmin API keys at rest (`api/config.py:45-47`; `api/main.py:259-276`). Missing/invalid → `/garmin/*` answers 503, email/password login unaffected. Losing it makes saved keys undecryptable (patients re-save) |
 
 Verify on the server after `up -d`:
 
@@ -270,15 +277,25 @@ read access) until the next sync.
 ### 6.2 Garmin Connect key and nightly job (per patient)
 
 - **Patient side:** in the app's **My Device → Garmin Connect** card
-  (`app/screens/DeviceScreen.js:346-528`) the patient pastes their own Garmin
-  Personal API key (masked input) and optional expiry date, then Save
-  (`PUT /garmin/key`, `app/auth/apiAuth.js:450-474`). The server encrypts it
-  with Fernet (`GARMIN_KEY_ENC_KEY`) and never returns it — the card shows
-  status, `•••• <last4>`, last fetch night and last fetch status
-  (`api/main.py:532-576`; `docs/AUTH_API.md`). The card carries the terms note:
+  (`app/screens/DeviceScreen.js:425-559`, shown only while `GET /devices`
+  is empty — `:310-311`) the patient pastes their own Garmin Personal API
+  key (masked input) and optional expiry date, then Save
+  (`PUT /garmin/key`, `app/auth/apiAuth.js:459-469`). Saving auto-binds the
+  patient's `garmin-<full-uuid>` device row (`Garmin Connect`) in the same
+  request (`api/main.py:560-587`); the card then hides and the watch appears
+  under My Devices. The server encrypts the key with Fernet
+  (`GARMIN_KEY_ENC_KEY`) and never returns it — while the card is visible it
+  shows `•••• <last4>`, last fetch night and last fetch status
+  (`api/main.py:560-608`; `docs/AUTH_API.md`). The card carries the terms note:
   own Personal API key, recorded overnight data only, personal/non-commercial
   use. Missing `GARMIN_KEY_ENC_KEY` → card shows the API's 503 error, login
   still works.
+- **Changing/removing the key in the app:** tap **Remove** on the
+  `garmin-<full-uuid>` device row (`DELETE /devices/{device_id}`,
+  `api/main.py:514-528`). That deletes the row and the stored key in one
+  transaction (`api/db.py:485-509`); both connect-option cards return and
+  Garmin Connect shows `Not configured`. Removing a non-Garmin device leaves
+  the key untouched (`tests/test_api_devices.py`).
 - **Nightly pull (host cron on the server box):** `garmin/patient_job.py`
   fetches each active patient's previous night via the Personal API, adapts it
   with `garmin/adapter.py` (recorded/batch, `event = unlabeled`), writes raw +
@@ -352,13 +369,13 @@ flip of the active `DATABASE_URL` line (`docker-compose.aws.yml:6-15,28-33`).
 
 | # | Action | Expected on screen | Backed by |
 |---|---|---|---|
-| 1 | Login `doctor@sleep.com` / `1234` | Patients tab | `api/main.py:513`, `PatientListScreen.js` |
+| 1 | Login `doctor@sleep.com` / `1234` | Patients tab | `api/main.py:531-541`, `PatientListScreen.js` |
 | 2 | Watch the Patients tab | Ali Hassan's card shows the LIVE pill while streaming (values = live snapshot) | `LIVE_CONFIG` `app/screens/doctor/PatientListScreen.js:24-26`, `rosterLive.js:35-47` |
 | 3 | Open Ali Hassan → detail | Vitals + Age/Weight/Height/BMI + history + live overlay; session report export | `PatientDetailScreen.js:80-102,295-307,149-161` |
 | 4 | Alerts tab | Persisted history merged with live Critical/Important events, no duplicates | `DoctorAlertsScreen.js:55`, `alertHistory.js:19-23` |
 | 5 | Logout → login `patient@sleep.com` / `1234` | Own live readings, timeline, stats | `app/App.js:204-207`, `SleepContext.js:611-631` |
 | 6 | New account via Google | Zeros / `Waiting...` placeholder — by design (no stream is aimed at that account id) | `HomeScreen.js:37-39` |
-| 7 | My Device → Garmin Connect | Save a Personal API key → `Configured`, `•••• last4`, last fetch status; Remove clears it | `DeviceScreen.js:346-528`, `api/main.py:532-576` |
+| 7 | My Device (empty device list) → Garmin Connect | Save a Personal API key → `garmin-<patient_uuid>` (`Garmin Connect`) appears under My Devices and both option cards hide; tap Remove on that device row → notice `Watch removed; Garmin key cleared`, both cards return with Garmin Connect `Not configured` | `DeviceScreen.js:310-311,425-559`, `api/main.py:514-528,560-587` |
 | 8 | (Optional) `--ai-demo` stack | AI band card cycles healthy → monitor → apnea for the demo patient | `docker-compose.aws.yml:143-155`, `SleepContext.js:332-341` |
 
 ### 7.3 Watch the wire while presenting
@@ -404,13 +421,31 @@ single-stream (§8).
      `.env.development` (placeholder `.env.example:76-79`); `--date` is the
      morning/sleep calendar date, run after the morning sync. The key never
      enters the repo or image.
-2. **Link + bind the seeded second patient before publishing** (§2, §4;
+2. **Link the second patient, and bind only the device your path needs** (§2, §4;
    design decision 8). `patient2@sleep.com` (`00000000-0000-0000-0000-000000000004`,
    password `1234`, no physical profile) is already seeded — no
-   register/admin-create step is needed. Log in as `patient2@sleep.com`,
-   bind `venu3-001` (`POST /devices/bind`, patient-owned), then link it to
-   the doctor with the pairing code (`POST /auth/link-doctor`) so
-   `GET /patients` lists both; the seeded patient owns `sleepband-001`.
+   register/admin-create step is needed. Log in as `patient2@sleep.com`, then
+   link it to the doctor with the pairing code (`POST /auth/link-doctor`) so
+   `GET /patients` lists both; the synthetic patient uses `sleepband-001`
+   (bound in its own My Device via the simulated-band form).
+   **Device ownership depends on the capture path** — My Device hides both
+   connect-option cards whenever any device is listed, so pick one:
+   - **Garmin key / nightly job path (recommended for the pilot):** save the
+     patient's Personal API key in My Device → Garmin Connect
+     (`PUT /garmin/key`, §6.2). The save auto-creates the patient-owned device
+     `garmin-00000000-0000-0000-0000-000000000004` (display name
+     `Garmin Connect`); **do not manually bind `venu3-001`** for this path —
+     no `POST /devices/bind` is needed, and a manually listed device would
+     hide the Garmin Connect card. The nightly job reuses the same derived
+     device id when publishing.
+   - **Simulated `watch-up.sh` band path (recorded Garmin CSV replay):** with
+     no device listed, bind `venu3-001` from My Device → **Connect watch
+     (simulated band)** (`POST /devices/bind`, patient-owned). This is the
+     only path that needs the manual `venu3-001` bind; the Garmin key is not
+     involved.
+   (To switch paths or re-key on the same account, tap **Remove** on the
+   existing device row first — `DELETE /devices/{device_id}`; removing the
+   Garmin row also clears the saved key and brings both option cards back.)
    **Then run `./deploy/sync-mqtt-auth.sh`** so the broker knows
    `p-…0004` and the doctor's read lines for `…0004` — until this sync the
    locked broker rejects the second stream's credential and delivers the
@@ -440,11 +475,12 @@ single-stream (§8).
    `MQTT_AUTH_SECRET` (`deploy/watch-up.sh:217-238`). `--dry-run` prints the
    exact compose commands. The stack's base `sleep-publisher` container is
    untouched (it also publishes the seeded stream unless stopped).
-4. **Expected:** two `sessions` rows with distinct `patient_id`/`device_id`;
-   each patient login sees only its own stream; the doctor roster shows both
-   LIVE; the Garmin patient's AI recommendation may legitimately return
-   "unavailable" (sparse night fails coverage/gap criteria — AI stays manual
-   for Garmin). Ingest/DB need no change (`tests/test_dual_stream.py`;
+4. **Expected:** two `sessions` rows with distinct `patient_id`/`device_id`
+   (`venu3-001` for the launcher path, `garmin-<full-uuid>` for the nightly
+   key path); each patient login sees only its own stream; the doctor roster
+   shows both LIVE; the Garmin patient's AI recommendation may legitimately
+   return "unavailable" (sparse night fails coverage/gap criteria — AI stays
+   manual for Garmin). Ingest/DB need no change (`tests/test_dual_stream.py`;
    DB-backed, self-skips without Postgres).
 
 ---
@@ -456,16 +492,26 @@ single-stream (§8).
   `data/sleep_data_realistic.csv` (one publisher, one `DEVICE_ID`). The demo
   runs two patients concurrently: the seeded synthetic patient
   (`patient@sleep.com`, `sleepband-001`) plus the seeded second patient
-  `patient2@sleep.com` (`…0004`, `venu3-001`, a recorded night replayed
-  from `data/garmin/<night>.csv` via `garmin/adapter.py` or
-  `data/garmin/patients/<uuid>/<night>.csv` via the nightly job,
-  `LOOP_CSV=false`), each device bound separately in the registry; ingest is
+  `patient2@sleep.com` (`…0004`; `venu3-001` for the `watch-up.sh` launcher
+  path, or `garmin-<full-uuid>` auto-created by `PUT /garmin/key` for the
+  nightly job path, a recorded night replayed from `data/garmin/<night>.csv`
+  via `garmin/adapter.py` or `data/garmin/patients/<uuid>/<night>.csv` via
+  the nightly job, `LOOP_CSV=false`), each device bound separately in the
+  registry; ingest is
   unchanged (one worker; sessions keyed by `sessionId`,
   `tests/test_dual_stream.py`). Parallel publishers with the same identity
   still collide on client id and mis-attribute (`publisher/publisher.py:8-9`,
   startup warning :324-336). The registry binds one device to one patient,
-  and cross-patient rebinds are refused (409, `api/db.py:423-439`) — moving a
+  and cross-patient rebinds are refused (409, `api/db.py:423-466`) — moving a
   device between patients is a database operation, not a feature.
+- **Device option cards hide once any device is listed.** My Device renders
+  the Garmin Connect card and the Connect watch (simulated band) form only
+  when `GET /devices` returns no rows (`app/screens/DeviceScreen.js:310-311,
+  423-608`); the Garmin key path auto-binds `garmin-<full-uuid>` on first
+  save, so changing/removing the key in the app means tapping **Remove** on
+  that device row (`DELETE /devices/{device_id}`, which clears the key in the
+  same transaction) and then saving again. Removing a non-Garmin device keeps
+  the Garmin key (`tests/test_api_devices.py`).
 - **Static ACL staleness (closed-pilot limit).** Broker passwd/ACL files are
   generated only by `deploy/sync-mqtt-auth.sh`. A newly registered account
   cannot connect until the next sync; a newly linked doctor cannot read the
@@ -494,7 +540,7 @@ single-stream (§8).
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),
   so two patients' coincident alerts no longer collapse into one, but the
   time part is still the publish second, not `seq`, because `GET /alerts`
-  does not return `seq` (`api/db.py:708-709`). Exact dedupe would need `seq`
+  does not return `seq` (`api/db.py:735-736`). Exact dedupe would need `seq`
   exposed in the history payload — future work.
 - **`patientSnapshots` has zero consumers.** Defined and exported in the
   context (`app/context/SleepContext.js:153,645`) but no screen reads it — the

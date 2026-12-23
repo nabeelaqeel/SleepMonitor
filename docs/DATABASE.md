@@ -202,11 +202,19 @@ plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 
 ### Devices & Garmin keys
 
-`devices` is unchanged by the pilot hardening — the same
-`device_id` → `patient_id` registry (`01_schema.sql:56-61`, `api/db.py:118-127`,
-`POST /devices/bind` refuses cross-patient rebinds with 409). Ingest uses it as
-a cross-check only; the MQTT topic namespace identifies the patient
-(`docs/DATA_MODEL.md`).
+`devices` is the same `device_id` → `patient_id` registry
+(`01_schema.sql:56-61`, `api/db.py:118-127`; one patient may own several
+devices). `POST /devices/bind` refuses cross-patient rebinds with 409
+(`api/db.py:423-466`), `GET /devices` lists only the caller's rows
+oldest-first (`api/db.py:469-482`), and `DELETE /devices/{device_id}` removes
+a caller-owned row — deleting the caller's derived `garmin-<patient_uuid>` row
+also deletes their `garmin_keys` row in the same transaction
+(`api/main.py:514-528`, `api/db.py:485-509`). `PUT /garmin/key` auto-binds the
+caller's `garmin-<patient_uuid>` device (`Garmin Connect`) so the watch is
+listed immediately; a conflicting row owned by another patient is left
+untouched and the key still saves (`api/main.py:505-511,560-587`). Ingest uses
+the registry as a cross-check only; the MQTT topic namespace identifies the
+patient (`docs/DATA_MODEL.md`).
 
 `garmin_keys` is the one additive pilot table for per-patient Garmin Personal
 API keys (`postgres/init/01_schema.sql:140-155`; mirror migration in
@@ -225,7 +233,7 @@ upgrade on API start):
 | `last_fetch_status` | VARCHAR(120) | Bounded code: `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:127-142,297-328`) |
 
 The API's `/garmin/key|status` endpoints are patient-only and return only
-`key_last4` + status fields (`api/main.py:532-576`, `api/db.py:485-583`); the
+`key_last4` + status fields (`api/main.py:560-608`, `api/db.py:512-600`); the
 plaintext key exists only inside the PUT request (encrypted immediately) and
 inside the nightly host job (decrypted in memory just before the token
 exchange, `garmin/patient_job.py:108-124`). Secrets env names:

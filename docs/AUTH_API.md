@@ -9,7 +9,7 @@ that bcrypt-verifies passwords and issues short-lived JWTs.
 > Database schema details live in [`DATABASE.md`](DATABASE.md#users--login).
 
 **Last updated:** 2026-12-23
-**Branch:** `feature/real-use` (per-account MQTT credentials, Garmin key endpoints; base doc from `feature/db-backed-login`)
+**Branch:** `feature/watch-connect-ux` (Device UX: option-card visibility, Garmin auto-device, `DELETE /devices/{device_id}`; base `feature/real-use`)
 
 ---
 
@@ -102,7 +102,10 @@ and provision accounts separately). Three consequences:
 | POST | `/auth/login` | Verify credentials, `{user, token, mqtt}` or 401 |
 | GET | `/auth/mqtt-credentials` (any role) | Caller's derived MQTT credential `{mqtt: {username, password} \| null}` or 401 |
 | GET | `/auth/verify` (Authorization: Bearer) | Decode/validate a JWT (claims echo or 401) |
-| PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
+| GET | `/devices` (patient) | Caller's bound devices, oldest first — `{devices: [{device_id, patient_id, display_name, created_at}]}` or 401/403 |
+| POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller — `{device}` or 401/403/409/422 |
+| DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key |
+| PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest and auto-bind their `garmin-<patient_uuid>` device row — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
 | GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` or 401/403/503 |
 | DELETE | `/garmin/key` (patient) | Remove the stored Garmin key (idempotent) — `{configured: false}` or 401/403/503 |
 | GET | `/admin/users` (admin) | Every account — id, name, email, role, created_at |
@@ -130,12 +133,12 @@ Success (200):
 ```
 
 The `mqtt` block is the caller's own derived broker credential
-(`api/main.py:196-211`, `api/mqtt_auth.py:48-67`): username is
+(`api/main.py:198-215`, `api/mqtt_auth.py:48-67`): username is
 `p-<patient_uuid>` / `d-<doctor_uuid>` / `a-<admin_uuid>` and the password is
 unpadded base64url HMAC-SHA256(`MQTT_AUTH_SECRET`, username). When
 `MQTT_AUTH_SECRET` is unset (anonymous local dev) the block is **`null`** and
 the response shape stays stable. The same body is returned by
-`POST /auth/register` and `POST /auth/google` (`api/main.py:317,335,391`).
+`POST /auth/register` and `POST /auth/google` (`api/main.py:319,337,393`).
 
 Bad password (401): `{"detail":"Invalid email or password"}` — the same
 message is returned for an unknown email, so the endpoint does not leak
@@ -143,7 +146,7 @@ which accounts exist.
 
 ### `GET /auth/mqtt-credentials`
 
-Bearer, any role (`api/main.py:442-459`). Derives the credential from the
+Bearer, any role (`api/main.py:444-461`). Derives the credential from the
 token's `role` + `sub` claims — used by the app on session restore and after
 `MQTT_AUTH_SECRET` rotation; a token with an unusable role/sub gets 401.
 
@@ -182,27 +185,60 @@ design [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
 Every `/garmin/*` endpoint requires a valid bearer (**401**), answers **403
 `Only patients …`** for doctor/admin callers, and answers **503
 `Garmin key storage not configured`** when `GARMIN_KEY_ENC_KEY` is unset or
-malformed (`api/main.py:257-274`).
+malformed (`api/main.py:259-276`).
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'`, clears stale `last_fetch_status` |
+| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'`, clears stale `last_fetch_status`, then auto-binds the caller's `garmin-<patient_uuid>` device (`Garmin Connect`) |
 | `GET` | `/garmin/status` | — | `200 {configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}`; `configured: false` with nulls when no row exists |
 | `DELETE` | `/garmin/key` | — | `200 {configured: false}` (idempotent, deletes only the caller's row) |
 
 - The API key is encrypted with `cryptography.fernet.Fernet` using
   `GARMIN_KEY_ENC_KEY` (urlsafe-base64 32 bytes; `api/config.py:45-47`) and
-  stored in `garmin_keys.api_key_enc` (`api/db.py:485-519`). Only `key_last4`
+  stored in `garmin_keys.api_key_enc` (`api/db.py:512-546`). Only `key_last4`
   is kept for display; **the key is never returned, never logged, and never
   put in a URL** (`GET` deliberately never selects `api_key_enc`,
-  `api/db.py:522-563`). Validation failures (empty/oversized key, bad
-  `expires_on` date) are 422 (`api/main.py:181-183`, `tests/test_api_garmin.py`).
+  `api/db.py:549-590`). Validation failures (empty/oversized key, bad
+  `expires_on` date) are 422 (`api/main.py:183-185`, `tests/test_api_garmin.py`).
 - Each patient can touch only their own row (`claims["sub"]`); admin/doctor
-  have no endpoint to read any key (`api/main.py:532-576`).
+  have no endpoint to read any key (`api/main.py:560-608`).
 - The nightly host job records outcomes on `last_fetch_at` / `last_fetch_night`
   / `last_fetch_status` (`ok | no_data | auth_failed | rate_limited |
   adapter_refused:<Class> | publish_failed`); HTTP 401/403 flips `status` to
   `invalid` until the patient saves a key again, which resets it to `active`.
+
+---
+
+## Device registry endpoints (patient only)
+
+`GET /devices`, `POST /devices/bind` and `DELETE /devices/{device_id}` require
+a valid bearer (**401**) and are patient-only (**403** for doctor/admin)
+(`api/main.py:479-528`).
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| `GET` | `/devices` | — | `200 {devices: [{device_id, patient_id, display_name, created_at}]}` — only the caller's devices, oldest first (`api/db.py:469-482`) |
+| `POST` | `/devices/bind` | `{device_id: str (1–100), display_name?: str (≤100)}` | `200 {device: {…}}`; same-patient re-bind only refreshes `display_name`; **409** when the device belongs to another patient (`api/db.py:423-466`) |
+| `DELETE` | `/devices/{device_id}` | — | `200 {removed: true, garmin_key_cleared: bool}`; **404** when the device is absent or owned by another patient — callers cannot distinguish the two |
+
+- **Garmin auto-device:** `PUT /garmin/key` also binds the caller's derived
+  `garmin-<patient_uuid>` row with display name `Garmin Connect`
+  (`api/main.py:505-511,560-587`), so `GET /devices` lists the watch
+  immediately after a key save. If that `device_id` is already bound to
+  another patient the conflict is ignored — the other owner's row is left
+  untouched and the caller's key still saves
+  (`tests/test_api_garmin.py:191-243`).
+- **Removal side effect:** `DELETE /devices/{device_id}` deletes only the
+  caller's own row. When `device_id` is the caller's derived
+  `garmin-<patient_uuid>`, the caller's `garmin_keys` row is deleted in the
+  same transaction (`api/db.py:485-509`), so the nightly job stops and
+  `GET /garmin/status` answers `configured: false` (`api/main.py:514-528`);
+  deleting any other device leaves the key untouched. If the derived Garmin
+  row belongs to another patient, the request answers **404** and the caller's
+  key is kept.
+- Test coverage: `tests/test_api_devices.py` (8 cases) covers own-device
+  removal, Garmin key side-effect isolation, 404 for foreign/missing devices
+  and repeated deletion, 401 bearer gates, and 403 for doctor/admin.
 
 ---
 
@@ -326,7 +362,7 @@ that means end-to-end.
 |---|---|
 | `app/auth/apiAuth.js` | `login()` POSTs `/auth/login` (plain HTTP refused for non-LAN hosts); resolves with the DB user, `null` on 401, throws on network/server errors so the screen shows a distinct message. It also stores the returned `mqtt` credential block in SecureStore (`mqtt_credentials`) or clears it when `null` (`apiAuth.js:40-54,114-155`). `getStoredUser()` restores a session only when the stored JWT is present **and unexpired** (client-side `exp` check); anything stale is cleared |
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` on session restore / after rotation; refreshes the stored credential (`apiAuth.js:388-397`). `App.js` loads the cached credential first, then refreshes best-effort (offline restore keeps cached creds, `app/App.js:101-119`) |
-| Garmin card calls | `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` via `authedFetch` (`apiAuth.js:450-474`), used by `app/screens/DeviceScreen.js:346-528` |
+| Device / Garmin calls | `fetchDevices()` / `bindDevice()` / `deleteDevice()` (`apiAuth.js:411-437`) and `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` (`apiAuth.js:459-483`) via `authedFetch`, used by `app/screens/DeviceScreen.js:67-311,425-608` |
 | `app/.env.development` | `EXPO_PUBLIC_API_URL=http://<LAN-IP>:8000` — same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP`, so **restart `npx expo start`** after changing it. No MQTT user/password keys: broker credentials come from the login/refresh path |
 | User storage / token storage | User object (`current_user`, AsyncStorage — non-sensitive). JWT (`auth_token`, `expo-secure-store` → iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build). MQTT credential JSON (`mqtt_credentials`, same SecureStore/AsyncStorage rule; `apiAuth.js:18-30`) |
 | `logout()` | Clears the AsyncStorage user, deletes the secure-store token **and** the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
@@ -343,7 +379,7 @@ so role-based navigation and all screens are untouched.
 |---|---|---|---|
 | **Password (at rest)** | One-way **hash** — not encryption; never reversible | **bcrypt** — 60-char `$2b$12$` format: `2b` = algorithm version, `12` = cost factor (2¹² = 4,096 rounds), 16-byte random salt generated per user and embedded in the hash | `users.password_hash` |
 | **MQTT broker credential** | Derived, never stored — HMAC-SHA256 of the username with the server secret `MQTT_AUTH_SECRET` (unpadded base64url, 43 chars) | **HMAC-SHA256**; username `p-<uuid>` / `d-<uuid>` / `a-<uuid>` or `svc-ingest` / `svc-echo` / `svc-ai` (`api/mqtt_auth.py:22-57`) | Login/register/Google response `mqtt` block + `GET /auth/mqtt-credentials`; broker sync writes `mosquitto/passwd` |
-| **Garmin API key (at rest)** | **Encrypted** (reversible, needed by the nightly job) — never returned after save | **Fernet** (AES-128-CBC + HMAC-SHA256, authenticated) with `GARMIN_KEY_ENC_KEY`; only `key_last4` stored in clear (`api/db.py:485-563`) | `garmin_keys.api_key_enc` |
+| **Garmin API key (at rest)** | **Encrypted** (reversible, needed by the nightly job) — never returned after save | **Fernet** (AES-128-CBC + HMAC-SHA256, authenticated) with `GARMIN_KEY_ENC_KEY`; only `key_last4` stored in clear (`api/db.py:512-600`) | `garmin_keys.api_key_enc` |
 | **JWT (transit)** | **Signed** so it cannot be forged (signed, not encrypted — payload is readable, tampering is impossible) | **HS256** = HMAC-SHA256, secret from `JWT_SECRET`, 12h expiry | Auth response header/body |
 | **Login exchange (transit)** | bcrypt verify happens server-side; the hash never leaves the server. The app sends the plaintext password once per login and **refuses plain HTTP to non-LAN hosts** (`assertSecureEndpoint` in `apiAuth.js`) — HTTPS hostnames are validated by the RN networking stack's certificate checks | (plain HTTP only to loopback/LAN hosts — dev) | app ↔ `:8000` |
 
@@ -389,6 +425,8 @@ startup.
 | `/garmin/key` or `/garmin/status` returns 503 | `GARMIN_KEY_ENC_KEY` missing or not a valid Fernet key in `.env.development` (recreate the API container). Re-running `./deploy/bootstrap.sh` appends a generated key if absent |
 | `/garmin/*` returns 403 | Caller is not a `patient` — doctor/admin have no Garmin key access by design |
 | Saved Garmin key stops working | HTTP 401/403 from Garmin marked `status='invalid'`; patient re-saves the key in My Device → Garmin Connect (resets to `active`). A lost/changed `GARMIN_KEY_ENC_KEY` also requires re-saving |
+| Garmin Connect card not visible on My Device | Both connect-option cards render only when `GET /devices` returns an empty list (`app/screens/DeviceScreen.js:310-311,423-608`) — remove the listed device(s) first; removing the Garmin device also clears the saved key |
+| `DELETE /devices/{device_id}` returns 404 | The device is absent or bound to another patient (callers cannot distinguish the two). Deleting the caller's `garmin-<patient_uuid>` row also clears their Garmin key and returns `garmin_key_cleared: true` |
 
 ---
 
@@ -435,6 +473,12 @@ startup.
   stored keys undecryptable (patients re-save); a malformed/unset key disables
   `/garmin/*` with 503 while login stays unaffected. `expires_on` is advisory
   only — the real invalidation signal is HTTP 401/403 from Garmin.
+* **Garmin card visibility depends on an empty device list.** The Garmin
+  Connect card (save/replace/remove key) renders only when `GET /devices`
+  returns no rows (`app/screens/DeviceScreen.js:310-311,423`); once the
+  auto-created `garmin-<patient_uuid>` row is listed, the patient removes that
+  device row (which also clears the key in the same transaction) and re-saves.
+  `PUT`/`DELETE /garmin/key` remain available independently via the API.
 * **No MQTT-level audit trail.** The broker enforces per-account ACLs but the
   API does not log which credential published what; attribution relies on the
   topic namespace + ingest DB rows.
