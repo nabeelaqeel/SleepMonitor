@@ -92,9 +92,10 @@ docker ps --filter name=sleep-postgres   # wait until STATUS shows "healthy"
 .venv-dev/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000
 ```
 
-Startup seeds bcrypt hashes for the two demo users (only when empty) and then
-serves `POST /auth/login` on port 8000 — the app's `EXPO_PUBLIC_API_URL` must
-point at this host's LAN IP.
+Startup seeds bcrypt hashes for the demo users (`doctor@sleep.com`,
+`patient@sleep.com`, `admin@sleep.com`, `patient2@sleep.com`; only when
+empty) and then serves `POST /auth/login` on port 8000 — the app's
+`EXPO_PUBLIC_API_URL` must point at this host's LAN IP.
 
 ## Terminal 4 — Echo responder (optional, leave running)
 

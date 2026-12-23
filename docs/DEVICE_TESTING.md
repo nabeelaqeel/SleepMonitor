@@ -28,7 +28,9 @@ Goal: turn the rows still marked **Untested** / "on-device check pending" in
    (tier rules live in `publisher/tier_rules.py`, so the app's tier card
    should agree exactly with what the publisher computes).
 4. **Demo credentials** (bcrypt-seeded in `api/db.py` `SEED_USERS`):
-   `doctor@sleep.com` / `1234` and `patient@sleep.com` / `1234`.
+   `doctor@sleep.com`, `patient@sleep.com`, `admin@sleep.com`,
+   `patient2@sleep.com` — all / `1234` (`patient2` is the seeded Garmin
+   replay patient, unlinked until `POST /auth/link-doctor`).
 5. **Optional AI demo** — `deploy/bootstrap.sh --ai-demo` (needs
    `AI_DEMO_PATIENT_ID`; see `ai/README.md`).
 

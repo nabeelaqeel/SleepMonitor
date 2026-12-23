@@ -127,13 +127,17 @@ unconditionally.
 ## 4. Enforcement
 
 The evidence is pinned by tests, not just recorded. Suite status re-verified
-2026-12-23: **134 passed / 0 failed / 61 skipped** in 7.5 s across `tests/`,
+2026-12-23: **239 passed / 0 failed / 0 skipped** in 37 s across `tests/`,
 `benchmark/tests/`, `ai/tests/`
-(`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`) —
-every one of the 61 skips carries the single environmental reason "local
-Postgres unreachable" (DB-backed API tests; expected on the host-venv flow,
-not a gate failure). The previously recorded 2026-11-29 sweep — **195 passed /
-0 failed / 0 skipped** in 35 s — ran with local Postgres up, hence no skips.
+(`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`, local
+Postgres up — includes the 44 new tests in `tests/test_garmin_adapter.py` and
+`tests/test_dual_stream.py`). The earlier same-day sweep without Postgres —
+**134 passed / 0 failed / 61 skipped** — carried the single environmental skip
+reason "local Postgres unreachable" (DB-backed API tests; expected on the
+host-venv flow, not a gate failure); those DB-backed tests plus the 4 in
+`tests/test_dual_stream.py` self-skip when Postgres is down. The 2026-11-29
+sweep — **195 passed / 0 failed / 0 skipped** in 35 s — was pre-Garmin.
+Dual-stream adapter/replay numbers are **not** NFR evidence (§5).
 
 | Suite | Covers |
 |---|---|
@@ -151,14 +155,31 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   back. It does **not** cover broker downtime beyond the session expiry
   window (`persistent_client_expiration 2h`, `docs/DATABASE.md:259`), a
   disk-full broker, or disk loss of the queued messages.
-- Single-stream operation only: one publisher, one `DEVICE_ID`. Parallel
-  publishers with the same identity collide on client id and mis-attribute
-  (`docs/DEMO_SETUP.md:214-236`; the retained failed soak run in §3 is a
-  live demonstration). Multi-device operation is out of scope.
-- The sensor is simulated — data comes from
+- Evaluation and benchmark scope is **single-stream on the synthetic
+  corpus**: one publisher, one `DEVICE_ID`, `data/sleep_data_realistic.csv`.
+  That is the scope of every number in §1–§4. Parallel publishers sharing an
+  identity still collide on client id and mis-attribute (the retained failed
+  soak run in §3 is a live demonstration; `docs/DEMO_SETUP.md` §8).
+- The demo runs **two patients / two streams concurrently** — the seeded
+  synthetic patient (`sleepband-001`) and a second Garmin Venu 3 replay
+  patient (`venu3-001`), each device bound in the `devices` registry, sessions
+  keyed by `session_id` (`tests/test_dual_stream.py`; design
+  `docs/design/garmin-venu3-integration.md`). This is demo wiring only: no
+  evaluation or benchmark claim in this note is dual-stream.
+- The sensor is simulated — the evaluation corpus comes from
   `data/generate_data.py → data/sleep_data_realistic.csv`, transmitted via
-  `publisher/` (`docs/DEMO_SETUP.md:235-236`). No physical hardware or vendor
-  API (e.g. Garmin) is involved anywhere in this pipeline.
+  `publisher/` (`docs/DEMO_SETUP.md` §8). The demo additionally accepts an
+  optional **recorded Garmin Venu 3 overnight session** replayed through the
+  same publisher path (`data/garmin/<night>.csv`, normalised by
+  `garmin/adapter.py` from a redacted fixture, `event = unlabeled`). It is a
+  batch export replayed after the night — not live wearable monitoring — and
+  no Garmin API, vendor service or physical hardware streams into this
+  pipeline. One real Venu 3 night (2026-12-23) has been captured and is
+  replayed **locally only** as a privacy-held fixture (not committed; the
+  redacted JSON/CSV stay gitignored, raw API responses under the gitignored
+  `data/garmin/raw/`; the 12-minute hand-written sample
+  `data/garmin/sample_night.json` remains the committed test fixture). No
+  apnea-validation claim is made on Garmin data.
 - Broker-crash semantics: the publisher's Last Will is published **by the
   broker**, so nothing delivers during the broker's own outage — killing the
   broker to test LWT delivery is a false test (`docs/DEVICE_TESTING.md`,

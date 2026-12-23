@@ -227,6 +227,15 @@ metadata-equal: cross-revision comparisons must account for the dataset
 change, and no archived number may be silently carried over into a
 new-dataset run.
 
+**Garmin Venu 3 replay is not benchmark input.** The dual-stream demo has an
+optional recorded Garmin Venu 3 night (`data/garmin/<night>.csv`, normalised
+by `garmin/adapter.py`) replayed through the live MQTT QoS pipeline
+(`docs/design/garmin-venu3-integration.md`). It is a demo replay source only:
+the corpus, the pinned dataset sha256 and every number in §15 stay on the
+synthetic single-stream `data/sleep_data_realistic.csv` above. No Garmin night
+is benchmark input or corpus, and no benchmark claim is made for it
+(`event = unlabeled`; no apnea labels).
+
 **Output directories.** The archived directories above stay untouched:
 `results_v2/`, `results_v2_sensitivity/`, `calibration_v2/`. Default output
 for a full-study run is now `benchmark/results_v3/`, and `--sensitivity`
@@ -388,9 +397,11 @@ were requested without working sudo.
 **Scope of the claim.** These are measurements of a local native broker over
 loopback, with netem as the impaired link. They do **not** include Wi-Fi, an
 EC2 network path, the Garmin API, the gateway, the Expo app's JS thread, or
-Postgres ingest. EC2 latency and jitter may differ; the same harness must be
-re-run there before any cloud claim. The app's RTT/2 badge remains a demo
-estimate and is not validated by this benchmark.
+Postgres ingest. They are also **single-stream on the synthetic corpus**: the
+optional recorded Garmin Venu 3 night replay (§6) is demo-pipeline evidence
+only, never benchmark input or corpus. EC2 latency and jitter may differ; the
+same harness must be re-run there before any cloud claim. The app's RTT/2
+badge remains a demo estimate and is not validated by this benchmark.
 
 ---
 
@@ -865,6 +876,9 @@ See [`docs/BENCHMARK_V1_HISTORY.md`](../docs/BENCHMARK_V1_HISTORY.md).
 
 - **One host, one loopback, one broker, one subscriber.** No Wi-Fi, no EC2, no
   fan-out, no TLS/auth, no database ingest, no phone JS thread.
+- **Single-stream synthetic corpus only.** Every number is measured on
+  `data/sleep_data_realistic.csv`; a replayed Garmin Venu 3 night is demo
+  evidence, not benchmark input or corpus (§6, §8).
 - **Fixed dataset order.** Messages are correlated in time (a desaturation
   episode is a run of Critical rows), and the outage windows are deterministic.
   The 17 distinct Critical readings are not a random sample.

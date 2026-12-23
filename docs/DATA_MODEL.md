@@ -36,7 +36,7 @@ All four MQTT topics share the same JSON payload schema. The publisher construct
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `sessionId` | string (UUID) | Yes | Session the reading belongs to; minted per publisher run. Used by the ingest worker as one half of the dedup key `(session_id, seq)` |
-| `patientId` | string | Yes | Identifies the monitored patient (e.g. `"patient-001"`). The app's doctor roster matches this to light up the LIVE entry |
+| `patientId` | string | Yes | Identifies the monitored patient. In the live app this is the patient's **app account UUID** (e.g. `00000000-0000-0000-0000-000000000002`), so patient-mode state and the patient gate (`app/context/SleepContext.js:268-271`) isolate each patient; the doctor roster matches devices, not `patientId` (`docs/DEMO_SETUP.md` §4) |
 | `seq` | number | Yes | Monotonic per-session counter starting at 0. Gaps reveal QoS 0 loss |
 | `publishedAt` | number | Yes | Publish time as epoch milliseconds. Enables real end-to-end latency (`ts - published_at`) |
 | `tier` | string | Yes | `"Critical"` / `"Important"` / `"Normal"` / `"Background"` — drives all UI logic |
@@ -49,6 +49,10 @@ All four MQTT topics share the same JSON payload schema. The publisher construct
 | `qos` | number | Yes | QoS level used (0, 1, or 2). Used by the app to assign a display latency value |
 | `topic` | string | Yes | MQTT topic name, echoed inside the payload and shown in the event log |
 | `stats` | object | No | Cumulative session counters maintained by the publisher |
+
+There is no `deviceModel` or recording-window field in the payload today: those
+are Stage 8 optional proposals (`docs/design/garmin-venu3-integration.md`),
+**not implemented**.
 
 `sleep/background` carries two message types: **Background-tier readings**
 (out-of-band values classified by `tier_rules.py`) and **periodic statistics**:
@@ -114,16 +118,20 @@ upgrade path but not used by the rule-based tiers.
 
 ## SleepContext State — Derived from Payload
 
-The table below maps each payload field to the context state it updates:
+The context keeps **per-patient state** in `patientStates`, keyed by payload
+`patientId` (with `deviceId` fallback; `app/context/SleepContext.js:270-271`).
+Patient mode reads only its own account's entry; doctor mode reads all entries.
+The table maps each payload field to the state it updates:
 
 | Payload field | Context state updated |
 |---|---|
-| `tier`, `spo2`, `heartRate`, `hrv`, `motion`, `timestamp`, `reason` | `currentData` |
-| `stats.*` | `sessionStats` |
-| `spo2` | `spo2History` (appended, last 10 kept) |
-| `tier`, `spo2`, `heartRate`, `timestamp`, `reason`, `topic` | `eventLog` (Critical and Important only) |
-| `tier`, `qos` | `networkStats` (count + latency) |
-| `patientId` | `patientSnapshots` (per-patient last reading — the doctor roster's LIVE overlay) |
+| `tier`, `spo2`, `heartRate`, `hrv`, `motion`, `timestamp`, `reason` | `patientStates[patientId].currentData` |
+| `stats.*` | `patientStates[patientId].sessionStats` |
+| `spo2` | `patientStates[patientId].spo2History` (appended, last 10 kept) |
+| `tier`, `spo2`, `heartRate`, `timestamp`, `reason`, `topic`, `patientId`, `deviceId`, `sessionId`, `publishedAt` | `patientStates[patientId].eventLog` (Critical and Important only; identity kept on the entry) |
+| `sessionId`, `tier`, `qos`, `seq`, `stats` | `networkStatsBySession` (delivery accumulator per session) and the derived `networkStats` |
+| `patientId` | `patientSnapshots` (per-patient last reading) |
+| `deviceId` | `deviceSnapshots` (per-device last reading — the roster's LIVE overlay) |
 
 ---
 
@@ -214,24 +222,110 @@ Tier distribution when replayed: 278 Normal, 191 Important, 57 Critical (526
 rows) — unchanged by the `hrv` restore, since HRV < 20 ms always coincides with
 the apnea SpO2 drop that already triggers the tier.
 
+This remains the evaluation corpus and the seeded synthetic stream in the
+dual-stream demo (`docs/design/garmin-venu3-integration.md`).
+
+---
+
+## `data/garmin/<night>.csv` Schema (optional recorded Venu 3 replay)
+
+Adapter output for the optional second (Garmin Venu 3) stream, produced by
+`garmin/adapter.py` from a redacted fixture `data/garmin/<night>.json`:
+
+```
+python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<night>.csv
+```
+
+> **Real-night capture status:** a real Garmin Venu 3 night (sleep date
+> 2026-12-23) is captured and adapted **locally only** as a privacy-held
+> fixture (`data/garmin/2026-12-23.json` / `.csv`, gitignored — not
+> committed; raw Personal API responses under the gitignored
+> `data/garmin/raw/`). It yields a sparse 41-row replay (hourly SpO2
+> averages, no motion, sleep-stage totals only, `event = unlabeled`). The
+> committed fixture remains the 12-minute hand-written sample
+> `data/garmin/sample_night.json` used by the tests. The Stage 8 Personal
+> API fetcher is `garmin/fetch_personal_api.py` (`tests/test_fetch_personal_api.py`).
+
+### Column Headers
+
+```
+minute, spo2, hr, hrv, motion, event
+```
+
+### Column Definitions
+
+| Header | Meaning | Notes |
+|---|---|---|
+| `minute` | Minute index within the fixture's sleep window (`sleepStart` floored to the minute) | `0 … bucket_count-1`, not a clock time. Samples outside `sleepStart`–`sleepEnd` are dropped (no extrapolation past the window edges) |
+| `spo2` | SpO2 % — mean of samples falling in the minute, hold-last ≤ 5 min | `spo2Source: "summary"` refuses the night (`SummaryOnlySpO2Error`); absent/empty refuses (`MissingVitalError`) |
+| `hr` | Heart rate (BPM) — mean of samples in the minute, linear interpolation ≤ 5 min | Absent/empty refuses (`MissingVitalError`) |
+| `hrv` | HRV (RMSSD, ms) — mean of readings in the minute, hold-last ≤ 5 min; a nightly summary is held across the night and flagged `nightly-summary`; absent fails unless `--allow-fallback` (constant 35 ms, adapter result `hrvSource: "fallback-35"`) | Never fabricated from another channel |
+| `motion` | Movement per minute (max reducer over the minute's samples); `0.0` when `motionSource: "absent"` | Documented optional default (`publisher` payload `motion` default `0`) |
+| `event` | `unlabeled` for **every** row | Garmin provides no apnea labels; `apnea` is never fabricated |
+
+### Gap and refusal policy
+
+- Gaps of **at most 5 minutes** (`MAX_FILL_MINUTES` in `garmin/adapter.py`) are
+  filled as above; longer gaps emit **no row** for the missing minutes.
+- The adapter never emits NaN or blank vitals: a row is written only when
+  `spo2`, `hr`, `hrv` and `motion` are all finite numeric values. A fixture that
+  yields no such row raises `EmptyNightError`.
+- Output is deterministic (same fixture → byte-identical CSV, LF endings), and
+  keeps the `publisher.load_csv` column contract of the synthetic file.
+- Linear interpolation for HR, hold-last for SpO2/HRV is the adapter's policy;
+  downstream nothing else changes. A resulting > 60 s timestamp gap can make the
+  nightly AI gate return "session does not meet coverage/gap criteria"
+  (`ai/nightly_adapter.py:188-202`) — the honest failure mode.
+- Rows are replayed by a publisher instance with `CSV_PATH=data/garmin/<night>.csv`
+  and `LOOP_CSV=false` as the second patient's stream (below).
+
+### Dual-stream identity convention
+
+- `PATIENT_ID` of each publisher instance is the **app account UUID** of its
+  patient (`app/context/SleepContext.js:268-271`). The seeded synthetic patient
+  is `patient@sleep.com` (`00000000-0000-0000-0000-000000000002`); the Garmin
+  replay patient is the seeded `patient2@sleep.com`
+  (`00000000-0000-0000-0000-000000000004`, `Patient Two`, no physical
+  profile), seeded unlinked and linked to the doctor with
+  `POST /auth/link-doctor`.
+- Each patient owns its bound device (`POST /devices/bind`): `sleepband-001`
+  for the synthetic stream, `venu3-001` (example) for the Garmin replay; the
+  registry (`devices`) attributes Postgres rows per session.
+- Two concurrent publishers produce two independent `sessions` rows (distinct
+  `patient_id`/`device_id`), each keyed by its own `sessionId`; readings,
+  alerts and `session_stats` are per session, and the app keeps per-session
+  delivery accounting (`networkStatsBySession`) and per-patient state
+  (`patientStates`). No ingest or schema change is involved
+  (`tests/test_dual_stream.py`).
+
 ---
 
 ## SleepContext — eventLog Entry Shape
 
 ```js
 {
-  id:       string,   // String(Date.now()) at receive time
-  tier:     string,   // 'Critical' or 'Important'
-  time:     string,   // data.timestamp from payload (e.g. '02:14 AM')
-  spo2:     number,
-  hr:       number,
-  duration: string,   // always '—' in Phase 1 (not yet calculated)
-  topic:    string,   // MQTT topic name
-  reason:   string,
+  id:        string,   // `${now}-${order}` at receive time (order = monotonic counter)
+  order:     number,   // monotonic receive counter — newest-first ordering
+  tier:      string,   // 'Critical' or 'Important'
+  time:      string,   // data.timestamp from payload (e.g. '02:14 AM')
+  spo2:      number,
+  hr:        number,
+  duration:  string,   // always '—' in Phase 1 (not yet calculated)
+  topic:     string,   // MQTT topic name
+  reason:    string,
+  patientId: string|null,  // payload patientId (app account UUID)
+  deviceId:  string|null,  // payload deviceId
+  sessionId: string|null,  // payload sessionId
+  tsMs:      number,   // payload publishedAt — dedupe key vs GET /alerts
 }
 ```
 
-The log is newest-first and capped at 50 entries. Only Critical and Important events are logged — Normal and Background are discarded at ingestion time in `SleepContext`.
+The log is per-patient (`patientStates[patientId].eventLog`), newest-first and
+capped at 50 entries. Only Critical and Important events are logged — Normal
+and Background are discarded at ingestion time in `SleepContext`. In doctor mode
+the context merges all patients' logs (newest-first, capped at 50) and
+`alertHistory.js` dedupes on
+`patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`).
 
 ---
 
@@ -254,7 +348,10 @@ delivery = round(count / (stats[tier] - baseline) × 100)     // capped at 100
 baseline = stats[tier] - 1  at the first message for that tier
 ```
 
-The baseline is captured at join, so a late-joining app starts near 100%; it resets when `data.sessionId` changes.
+The baseline is captured at join, so a late-joining app starts near 100%; it resets when `data.sessionId` changes. Accumulators are kept per session
+(`networkStatsBySession`, keyed by `sessionId`; `app/context/SleepContext.js:140-230`) because `seq` is per-session — a second publisher's session
+never resets the first. In patient mode `networkStats` is that patient's own stream; in doctor/admin mode it aggregates the freshest session per
+stream, and `NetworkScreen` renders the per-session breakdown (`app/screens/admin/NetworkScreen.js:132-150`).
 
 ## SleepContext — latencyStats Shape
 

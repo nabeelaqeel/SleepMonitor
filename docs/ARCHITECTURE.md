@@ -103,7 +103,7 @@ export function useSleep() {
 }
 ```
 
-Every context consumer re-renders on every MQTT message. At the current scale (one patient device) this is acceptable.
+Every context consumer re-renders on every MQTT message. At the demo scale (two concurrent patient streams — synthetic + Garmin replay) this is acceptable.
 
 ---
 
@@ -151,6 +151,12 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 |---|---|---|---|
 | `doctor@sleep.com` | `1234` | doctor | `00000000-0000-0000-0000-000000000001` |
 | `patient@sleep.com` | `1234` | patient | `00000000-0000-0000-0000-000000000002` |
+| `admin@sleep.com` | `1234` | admin | `00000000-0000-0000-0000-000000000003` |
+| `patient2@sleep.com` | `1234` | patient | `00000000-0000-0000-0000-000000000004` |
+
+`patient2@sleep.com` (`Patient Two`) is the seeded Garmin replay patient —
+no physical profile (detail screen shows `—`), seeded unlinked (appears in
+the doctor roster only after `POST /auth/link-doctor`).
 
 Hashes are seeded idempotently at API startup (`api/db.ensure_setup`) — only when a row's `password_hash` is still empty — so the API must start at least once before anyone can log in, and a passwords changed later are never overwritten by a restart.
 
@@ -206,7 +212,7 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 
 ### NetworkScreen
 - **Reads:** `networkStats`, `sessionStats`, `latencyStats`
-- **Key UI:** Broker card (address hardcoded as `localhost:1883` — see Limitations), per-topic delivery bars (TopicCard), QoS comparison table, "Why QoS matters" explanation panel.
+- **Key UI:** Broker card (address resolved at build time from `EXPO_PUBLIC_BROKER_IP` via `getMqttEndpoint()` — `app/screens/admin/NetworkScreen.js:7-17`, rendered `:88`, "Not configured" fallback), per-topic delivery bars (TopicCard), QoS comparison table, "Why QoS matters" explanation panel.
 - **Note:** Delivery is measured from distinct `seq` vs the publisher's `stats` delta; latency is the estimated `RTT/2` from the ping/echo probe. Both are labelled as estimates — authoritative latency figures come from the single-clock benchmark.
 
 ### LoginScreen
@@ -215,7 +221,7 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Flow:** awaits `login()` → `POST /auth/login` on the FastAPI service → `storeUser()` → `onLoginSuccess(user)` callback to App. Network failures surface their own message (e.g. API not running); wrong credentials keep the generic "Invalid email or password" error.
 
 ### PatientListScreen (doctor)
-- **Reads:** `patientSnapshots` + `sessionStats` (live overlay); the roster itself is the seeded `MOCK_PATIENTS` array from `app/data/patients.js`
+- **Reads:** `deviceSnapshots` + `patientStates` (live overlay); the roster is fetched from `GET /patients` (`app/screens/doctor/PatientListScreen.js:143-144`, `app/auth/apiAuth.js:351`) and mapped with each row's bound devices (`rosterLive.js:11-32`)
 - **Live rule:** a roster entry whose `patientId` matches incoming payloads shows a LIVE badge and live values while messages keep arriving (10 s window, `PATIENT_LIVE_WINDOW_MS`); once a session has been observed the card also shows a "last seen" time. Non-live cards read a grey "Offline" badge and render SpO2/HR/Critical in neutral grey — the seeded `status` is record data, not current state
 - **Navigation:** Taps a card → `navigation.navigate('PatientDetail', { patient })`
 
@@ -253,7 +259,7 @@ Shared event list used by the patient's Alerts tab and the doctor's Alerts tab.
 Props:
   events        array    — context eventLog entries
   emptyMessage  string   — shown when no events have arrived at all
-  patientLabel  string?  — reserved for multi-patient streams (renders a chip per card; unused today)
+  patientLabel  string?  — per-card patient chip for multi-patient streams; used by DoctorAlertsScreen (`app/screens/doctor/DoctorAlertsScreen.js:79`)
 ```
 
 Manages its own `filter` state (`'All' | 'Critical' | 'Important'`); the "no matches for filter" empty state is handled internally.

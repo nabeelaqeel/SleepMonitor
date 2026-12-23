@@ -117,7 +117,7 @@ since the DB-backed login work — the auth API in `api/`).
 | `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | compose | Container bootstrap |
 | `DATABASE_URL` | worker, api | Host-side DSN (`postgresql://user:pw@localhost:5432/db`) |
 | `JWT_SECRET` | api | HS256 secret that signs login JWTs (`api/config.py`); set in `.env.development`. Must be ≥ 32 chars and not a placeholder — the API refuses to start otherwise |
-| `SEED_DEMO_USERS` | api | Default `true`: seeds the two demo accounts. Set `false` beyond the demo deployment to provision users separately |
+| `SEED_DEMO_USERS` | api | Default `true`: seeds the demo accounts (`api/db.py` `SEED_USERS`: doctor, patient, admin, patient2). Set `false` beyond the demo deployment to provision users separately |
 | `MQTT_HOST` / `MQTT_PORT` | worker, publisher | Broker address |
 | `MQTT_USER` / `MQTT_PASSWORD` | worker, publisher | Empty for the anonymous local broker |
 | `INGEST_CLIENT_ID` | worker | Fixed client ID required to resume the persistent session |
@@ -156,7 +156,7 @@ The `users` table backs the app's login screen (full service guide:
 
 | Column | Type | Notes |
 |---|---|---|
-| `user_id` | UUID (PK) | Fixed for the seeded users — `…0001` doctor, `…0002` patient |
+| `user_id` | UUID (PK) | Fixed for the seeded users — `…0001` doctor, `…0002` patient, `…0003` admin, `…0004` patient2 (Garmin replay) |
 | `email` | VARCHAR(255), UNIQUE | Lookup key for login |
 | `name`, `role` | VARCHAR | `role` drives which navigator the app renders |
 | `password_hash` | VARCHAR(255), default `''` | **bcrypt** hash in the `$2b$12$` format — cost factor 12, per-user 16-byte salt embedded in the hash; never a plaintext password |
@@ -167,7 +167,10 @@ The `users` table backs the app's login screen (full service guide:
 
 The `users` table is also the FK parent of everything the ingest pipeline
 writes: `sessions`, `readings`, and `alerts` all reference `users(user_id)`
-with `ON DELETE CASCADE`, and `doctor_patients` links the two seeded users.
+with `ON DELETE CASCADE`, and `doctor_patients` links the seeded doctor
+(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:149-150`);
+`patient2@sleep.com` (`…0004`) starts unlinked and is added by
+`POST /auth/link-doctor`.
 
 Hashes are seeded **by the API at startup**, never in SQL:
 
@@ -186,8 +189,9 @@ Hashes are seeded **by the API at startup**, never in SQL:
   password changed later — and until the API runs once, a fresh database
   cannot log anyone in.
 
-Demo credentials: `doctor@sleep.com` / `patient@sleep.com`, password `1234`
-(bcrypt of it, plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
+Demo credentials: `doctor@sleep.com`, `patient@sleep.com`,
+`admin@sleep.com`, `patient2@sleep.com` — password `1234` (bcrypt of it,
+plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 
 ---
 

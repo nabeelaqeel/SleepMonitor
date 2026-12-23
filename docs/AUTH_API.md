@@ -128,6 +128,15 @@ which accounts exist.
 | `doctor@sleep.com` | `1234` | doctor | `00000000-0000-0000-0000-000000000001` |
 | `patient@sleep.com` | `1234` | patient | `00000000-0000-0000-0000-000000000002` |
 | `admin@sleep.com` | `1234` | admin | `00000000-0000-0000-0000-000000000003` |
+| `patient2@sleep.com` | `1234` | patient | `00000000-0000-0000-0000-000000000004` |
+
+Rows come from the server-side seed list (`api/db.py` `SEED_USERS`); a
+fresh volume also gets the identity rows from
+`postgres/init/01_schema.sql:143-147`. `patient2@sleep.com` (`Patient Two`)
+is the second patient for the dual-stream Garmin Venu 3 replay
+(`docs/DEMO_SETUP.md` §7.4): no physical profile (the doctor detail screen
+shows `—`) and seeded unlinked, so it appears in `GET /patients` only after
+`POST /auth/link-doctor`.
 
 ---
 
@@ -327,6 +336,7 @@ database can bootstrap itself and is converted to a bcrypt hash at startup.
   RS256/ES256 (asymmetric) suits multi-service deployments — plausible
   post-thesis work, not needed for one API.
 * **No account endpoints.** Self-service password change and refresh tokens
-  are out of scope for a single-user system (one doctor, one patient by
-  design); password reset is admin-driven only via
+  are out of scope for the single-doctor FYP demo (the dual-stream demo adds
+  patient accounts only by registration/admin creation, not self-service
+  management); password reset is admin-driven only via
   `POST /admin/users/{id}/reset-password`.

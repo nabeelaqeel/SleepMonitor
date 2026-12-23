@@ -2,7 +2,7 @@
 
 A QoS-aware real-time sleep monitoring system built as a Final Year Project (FYP).
 
-**Last updated:** 2026-10-26
+**Last updated:** 2026-12-23
 
 ---
 
@@ -13,6 +13,14 @@ uses `publisher/tier_rules.py` to assign each reading to one of four
 clinical tiers, and publishes it over MQTT at a Quality-of-Service level matching
 that tier's urgency. An Expo React Native app (`app/`) subscribes to the broker
 over WebSocket and renders patient and doctor dashboards.
+
+The synthetic dataset remains the evaluation corpus. The demo additionally
+supports a **dual-stream, two-patient** setup: the seeded synthetic patient and
+a second patient on an optional **recorded Garmin Venu 3 overnight session**
+replayed through the same MQTT pipeline (`data/garmin/<night>.csv`, normalised
+by `garmin/adapter.py`; recorded batch replay, not live wearable monitoring;
+`event = unlabeled`, no apnea claim). Scope and decisions:
+[`docs/design/garmin-venu3-integration.md`](design/garmin-venu3-integration.md).
 
 | Tier | Trigger Condition | MQTT Topic | QoS | Colour |
 |---|---|---|---|---|
@@ -30,10 +38,11 @@ transmission.
 ## Architecture
 
 ```
-data/sleep_data_realistic.csv
-      │
+data/sleep_data_realistic.csv           (evaluation corpus, synthetic stream)
+data/garmin/<night>.csv                 (optional recorded Venu 3 replay stream)
+      │                                  ↑ garmin/adapter.py ← data/garmin/<night>.json
       ▼  classifies tier → selects QoS
-publisher/ (publisher.py + tier_rules.py)
+publisher/ (publisher.py + tier_rules.py)   — one instance per patient/stream
       │
       │  TCP :1883
       ▼
@@ -44,7 +53,7 @@ Mosquitto broker  (laptop LAN IP, e.g. 192.168.68.68)
 app/services/mqttService.js  (Paho JS client)
       │
       ▼
-app/context/SleepContext.js  (React Context — single source of truth)
+app/context/SleepContext.js  (React Context — per-patient state + per-session delivery)
       │
       ├── HomeScreen     live vitals + SpO2 sparkline
       ├── AlertsScreen   filterable Critical/Important event log
@@ -77,17 +86,21 @@ app/                        Expo React Native app (own project root)
 
   auth/apiAuth.js           database-backed login (bcrypt + JWT via the api/ FastAPI service), AsyncStorage session + token
   services/mqttService.js   Paho WebSocket client (broker host via EXPO_PUBLIC_BROKER_IP)
-  context/SleepContext.js   global MQTT state, useSleep() hook
+  context/SleepContext.js   per-patient live state + per-session delivery, useSleep() hook
 
   screens/
     LoginScreen.js
     HomeScreen.js           live vitals + SpO2 sparkline
     AlertsScreen.js         Critical/Important event log
     ReportScreen.js         session stats, timeline, PDF export
-    NetworkScreen.js        broker status + measured delivery/latency
+    DeviceScreen.js         device binding (POST /devices/bind)
+    admin/NetworkScreen.js  broker status + measured per-stream delivery/latency
+    admin/AdminUsersScreen.js  admin user list/create
     doctor/PatientListScreen.js    seeded patient list + live overlay
     doctor/PatientDetailScreen.js  patient detail + session PDF export
-    doctor/DoctorAlertsScreen.js   live-session alert inbox
+    doctor/DoctorAlertsScreen.js   per-patient live-session alert inbox
+    doctor/alertHistory.js    live/persisted alert merge (patient-scoped dedupe)
+    doctor/rosterLive.js      roster LIVE overlay join
 
   components/VitalCard.js   reusable vital metric card
   components/EventLog.js    shared event list (patient + doctor)
@@ -100,8 +113,17 @@ app/                        Expo React Native app (own project root)
 
 data/                       datasets + generator
   sleep_data.csv            primary ML/training dataset (sleep-stage labels)
-  sleep_data_realistic.csv  demo + DB-ingestion dataset (no stage labels)
+  sleep_data_realistic.csv  demo + DB-ingestion dataset (no stage labels); evaluation corpus
   generate_data.py          writes sleep_data_realistic.csv
+  garmin/<night>.json       redacted recorded-night fixture (real night 2026-12-23 held local-only, not committed)
+  garmin/<night>.csv        adapter output replayed by the second publisher (local-only for the real night)
+  garmin/sample_night.json  12-minute hand-written SAMPLE fixture (committed; not a real recording)
+
+garmin/                     OPTIONAL RECORDED-NIGHT REPLAY ADAPTER + FETCHER
+  adapter.py                redacted fixture JSON → minute-level CSV (resample, 5-min fill bound, refusals)
+  fetch_personal_api.py     Stage 8 Personal API fetcher (manual per-night; raw responses gitignored)
+
+tests/                      unit tests (incl. test_garmin_adapter.py; test_dual_stream.py DB-backed, self-skips without Postgres)
 
 publisher/           THE REAL PIPELINE
   publisher.py              reads CSV, owns session lifecycle, publishes MQTT
@@ -134,6 +156,7 @@ benchmark/                  single-clock MQTT QoS benchmark (v2, measured)
 
 .env.example                environment template (no secrets)
 docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_SETUP, PROJECT_OVERVIEW
+  design/garmin-venu3-integration.md  Garmin Venu 3 replay + dual-stream design
 ```
 
 ---
@@ -147,13 +170,14 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | Patient — Alerts | Working | Filterable event log |
 | Patient — Network | Working | Delivery measured from `seq` vs publisher `stats`; latency is estimated `RTT/2` via `echo.py` |
 | Patient — Report | Untested | Timeline chart + PDF export (`expo-print` / `expo-sharing`); export sheet offers Share + Save to device (`expo-file-system` SAF, Android: first save opens a one-time Downloads-folder grant then saves silently — on Android 11+ the system picker may refuse to select the Downloads root, so select or create a subfolder inside it instead; the grant works identically). On-device check pending |
-| Doctor dashboards | Partial | Seeded roster with a live overlay, plus an Alerts tab and session PDF export for the live patient; one patient streams at a time (true multi-patient needs per-patient topics) |
+| Doctor dashboards | Partial | Roster with a live overlay, Alerts tab and session PDF export; per-patient state and patient-scoped alert dedupe/labels now support two concurrent patients (synthetic + Garmin replay) with their own bound devices; stages 3–4 covered by `tests/test_dual_stream.py`, two-account on-device checklist pending |
+| Garmin Venu 3 replay (optional) | Partial | `garmin/adapter.py` normalises a redacted night fixture (`data/garmin/<night>.json`) to the minute-CSV contract (`data/garmin/<night>.csv`, `event = unlabeled`, 5-min fill bound, named refusals), covered by `tests/test_garmin_adapter.py`; Stage 8 Personal API fetcher implemented (`garmin/fetch_personal_api.py`, `tests/test_fetch_personal_api.py`). A real Venu 3 night (2026-12-23) is captured and adapted **local only** (privacy-held fixture, not committed; 41-row sparse replay, hourly SpO2, no motion, stages totals only); the committed fixture is the 12-minute hand-written sample (`data/garmin/sample_night.json`). Dual-stream replay E2E/QA (Stage 5) pending; recorded batch replay, not live wearable, not evaluation corpus (`docs/design/garmin-venu3-integration.md`) |
 | MQTT client | Working | Per-install persisted client ID, `cleanSession: false`, `sleep/#` + `qos/pong` at QoS 2, exponential-backoff reconnect |
-| Python publisher | Working | Runs; owns session lifecycle + `seq`/`publishedAt`. HRV restored — the demo dataset's third vital was mislabeled `rr` and every reading fell back to 35 ms (Issue 3, resolved) |
+| Python publisher | Working | Runs; owns session lifecycle + `seq`/`publishedAt`. HRV restored — the demo dataset's third vital was mislabeled `rr` and every reading fell back to 35 ms (Issue 3, resolved). One instance per patient/stream (`PATIENT_ID`, `DEVICE_ID`, `CSV_PATH`, `LOOP_CSV`) |
 | Classifier | Working | The real pipeline uses `publisher/tier_rules.py` — SpO2 + HR + HRV thresholds in one shared module; the legacy simulation classifier is retired (removed) |
 | Mosquitto broker | Working | System install on `:1883` / `:9001` (anonymous, localhost) |
 | PostgreSQL schema | Working | Extended with `seq`, `published_at`, unique keys, delivery columns |
-| Ingest worker | Working | `ingest/worker.py` — MQTT → Postgres, verified end-to-end (see `docs/DATABASE.md`) |
+| Ingest worker | Working | `ingest/worker.py` — MQTT → Postgres, verified end-to-end (see `docs/DATABASE.md`); per-session attribution from the device registry, dual-session covered by `tests/test_dual_stream.py` |
 | Single-clock benchmark | Complete (v2) | 75/75 main + 12/12 sensitivity runs; 0 hard-gate failures; 7 netem band warnings + 1 `$SYS` note; paho wake-up offset calibrated (AF_UNIX, gate PASS) |
 | Benchmark v1 (simulation + frozen stock-paho runs) | Removed | Code and results deleted from `main`; frozen at the `benchmark-v1-frozen` tag, history in `docs/BENCHMARK_V1_HISTORY.md` |
 | Repository hygiene | Clean | `.venv/` untracked, 1060 → ~40 tracked files, app moved to `app/`, datasets to `data/` (with the generator); benchmark reduced to the canonical v2 study |
@@ -168,13 +192,19 @@ Status legend: **Working** · **Partial** · **Untested** · **Stub** · **Retir
 ## Repository State
 
 ```
-master (557e0d7)                            tested prototype — tagged fyp1 — pushed
-  ├── feature/docker-cicd-infra (fcd4fcc)   36 files — parked archive (Docker / CI / AWS)
-  └── project/phase2 (HEAD)                 active work branch (current)
+master (f37f470)                            pushed (tag fyp1 at 557e0d7)
+  └── staging (ebd65a6)                     integration branch
+        └── feature/garmin-source           active work branch (HEAD; same tip as staging, Stage 1–8 edits uncommitted)
+project/phase2 (059e724)                    earlier phase-2 branch (ancestor of feature/garmin-source)
+feature/docker-cicd-infra (fcd4fcc)         parked archive (Docker / CI / AWS)
 ```
 
 - Remote is named **`SleepMonitor`** — matching the GitHub repo name. There is no `origin`.
 - Tag `fyp1` → `557e0d7` (tested prototype; contains no Docker, CI, or AWS).
+- `feature/garmin-source` branches from `staging` (which branches from
+  `master` at `f37f470`) and carries the Garmin capture/adapter/dual-stream
+  work uncommitted; integration goes via `staging → master` PR
+  (`docs/design/garmin-venu3-integration.md`, "Branch / CI note").
 - `project/phase2` branches from `master` and carries the project files forward from
   `fcd4fcc`: the Report timeline + PDF export, doctor screens, `sleepTimeline` state,
   the `publisher/` pipeline, and project docs. Infra files (Docker, compose,
@@ -330,6 +360,7 @@ client-side offset. Clean latency was never affected. See
 | 3 | On-device end-to-end demo (app disconnect/reconnect delivery + latency) | Confirms the QoS claim under interruption |
 | 4 | AWS deployment via GitHub Container Registry + SSH | Learner Lab cannot use the current ECR pipeline |
 | 5 | Automated tests (Issue 10) | Regression safety net |
+| 6 | Garmin Venu 3 recorded-night replay (tracked in `docs/design/garmin-venu3-integration.md`) — adapter, dual-stream app correctness and Stage 8 Personal API fetcher landed; real night 2026-12-23 captured **local only** (not committed). Replay E2E/QA (Stage 5) and optional provenance (Stage 8 fields) pending | Optional real-data replay source for the live MQTT QoS demo; evaluation corpus stays the synthetic dataset |
 
 > App-side latency (Issue 1), the `backend-api` stub (Issue 4), end-to-end QoS
 > (Issue 5), `publishedAt` (Issue 7), connection state (Issue 8), and repository

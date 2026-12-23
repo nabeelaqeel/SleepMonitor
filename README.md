@@ -36,7 +36,7 @@ docker compose -f docker-compose.aws.yml --env-file .env.development \
 cd app && npx expo start
 ```
 
-Scan the QR code with Expo Go (same Wi-Fi), then log in as `patient@sleep.com` / `1234` or `doctor@sleep.com` / `1234`. Verify with `docker ps` — `sleep-postgres` must report `healthy` and every `sleep-*` container `Up`.
+Scan the QR code with Expo Go (same Wi-Fi), then log in as `patient@sleep.com` / `1234` or `doctor@sleep.com` / `1234` (the seeded `patient2@sleep.com` / `1234` is the second patient for the optional dual-stream Garmin replay). Verify with `docker ps` — `sleep-postgres` must report `healthy` and every `sleep-*` container `Up`.
 
 ### Docker-free alternative
 
@@ -263,12 +263,18 @@ Scan the QR code with Expo Go on your phone, or press `a` for Android emulator /
 |---|---|---|
 | Doctor | `doctor@sleep.com` | `1234` |
 | Patient | `patient@sleep.com` | `1234` |
+| Admin | `admin@sleep.com` | `1234` |
+| Patient 2 (Garmin replay) | `patient2@sleep.com` | `1234` |
 
 Password `1234` is stored as a **bcrypt hash (cost 12)** in
 `users.password_hash` and verified server-side by the Auth API —
 [`docs/AUTH_API.md`](docs/AUTH_API.md) covers endpoints, JWT claims, and the
-security matrix. Both accounts are fixed on purpose: the project monitors a
-single patient with a single watch.
+security matrix. All four accounts are fixed as the seeded demo accounts; the
+project monitors a single patient with a single watch in evaluation, while
+the optional dual-stream demo uses the seeded second patient
+`patient2@sleep.com` (`00000000-0000-0000-0000-000000000004`, unlinked until
+`POST /auth/link-doctor`) with a bound device for a recorded Garmin Venu 3
+replay (`docs/design/garmin-venu3-integration.md`).
 
 Sessions persist across app restarts: the user object via `AsyncStorage`
 and the 12-hour JWT via `expo-secure-store` (device Keychain/Keystore,
@@ -371,6 +377,6 @@ SleepMonitor/
 | Issue | Impact | Planned Fix |
 |---|---|---|
 | ~~Mock authentication~~ | **Fixed — DB-backed login** (`api/` FastAPI): bcrypt (cost 12) in `users.password_hash`, 12h HS256 JWT; demo password `1234` is still weak, and dev transport is plain HTTP | Change demo password + rotate `JWT_SECRET` + add TLS (reverse proxy or `uvicorn --ssl-*`) before a real deployment |
-| Doctor roster is mostly mock | Only the patient whose `patientId` is streaming shows live vitals; the Alerts tab and report export cover that single live session (one at a time) | Later: per-patient topics + backend for true multi-patient |
+| Two-account on-device checklist pending | Roster is API-backed (`GET /patients`) with a device-bound live overlay and per-patient state/alerts; two concurrent patients/streams are covered by `tests/test_dual_stream.py`, but the two-account on-device checklist has not been run | Run the checklist in `docs/design/garmin-venu3-integration.md` (Verification) before demo day |
 | No tests | No safety net for regressions | Add Jest unit tests + Maestro E2E |
 | Android package is `com.anonymous.*` | Cannot be submitted to Play Store | Update `app.json` before release |
