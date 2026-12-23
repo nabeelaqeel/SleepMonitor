@@ -320,22 +320,31 @@ read access) until the next sync.
   [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
   `garmin/` stays out of the shared image,
   so the job runs from the repo checkout with the host venv (install
-  `api/requirements.txt` for psycopg2 + cryptography).
+  `api/requirements.txt` + `publisher/requirements.txt` — psycopg2,
+  cryptography, paho-mqtt, pandas, numpy, python-dotenv): `patient_job.py`
+  launches the unchanged `publisher/publisher.py` as a subprocess
+  (`garmin/patient_job.py:259-290`), so the host venv needs the publisher
+  deps too. If publisher deps are missing the worker still starts, but the
+  publisher subprocess exits non-zero (`ModuleNotFoundError: No module named
+  'paho'` in `logs/garmin-worker.log`) and the night records `publish_failed`.
   **Automatic host setup (`deploy-staging` CI):** each push to `staging` now
   syncs `/opt/SleepMonitor` (`git fetch --all --prune && git checkout staging
   && git pull --ff-only`) and runs `./deploy/garmin-worker-setup.sh` before
   the image deploy (`.github/workflows/ci.yml:274-286`); the script is
   idempotent and repairs `.venv-dev` (creates the venv if missing, bootstraps
   pip via `bootstrap.pypa.io/get-pip.py` when pip is missing;
-  `deploy/garmin-worker-setup.sh:70-130`), installs `api/requirements.txt`
-  when `psycopg2`/`cryptography` fail to import or the sha256 marker
-  `.venv-dev/.garmin-worker-reqs.sha256` is stale
-  (`deploy/garmin-worker-setup.sh:37,132-160`), and installs/updates the two
-  managed cron lines (removes prior lines containing `garmin.patient_job` or
-  the managed comment, preserves every other crontab entry;
-  `deploy/garmin-worker-setup.sh:41-50,178-189`). A setup failure fails the
-  job before the image deploy; a checkout-sync failure warns, skips setup and
-  still deploys the prebuilt image (`ci.yml:276-286`).
+  `deploy/garmin-worker-setup.sh:73-133`), installs `api/requirements.txt` +
+  `publisher/requirements.txt` when api imports (`psycopg2`, `cryptography`)
+  or publisher imports (`paho.mqtt.client`, `pandas`, `numpy`, `dotenv`)
+  fail, or the sha256 marker `.venv-dev/.garmin-worker-reqs.sha256` (digest
+  over both files) is stale
+  (`deploy/garmin-worker-setup.sh:37-39,57-62,135-162`), and installs/updates
+  the two managed cron lines (removes prior lines
+  containing `garmin.patient_job` or the managed comment, preserves every
+  other crontab entry; `deploy/garmin-worker-setup.sh:42-51,177-192`). A
+  setup failure fails the job before the image deploy; a checkout-sync
+  failure warns, skips setup and still deploys the prebuilt image
+  (`ci.yml:276-286`).
   **Manual invocation (one-off / onboarding):**
   `./deploy/garmin-worker-setup.sh [--dry-run]` (`--help` lists flags;
   `deploy/garmin-worker-setup.sh:10-21`). Logs go to the repo-local
@@ -576,9 +585,12 @@ single-stream (§8).
 - **Garmin is batch nightly, not live.** Per-patient keys are stored encrypted
   and pulled by a host-cron job after the night; nothing streams live from
   Garmin and `garmin/` is not in the public Docker image. The job needs the
-  host venv (psycopg2 + cryptography) and a server-local repo checkout —
+  host venv (api + publisher requirements: psycopg2, cryptography, paho-mqtt,
+  pandas, numpy, python-dotenv) and a server-local repo checkout —
   installed/refreshed by `deploy/garmin-worker-setup.sh` (auto-run by
   `deploy-staging`), logging to repo-local `logs/garmin-worker.log` (§6.2).
+  A venv missing the publisher deps records `publish_failed` with
+  `ModuleNotFoundError: No module named 'paho'` in that log.
 - **Alert dedupe is patient-scoped but still second-resolution.** The
   live/persisted merge keys on
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),

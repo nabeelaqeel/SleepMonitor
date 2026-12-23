@@ -95,13 +95,17 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    runs `git fetch --all --prune && git checkout staging && git pull --ff-only`
    on every push, ci.yml:276). The host also needs `python3` (with
    `python3-venv`), `crontab` (cron), `flock` (util-linux, used by the
-   every-minute cron line, `deploy/garmin-worker-setup.sh:42`), `sha256sum`
+   every-minute cron line, `deploy/garmin-worker-setup.sh:43`), `sha256sum`
    (coreutils), and outbound HTTPS to `bootstrap.pypa.io` for the get-pip.py
-   pip bootstrap when a venv has no pip (`deploy/garmin-worker-setup.sh:70-103`;
-   preflight checks at `:56-58,112`). The script writes logs under the
-   repo-local `logs/garmin-worker.log` (`logs/` gitignored, `.gitignore:62-63`
-   — the deploy user cannot write `/var/log`). The script is run by the deploy
-   job itself; `./deploy/garmin-worker-setup.sh [--dry-run]` is only needed
+   pip bootstrap when a venv has no pip (`deploy/garmin-worker-setup.sh:73-106`;
+   preflight checks at `:57-60,115`). The script installs both requirement
+   sets (`api/requirements.txt` + `publisher/requirements.txt`) into
+   `.venv-dev` with `pip`; the worker also runs `publisher/publisher.py` as a
+   subprocess, so publisher deps are required on the host venv too. The
+   script writes logs under the repo-local `logs/garmin-worker.log` (`logs/`
+   gitignored, `.gitignore:62-63` — the deploy user cannot write `/var/log`).
+   The script is run by the deploy job itself;
+   `./deploy/garmin-worker-setup.sh [--dry-run]` is only needed
    for one-off repair/onboarding.
 
 **Existing server upgrade to pilot hardening** (no CI step does this):
@@ -171,22 +175,27 @@ What `deploy/garmin-worker-setup.sh` does (idempotent, `--dry-run` /
 `--help` at `:10-21`):
 
 - **Venv:** `.venv-dev/bin/python` present or created with `python3 -m venv`
-  (`:106-119`).
+  (`:108-122`).
 - **Pip:** present, or bootstrapped from `https://bootstrap.pypa.io/get-pip.py`
-  (curl, python urllib fallback; `:70-103`).
+  (curl, python urllib fallback; `:73-106`).
 - **Deps:** runs `.venv-dev/bin/python -m pip install -q -r
-  api/requirements.txt` when `psycopg2`/`cryptography` fail to import or the
-  sha256 marker `.venv-dev/.garmin-worker-reqs.sha256` does not match the
-  current `api/requirements.txt` (`:37,132-160`).
-- **Logs dir:** creates repo-local `logs/` (`:166-172`; gitignored,
+  api/requirements.txt -r publisher/requirements.txt` when api imports
+  (`psycopg2`, `cryptography`) or publisher imports (`paho.mqtt.client`,
+  `pandas`, `numpy`, `dotenv` — `patient_job.py` runs `publisher.py` as a
+  subprocess) fail, or the sha256 marker `.venv-dev/.garmin-worker-reqs.sha256`
+  (digest over both files) does not match the current `api/requirements.txt`
+  + `publisher/requirements.txt` (`:37-39,57-62,135-162`). Missing publisher
+  deps surface as `publish_failed` in the job log
+  (`ModuleNotFoundError: No module named 'paho'`).
+- **Logs dir:** creates repo-local `logs/` (`:165-175`; gitignored,
   `.gitignore:62-63`; Ubuntu deploy users cannot write `/var/log`).
 - **Crontab:** removes prior lines containing `garmin.patient_job` or the
   managed comment, renders the managed block with absolute ROOT, and writes
-  it only if changed (`cmp -s`; `:41-50,174-189`). The two lines are the
+  it only if changed (`cmp -s`; `:42-51,177-192`). The two lines are the
   every-minute `--queued` worker with `flock -n /tmp/garmin-job.lock` and the
   nightly `17 7 * * *` `--all` sweep, both `--date
   "$(TZ=Asia/Kuala_Lumpur date +\%F)"`, both redirecting to
-  `logs/garmin-worker.log` (`:41-43`).
+  `logs/garmin-worker.log` (`:42-44`).
 
 `deploy-production` is unchanged: no checkout sync, no worker setup — the
 single-line ssh call (ci.yml:307-308).

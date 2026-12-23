@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare the host checkout for the Garmin queued worker: .venv-dev (python + pip +
-# api/requirements.txt) and the per-user crontab entries.
+# api/requirements.txt + publisher/requirements.txt) and the per-user crontab entries.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Usage: deploy/garmin-worker-setup.sh [--dry-run] [--help]
 
-Ensures .venv-dev has python, pip and api/requirements.txt installed, then
+Ensures .venv-dev has python, pip and api+publisher requirements installed, then
 idempotently installs the managed Garmin patient_job cron entries for the
 current user.
 
@@ -35,7 +35,8 @@ die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 VENV="$ROOT/.venv-dev"
 PY="$VENV/bin/python"
 MARKER="$VENV/.garmin-worker-reqs.sha256"
-REQS="$ROOT/api/requirements.txt"
+REQS_API="$ROOT/api/requirements.txt"
+REQS_PUB="$ROOT/publisher/requirements.txt"
 LOGS="$ROOT/logs"
 
 CRON_COMMENT='# SleepMonitor Garmin worker — managed by deploy/garmin-worker-setup.sh'
@@ -53,10 +54,12 @@ die_pip() {
   die "pip bootstrap failed in .venv-dev — install venv support with: sudo apt-get install -y python3-venv (check network too), then re-run $0"
 }
 
-[ -f "$REQS" ] || die "missing $REQS — run this from a SleepMonitor checkout"
+[ -f "$REQS_API" ] || die "missing $REQS_API — run this from a SleepMonitor checkout"
+[ -f "$REQS_PUB" ] || die "missing $REQS_PUB — run this from a SleepMonitor checkout"
 command -v crontab >/dev/null 2>&1 || die "crontab command not found — install cron (e.g. sudo apt-get install -y cron) before re-running $0"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found — install coreutils before re-running $0"
-REQ_SHA="$(sha256sum "$REQS" | awk '{print $1}')"
+# Hash the ordered per-file content digests so both files are covered and paths don't leak in.
+REQ_SHA="$(sha256sum "$REQS_API" "$REQS_PUB" | awk '{print $1}' | sha256sum | awk '{print $1}')"
 
 TMP_DIR=""
 GET_PIP=""
@@ -130,7 +133,7 @@ if [ "$PY_READY" = 1 ]; then
 fi
 
 imports_ok=0
-if [ "$PY_READY" = 1 ] && "$PY" -B -c "import psycopg2, cryptography" >/dev/null 2>&1; then
+if [ "$PY_READY" = 1 ] && "$PY" -B -c "import psycopg2, cryptography, paho.mqtt.client, pandas, numpy, dotenv" >/dev/null 2>&1; then
   imports_ok=1
 fi
 marker_ok=0
@@ -140,22 +143,22 @@ fi
 
 if [ "$PY_READY" = 0 ]; then
   if [ "$DRY_RUN" = 1 ]; then
-    say "[dry-run] deps: cannot inspect imports without .venv-dev/bin/python — would install api/requirements.txt if imports or the requirements sha256 marker differ, then write .venv-dev/.garmin-worker-reqs.sha256"
+    say "[dry-run] deps: cannot inspect imports without .venv-dev/bin/python — would install api+publisher requirements if imports or the requirements sha256 marker differ, then write .venv-dev/.garmin-worker-reqs.sha256"
   fi
 elif [ "$imports_ok" = 1 ] && [ "$marker_ok" = 1 ]; then
-  say "deps: psycopg2 + cryptography present; requirements marker current"
+  say "deps: api+publisher requirements present; requirements marker current"
 else
   reason=""
-  [ "$imports_ok" = 1 ] || reason="psycopg2/cryptography not importable"
+  [ "$imports_ok" = 1 ] || reason="api+publisher imports not satisfied (psycopg2/cryptography/paho.mqtt.client/pandas/numpy/dotenv)"
   [ "$marker_ok" = 1 ] || reason="${reason:+$reason; }requirements sha256 marker missing/stale"
   if [ "$DRY_RUN" = 1 ]; then
-    say "[dry-run] deps: $reason — would run '.venv-dev/bin/python -m pip install -q -r api/requirements.txt' and write .venv-dev/.garmin-worker-reqs.sha256"
+    say "[dry-run] deps: $reason — would run '.venv-dev/bin/python -m pip install -q -r api/requirements.txt -r publisher/requirements.txt' and write .venv-dev/.garmin-worker-reqs.sha256"
   else
-    say "deps: installing api/requirements.txt ($reason)"
-    "$PY" -m pip install -q -r "$REQS"
-    "$PY" -B -c "import psycopg2, cryptography" >/dev/null 2>&1 || die "psycopg2/cryptography still not importable after pip install — check network/requirements"
+    say "deps: installing api+publisher requirements ($reason)"
+    "$PY" -m pip install -q -r "$REQS_API" -r "$REQS_PUB"
+    "$PY" -B -c "import psycopg2, cryptography, paho.mqtt.client, pandas, numpy, dotenv" >/dev/null 2>&1 || die "api+publisher imports still not importable after pip install -r api/requirements.txt -r publisher/requirements.txt — check network/requirements"
     printf '%s\n' "$REQ_SHA" > "$MARKER"
-    say "deps: installed; requirements sha256 marker updated"
+    say "deps: installed api+publisher requirements; requirements sha256 marker updated"
   fi
 fi
 
