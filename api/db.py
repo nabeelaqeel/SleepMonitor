@@ -6,7 +6,7 @@ permissive pattern the ingest worker uses:
 
   * ensure_setup() adds the password_hash, pairing_code and physical-profile
     columns when missing, rebuilds the users role CHECK around the admin
-    role, seeds bcrypt hashes for the three demo users (only when the
+    role, seeds bcrypt hashes for the four demo users (only when the
     stored hash is empty, so restarts never clobber a password changed
     later), fills the demo patient's profile the same way and mints
     pairing codes for the demo doctors.
@@ -56,6 +56,16 @@ SEED_USERS = [
         "email": "admin@sleep.com",
         "name": "System Admin",
         "role": "admin",
+        "password": "1234",
+    },
+    {
+        # Second patient for the Garmin Venu 3 replay stream; the register
+        # endpoint's 8-char minimum rules out seeding "1234" through it.
+        # No profile seeded — the doctor detail screen renders '—' placeholders.
+        "user_id": "00000000-0000-0000-0000-000000000004",
+        "email": "patient2@sleep.com",
+        "name": "Patient Two",
+        "role": "patient",
         "password": "1234",
     },
 ]

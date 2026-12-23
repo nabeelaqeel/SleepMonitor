@@ -263,11 +263,17 @@ def test_ensure_setup_idempotent(roster_pg):
         """
         SELECT lower(email), count(*)
         FROM users
-        WHERE lower(email) IN ('doctor@sleep.com', 'patient@sleep.com')
+        WHERE lower(email) IN (
+            'doctor@sleep.com', 'patient@sleep.com', 'patient2@sleep.com'
+        )
         GROUP BY lower(email)
         """
     )
-    assert dict(counts) == {"doctor@sleep.com": 1, "patient@sleep.com": 1}
+    assert dict(counts) == {
+        "doctor@sleep.com": 1,
+        "patient@sleep.com": 1,
+        "patient2@sleep.com": 1,
+    }
 
 
 def test_seeded_patient_profile_reaches_roster(roster_pg):
@@ -331,6 +337,38 @@ def test_seeded_patient_profile_reaches_roster(roster_pg):
         "note": "Mild obstructive sleep apnea (AHI 14)",
         "doctor": "",
     }]
+
+
+def test_seeded_patient2_appears_only_after_link_doctor(roster_pg):
+    """Garmin replay account is seeded unlinked and profile-less; pairing adds it."""
+    doc_headers, _, _ = register_and_login(roster_pg, "doctor")
+    code = client.get("/auth/pairing-code", headers=doc_headers).json()["pairing_code"]
+
+    pat_login = client.post(
+        "/auth/login", json={"email": "patient2@sleep.com", "password": "1234"}
+    )
+    assert pat_login.status_code == 200
+    patient2_id = "00000000-0000-0000-0000-000000000004"
+    assert pat_login.json()["user"]["id"] == patient2_id
+    pat_headers = {"Authorization": f"Bearer {pat_login.json()['token']}"}
+
+    before = roster(doc_headers)
+    assert before.status_code == 200
+    assert all(p["id"] != patient2_id for p in before.json()["patients"])
+
+    linked = client.post("/auth/link-doctor", json={"code": code}, headers=pat_headers)
+    assert linked.status_code == 200
+
+    after = roster(doc_headers)
+    assert after.status_code == 200
+    by_id = {p["id"]: p for p in after.json()["patients"]}
+    assert patient2_id in by_id
+    # No seeded profile — the detail screen renders placeholders.
+    entry = by_id[patient2_id]
+    assert entry["age"] is None
+    assert entry["weight"] is None
+    assert entry["height"] is None
+    assert entry["medicalHistory"] == []
 
 
 def test_unlinked_patient_absent_even_if_paired_elsewhere(roster_pg):

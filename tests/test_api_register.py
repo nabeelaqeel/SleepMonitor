@@ -6,8 +6,8 @@ Every test mints fresh uuid-suffixed emails and the fixture deletes them
 afterwards, so reruns never collide and the demo DB stays clean.
 
 The regression half pins the demo-day guarantee: the seeded accounts
-(doctor@sleep.com / patient@sleep.com, password 1234) keep logging in
-after the registration and pairing work lands.
+(doctor@sleep.com / patient@sleep.com / patient2@sleep.com, password 1234)
+keep logging in after the registration and pairing work lands.
 """
 
 from __future__ import annotations
@@ -123,13 +123,18 @@ def test_register_login_round_trip(pg):
 
 
 def test_seeded_accounts_still_login(pg):
-    """Demo-day fallback: the two seeded accounts keep working unchanged."""
+    """Demo-day fallback: the seeded accounts keep working unchanged."""
     r = login("doctor@sleep.com", "1234")
     assert r.status_code == 200
     assert r.json()["user"]["role"] == "doctor"
 
     r = login("patient@sleep.com", "1234")
     assert r.status_code == 200
+    assert r.json()["user"]["role"] == "patient"
+
+    r = login("patient2@sleep.com", "1234")
+    assert r.status_code == 200
+    assert r.json()["user"]["id"] == "00000000-0000-0000-0000-000000000004"
     assert r.json()["user"]["role"] == "patient"
 
 

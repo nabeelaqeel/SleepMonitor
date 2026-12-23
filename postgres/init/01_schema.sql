@@ -141,9 +141,10 @@ CREATE TABLE session_stats (
 -- Matches the mock credentials in auth/mockAuth.js.
 -- Remove before production.
 INSERT INTO users (user_id, email, name, role) VALUES
-    ('00000000-0000-0000-0000-000000000001', 'doctor@sleep.com',  'Dr. Ahmad',  'doctor'),
-    ('00000000-0000-0000-0000-000000000002', 'patient@sleep.com', 'Ali Hassan', 'patient'),
-    ('00000000-0000-0000-0000-000000000003', 'admin@sleep.com',   'System Admin', 'admin');
+    ('00000000-0000-0000-0000-000000000001', 'doctor@sleep.com',  'Dr. Ahmad',    'doctor'),
+    ('00000000-0000-0000-0000-000000000002', 'patient@sleep.com', 'Ali Hassan',   'patient'),
+    ('00000000-0000-0000-0000-000000000003', 'admin@sleep.com',   'System Admin', 'admin'),
+    ('00000000-0000-0000-0000-000000000004', 'patient2@sleep.com', 'Patient Two', 'patient');
 
 INSERT INTO doctor_patients (doctor_id, patient_id) VALUES
     ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002');
