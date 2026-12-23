@@ -268,7 +268,23 @@ jobs:
         run: |
           set -euo pipefail
           ssh -o StrictHostKeyChecking=accept-new "$HOST" \
-            "cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image '$IMAGE'"
+            "bash -s -- '$IMAGE'" <<'REMOTE'
+          set -euo pipefail
+          IMAGE="$1"
+          cd /opt/SleepMonitor
+          # A sync failure must not leave staging on the old image; skip worker setup and deploy anyway.
+          if git fetch --all --prune && git checkout staging && git pull --ff-only; then
+            if [ -x ./deploy/garmin-worker-setup.sh ]; then
+              # Fail before image deploy so a misconfigured Garmin worker is visible.
+              ./deploy/garmin-worker-setup.sh || exit 1
+            else
+              echo "WARNING: ./deploy/garmin-worker-setup.sh missing or not executable — skipping Garmin worker setup" >&2
+            fi
+          else
+            echo "WARNING: could not sync /opt/SleepMonitor to staging — skipping Garmin worker setup, continuing with prebuilt image deploy" >&2
+          fi
+          ./deploy/deploy-update.sh --image "$IMAGE"
+          REMOTE
 
   # ── 5b. Production: ONLY a pushed v* tag (design decision 4) ──
   # A master merge is a push with ref refs/heads/master — it never matches the

@@ -13,7 +13,8 @@ Three deploy-bearing paths; a PR never deploys anything.
 ```text
 push staging ─► checks → test → build-push ─► deploy-staging (auto)
                           push :staging-<sha> + :staging
-                          └► ssh staging: deploy-update.sh --image …:staging-<sha>
+                          └► ssh staging: sync checkout (staging) + garmin-worker-setup.sh
+                             then deploy-update.sh --image …:staging-<sha>
 
 PR staging→master ─► checks → test → docker-image (build only, push: false)
                    test is the required status check; registry secrets untouched
@@ -32,7 +33,7 @@ push tag v1.4 ─► checks → test → build-push ─► deploy-production
 - `concurrency: ci-<ref>` with `cancel-in-progress` (ci.yml:55): two rapid
   pushes to the same ref cannot race two deploys; the newest sha wins.
 - A `master` merge is a push with ref `refs/heads/master` and never matches
-  `deploy-production`'s `if:` (ci.yml:278) — a merge can never restart the
+  `deploy-production`'s `if:` (ci.yml:294) — a merge can never restart the
   prod broker mid-demo.
 
 ## Image tags
@@ -48,7 +49,7 @@ push tag v1.4 ─► checks → test → build-push ─► deploy-production
   an annotated tag resolves at checkout to the tagged *commit*, so the image
   label is the commit's sha either way.
 - Both deploy jobs pass `deploy-tag` — the exact `prod-<sha7>`/`staging-<sha7>`
-  just built (ci.yml:267, 288) — and the server pulls that tag with no
+  just built (ci.yml:267, 304) — and the server pulls that tag with no
   rebuild, so the image that runs is bit-identical to the one that passed
   `test` at that sha.
 - PRs never touch registry secrets: `build-push` is push-event-only
@@ -80,7 +81,7 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    `doctor_patients` before the locked broker's first start. All three files
    are gitignored.
 2. Checkout at `/opt/SleepMonitor` (the deploy one-liner `cd`s there,
-   ci.yml:271, 292).
+   ci.yml:274, 308).
 3. `.deployment-role` file in the repo root: `production` on the prod box;
    absent (or any other value) on staging — only `production` restricts
    (deploy-update.sh:204-209, 227-230).
@@ -88,6 +89,20 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    `authorized_keys` (key-only auth).
 5. EC2 SG allows :22 from GitHub runner IPs; `0.0.0.0/0` accepted for FYP
    (design decision 5).
+6. **Staging host only — checkout sync + Garmin worker requirements:** the
+   deploy user's `/opt/SleepMonitor` checkout must be a git clone of the repo
+   on branch `staging` with pull access to GitHub (the `deploy-staging` job
+   runs `git fetch --all --prune && git checkout staging && git pull --ff-only`
+   on every push, ci.yml:276). The host also needs `python3` (with
+   `python3-venv`), `crontab` (cron), `flock` (util-linux, used by the
+   every-minute cron line, `deploy/garmin-worker-setup.sh:42`), `sha256sum`
+   (coreutils), and outbound HTTPS to `bootstrap.pypa.io` for the get-pip.py
+   pip bootstrap when a venv has no pip (`deploy/garmin-worker-setup.sh:70-103`;
+   preflight checks at `:56-58,112`). The script writes logs under the
+   repo-local `logs/garmin-worker.log` (`logs/` gitignored, `.gitignore:62-63`
+   — the deploy user cannot write `/var/log`). The script is run by the deploy
+   job itself; `./deploy/garmin-worker-setup.sh [--dry-run]` is only needed
+   for one-off repair/onboarding.
 
 **Existing server upgrade to pilot hardening** (no CI step does this):
 
@@ -121,12 +136,60 @@ broker. The reload may briefly disrupt live traffic.
 
 ## Deploy-time behavior
 
-The CI seam is one line (deploy-update.sh:32-33), unchanged from the script's
-original design:
+The production CI seam is still one line (deploy-update.sh:32-33), unchanged
+from the script's original design; staging prepends a checkout sync and the
+Garmin worker setup (below):
 
 ```bash
 ssh <host> 'cd /opt/SleepMonitor && ./deploy/deploy-update.sh --image <tag>'
 ```
+
+### Staging pre-deploy: checkout sync + Garmin worker setup (`deploy-staging` only)
+
+The `deploy-staging` ssh step runs a remote script over stdin
+(`bash -s -- '$IMAGE'`, ci.yml:270-287) instead of that single line:
+
+1. `cd /opt/SleepMonitor` (ci.yml:274).
+2. **Checkout sync:** `git fetch --all --prune && git checkout staging &&
+   git pull --ff-only` (ci.yml:276). The image still comes from Docker Hub —
+   the host checkout is synced only so the host-side scripts
+   (`deploy/deploy-update.sh`, `deploy/garmin-worker-setup.sh`) and the
+   repo-local cron/log paths match the deployed commit.
+3. **Worker setup (sync ok, script executable):** runs
+   `./deploy/garmin-worker-setup.sh` (ci.yml:277-279). Failure fails the job
+   before the image deploy (`|| exit 1`, ci.yml:279) — a misconfigured Garmin
+   worker is surfaced rather than silently tolerated, and the new image is
+   not deployed. A missing/non-executable script warns and skips setup
+   (ci.yml:280-282).
+4. **Sync failure:** warning, setup skipped, and the prebuilt image still
+   deploys (ci.yml:283-285) — a git problem on the host never leaves staging
+   on the old image.
+5. **Image deploy:** `./deploy/deploy-update.sh --image "$IMAGE"`
+   (ci.yml:286) exactly as documented below.
+
+What `deploy/garmin-worker-setup.sh` does (idempotent, `--dry-run` /
+`--help` at `:10-21`):
+
+- **Venv:** `.venv-dev/bin/python` present or created with `python3 -m venv`
+  (`:106-119`).
+- **Pip:** present, or bootstrapped from `https://bootstrap.pypa.io/get-pip.py`
+  (curl, python urllib fallback; `:70-103`).
+- **Deps:** runs `.venv-dev/bin/python -m pip install -q -r
+  api/requirements.txt` when `psycopg2`/`cryptography` fail to import or the
+  sha256 marker `.venv-dev/.garmin-worker-reqs.sha256` does not match the
+  current `api/requirements.txt` (`:37,132-160`).
+- **Logs dir:** creates repo-local `logs/` (`:166-172`; gitignored,
+  `.gitignore:62-63`; Ubuntu deploy users cannot write `/var/log`).
+- **Crontab:** removes prior lines containing `garmin.patient_job` or the
+  managed comment, renders the managed block with absolute ROOT, and writes
+  it only if changed (`cmp -s`; `:41-50,174-189`). The two lines are the
+  every-minute `--queued` worker with `flock -n /tmp/garmin-job.lock` and the
+  nightly `17 7 * * *` `--all` sweep, both `--date
+  "$(TZ=Asia/Kuala_Lumpur date +\%F)"`, both redirecting to
+  `logs/garmin-worker.log` (`:41-43`).
+
+`deploy-production` is unchanged: no checkout sync, no worker setup — the
+single-line ssh call (ci.yml:307-308).
 
 On the server, `--image` (deploy-update.sh:16-25):
 

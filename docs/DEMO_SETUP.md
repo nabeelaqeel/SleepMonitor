@@ -6,7 +6,7 @@ one-server runbook for demo day. Audience: the project owner presenting, and
 evaluators reading the repo.
 
 **Last updated:** 2026-12-23
-**Branch:** `feature/garmin-auto-fetch` (auto-fetch on key save: `last_fetch_status='queued'`, `patient_job --queued` worker + host cron; base `feature/watch-connect-ux`)
+**Branch:** `feature/auto-worker-deploy` (automatic host worker setup via `deploy/garmin-worker-setup.sh` on each `staging` deploy; base `feature/garmin-auto-fetch` — auto-fetch on key save: `last_fetch_status='queued'`, `patient_job --queued` worker + host cron)
 
 > **Cross-references:** database/ingest internals live in
 > [`DATABASE.md`](DATABASE.md), login + seeded accounts + MQTT credential
@@ -320,16 +320,37 @@ read access) until the next sync.
   [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
   `garmin/` stays out of the shared image,
   so the job runs from the repo checkout with the host venv (install
-  `api/requirements.txt` for psycopg2 + cryptography). Install **both** cron
-  lines once on the host (`crontab -e`): the every-minute queued worker
-  (`flock -n` prevents overlapping runs; date pinned to
-  `Asia/Kuala_Lumpur` = Garmin sleep calendar date) and the nightly `--all`
-  sweep after the morning watch sync (`--all` selects every active row,
-  queued included, `garmin/patient_job.py:155-166`; server-local date):
+  `api/requirements.txt` for psycopg2 + cryptography).
+  **Automatic host setup (`deploy-staging` CI):** each push to `staging` now
+  syncs `/opt/SleepMonitor` (`git fetch --all --prune && git checkout staging
+  && git pull --ff-only`) and runs `./deploy/garmin-worker-setup.sh` before
+  the image deploy (`.github/workflows/ci.yml:274-286`); the script is
+  idempotent and repairs `.venv-dev` (creates the venv if missing, bootstraps
+  pip via `bootstrap.pypa.io/get-pip.py` when pip is missing;
+  `deploy/garmin-worker-setup.sh:70-130`), installs `api/requirements.txt`
+  when `psycopg2`/`cryptography` fail to import or the sha256 marker
+  `.venv-dev/.garmin-worker-reqs.sha256` is stale
+  (`deploy/garmin-worker-setup.sh:37,132-160`), and installs/updates the two
+  managed cron lines (removes prior lines containing `garmin.patient_job` or
+  the managed comment, preserves every other crontab entry;
+  `deploy/garmin-worker-setup.sh:41-50,178-189`). A setup failure fails the
+  job before the image deploy; a checkout-sync failure warns, skips setup and
+  still deploys the prebuilt image (`ci.yml:276-286`).
+  **Manual invocation (one-off / onboarding):**
+  `./deploy/garmin-worker-setup.sh [--dry-run]` (`--help` lists flags;
+  `deploy/garmin-worker-setup.sh:10-21`). Logs go to the repo-local
+  `logs/garmin-worker.log` (`logs/` is gitignored, `.gitignore:62-63`; the
+  deploy user cannot write `/var/log`). The installed block (managed comment +
+  two lines) is the every-minute queued worker (`flock -n /tmp/garmin-job.lock`
+  prevents overlapping runs) and the nightly `--all` sweep at 07:17 (`--all`
+  selects every active row, queued included,
+  `garmin/patient_job.py:155-166`), both dated `Asia/Kuala_Lumpur` = Garmin
+  sleep calendar date, ROOT expanded to `/opt/SleepMonitor`:
 
   ```cron
-  * * * * * cd /opt/SleepMonitor && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --queued --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> /var/log/sleepmonitor-garmin.log 2>&1
-  17 7 * * * cd /opt/SleepMonitor && .venv-dev/bin/python -m garmin.patient_job --all --date "$(date +\%F)"
+  # SleepMonitor Garmin worker — managed by deploy/garmin-worker-setup.sh
+  * * * * * cd /opt/SleepMonitor && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --queued --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1
+  17 7 * * * cd /opt/SleepMonitor && .venv-dev/bin/python -m garmin.patient_job --all --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1
   ```
 
   Dry-run one night first (writes fixture/CSV, skips device/publish/status;
@@ -555,7 +576,9 @@ single-stream (§8).
 - **Garmin is batch nightly, not live.** Per-patient keys are stored encrypted
   and pulled by a host-cron job after the night; nothing streams live from
   Garmin and `garmin/` is not in the public Docker image. The job needs the
-  host venv (psycopg2 + cryptography) and a server-local repo checkout.
+  host venv (psycopg2 + cryptography) and a server-local repo checkout —
+  installed/refreshed by `deploy/garmin-worker-setup.sh` (auto-run by
+  `deploy-staging`), logging to repo-local `logs/garmin-worker.log` (§6.2).
 - **Alert dedupe is patient-scoped but still second-resolution.** The
   live/persisted merge keys on
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),

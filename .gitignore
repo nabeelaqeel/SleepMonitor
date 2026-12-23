@@ -59,6 +59,9 @@ app/eas.json
 # personal working notes — author-local, not for the repo
 notes/
 
+# Garmin worker log directory (deploy/garmin-worker-setup.sh cron redirects)
+logs/
+
 # Python virtualenvs (never track these — .venv/ was committed by accident once)
 .venv/
 .venv-dev/
