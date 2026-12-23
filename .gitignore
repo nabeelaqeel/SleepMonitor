@@ -95,3 +95,12 @@ graphify-out/
 
 # Graphify ignore rules (local)
 .graphifyignore
+
+# Raw Garmin API/export responses — personal health data, never committed
+# (the normalised fixture under data/garmin/ is handled separately).
+data/garmin/raw/
+
+# Real Garmin nights stay local; only the hand-written sample is tracked.
+data/garmin/*.json
+data/garmin/*.csv
+!data/garmin/sample_night.json
