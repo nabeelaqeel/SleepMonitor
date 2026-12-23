@@ -33,6 +33,25 @@ const OFFLINE_TIER = { bg: '#13131f', border: '#2a2a4a', text: '#9ca3af',
 
 const RECORD_COLOR = '#9ca3af';   // neutral grey for non-live (record) values
 
+const EMPTY_SESSION_STATS = {
+  critical:   0,
+  important:  0,
+  normal:     0,
+  background: 0,
+  total:      0,
+};
+
+const EMPTY_CURRENT_DATA = {
+  tier:        'Normal',
+  spo2:        0,
+  heartRate:   0,
+  hrv:         0,
+  motion:      0,
+  timestamp:   '--:-- --',
+  lastUpdated: 'Waiting...',
+  reason:      '',
+};
+
 function deriveTier(spo2) {
   if (spo2 < 90) return 'Critical';
   if (spo2 < 95) return 'Important';
@@ -70,7 +89,7 @@ function MedicalHistoryItem({ record }) {
 
 export default function PatientDetailScreen({ route }) {
   const { patient } = route.params;
-  const { deviceSnapshots, sessionStats, currentData, sleepTimeline, aiRecommendations } = useSleep();
+  const { deviceSnapshots, patientStates, aiRecommendations } = useSleep();
   const [busyKey, setBusyKey] = useState(null); // '<report>-<share|save>' | null
   const [exportPickerOpen, setExportPickerOpen] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
@@ -81,10 +100,20 @@ export default function PatientDetailScreen({ route }) {
   const snapshot = pickLiveDevice(patient, deviceSnapshots, now);
   const isLive   = !!snapshot;
 
+  // Live state is scoped to this patient's streaming device — never the global
+  // single-stream values, which another concurrent publisher would overwrite.
+  const liveState = isLive
+    ? (snapshot.patientId && patientStates[snapshot.patientId])
+      || (snapshot.deviceId && patientStates[snapshot.deviceId])
+      || null
+    : null;
+
   // Roster rows can carry null readings — '--' beats "undefined%" on the cards.
   const spo2 = isLive && snapshot.spo2 != null ? Math.round(snapshot.spo2) : patient.lastSpo2;
   const hr   = isLive && snapshot.heartRate != null ? Math.round(snapshot.heartRate) : patient.lastHr;
-  const criticalCount = isLive ? sessionStats.critical : patient.criticalEvents;
+  const criticalCount = isLive
+    ? (liveState?.sessionStats?.critical ?? 0)
+    : patient.criticalEvents;
 
   // Live: payload tier when valid, else derived from live SpO2. Not live: no severity is measured → offline banner.
   const tierKey  = isLive && TIER_CONFIG[snapshot.tier] ? snapshot.tier : deriveTier(spo2);
@@ -107,8 +136,12 @@ export default function PatientDetailScreen({ route }) {
   // they streamed during this app run, so the row stays disabled otherwise.
   const canExport = !!snapshot;
 
-  // Nightly pattern report needs a sleep/recommendation band for THIS patient (stored per patientId).
-  const recommendation = patient.patientId ? aiRecommendations[patient.patientId] : null;
+  // Nightly pattern band is stored per payload patientId (the account UUID,
+  // which roster rows carry as `id`; `patientId` is kept as a mock fallback).
+  const recommendation = aiRecommendations[patient.id]
+    || (patient.patientId ? aiRecommendations[patient.patientId] : null)
+    || (snapshot?.patientId ? aiRecommendations[snapshot.patientId] : null)
+    || null;
   const patternAvailable = !!recommendation?.band;
 
   function runExport(key, task) {
@@ -147,9 +180,9 @@ export default function PatientDetailScreen({ route }) {
   };
 
   const sessionArgs = {
-    sessionStats,
-    currentData,
-    sleepTimeline,
+    sessionStats: liveState?.sessionStats || EMPTY_SESSION_STATS,
+    currentData: liveState?.currentData || EMPTY_CURRENT_DATA,
+    sleepTimeline: liveState?.sleepTimeline || [],
     patientName: patient.name,
     patientId: patient.patientId,
   };

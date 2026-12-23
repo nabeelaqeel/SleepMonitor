@@ -6,15 +6,15 @@ import EventLog from '../../components/EventLog';
 import { useSleep, PATIENT_LIVE_WINDOW_MS } from '../../context/SleepContext';
 import { useNow } from '../../hooks/useNow';
 import { useRoster } from './rosterLive';
-import { mergeAlerts } from './alertHistory';
+import { mergeAlerts, eventPatientLabel } from './alertHistory';
 import { fetchAlertHistory } from '../../auth/apiAuth';
 import { alertSubtitleCounts } from '../../config/displayText';
 
 // The doctor's alert inbox: persisted history (GET /alerts) merged with the
-// live eventLog, captioned with the currently-streaming patient — the roster
-// names them via the deviceId their watch publishes under.
+// live eventLog, labelled per patient — the row's patientId/deviceId joins
+// back to the roster, and per-stream counts come from each patient's state.
 export default function DoctorAlertsScreen() {
-  const { eventLog, sessionStats, deviceSnapshots } = useSleep();
+  const { eventLog, patientStates } = useSleep();
   const now = useNow();
   const roster = useRoster();
 
@@ -30,27 +30,29 @@ export default function DoctorAlertsScreen() {
     return () => { cancelled = true; };
   }, []));
 
-  // Freshest streaming device; fall back to the most recently seen one so the
-  // caption still names the session after it ends.
-  const deviceIds = Object.keys(deviceSnapshots);
-  const liveDeviceId = deviceIds.find(id => (now - deviceSnapshots[id].lastSeen) < PATIENT_LIVE_WINDOW_MS) || null;
-  const lastDeviceId = deviceIds.length
-    ? deviceIds.reduce((a, b) => (deviceSnapshots[a].lastSeen >= deviceSnapshots[b].lastSeen ? a : b))
-    : null;
-  const sessionId = liveDeviceId || lastDeviceId;
+  const streams = Object.values(patientStates).map(st => {
+    const rosterPatient = (st.patientId && roster.find(p => p.id === st.patientId))
+      || (st.deviceId && roster.find(p => (p.devices || []).some(d => d.device_id === st.deviceId)))
+      || null;
+    return {
+      key:       st.patientId || st.deviceId || 'unattributed',
+      label:     rosterPatient ? rosterPatient.name : (st.deviceId || 'Unbound device'),
+      deviceId:  st.deviceId || null,
+      live:      (now - st.lastSeen) < PATIENT_LIVE_WINDOW_MS,
+      lastSeen:  st.lastSeen,
+      critical:  st.sessionStats?.critical || 0,
+      important: st.sessionStats?.important || 0,
+    };
+  });
 
-  // Roster names the streamer; an unbound device still gets an honest caption
-  // (fetch failures degrade to the unbound label — alerts never lose their rows).
-  const rosterPatient = sessionId
-    ? roster.find(p => p.devices.some(d => d.device_id === sessionId)) || null
-    : null;
-  const streamerLabel = rosterPatient ? rosterPatient.name : 'Unbound device';
-
-  const caption = sessionId
-    ? liveDeviceId
-      ? `Live session — ${streamerLabel} · ${sessionId}`
-      : `Session ended — ${streamerLabel} · ${sessionId}`
-    : null;
+  const liveStreams = streams
+    .filter(s => s.live)
+    .sort((a, b) => b.lastSeen - a.lastSeen);
+  const visibleStreams = liveStreams.length
+    ? liveStreams
+    : (streams.length
+        ? [streams.reduce((a, b) => (b.lastSeen >= a.lastSeen ? b : a))]
+        : []);
 
   const events = mergeAlerts(eventLog, history, roster);
 
@@ -58,19 +60,23 @@ export default function DoctorAlertsScreen() {
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
         <Text style={styles.title}>Alerts</Text>
-        <Text style={styles.subtitle}>
-          {alertSubtitleCounts(sessionStats.critical, sessionStats.important)}
-        </Text>
-        {caption && (
-          <View style={styles.sessionRow}>
-            <View style={[styles.sessionDot, { backgroundColor: liveDeviceId ? '#22c55e' : '#6b7280' }]} />
-            <Text style={styles.sessionText}>{caption}</Text>
+        {visibleStreams.length > 0 ? visibleStreams.map(s => (
+          <View key={s.key} style={styles.sessionRow}>
+            <View style={[styles.sessionDot, { backgroundColor: s.live ? '#22c55e' : '#6b7280' }]} />
+            <Text style={styles.sessionText}>
+              {`${s.live ? 'Live session' : 'Session ended'} — ${s.label}`
+                + `${s.deviceId ? ` · ${s.deviceId}` : ''}`
+                + ` · ${alertSubtitleCounts(s.critical, s.important)}`}
+            </Text>
           </View>
+        )) : (
+          <Text style={styles.subtitle}>{alertSubtitleCounts(0, 0)}</Text>
         )}
       </View>
 
       <EventLog
         events={events}
+        patientLabel={event => eventPatientLabel(event, roster)}
         emptyMessage="No alerts recorded yet — Critical/Important events appear here."
       />
     </SafeAreaView>
@@ -84,5 +90,5 @@ const styles = StyleSheet.create({
   subtitle:    { fontSize: 13, color: '#555' },
   sessionRow:  { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 6 },
   sessionDot:  { width: 7, height: 7, borderRadius: 4 },
-  sessionText: { fontSize: 12, color: '#888' },
+  sessionText: { fontSize: 12, color: '#888', flex: 1 },
 });

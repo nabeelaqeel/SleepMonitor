@@ -28,9 +28,13 @@ function formatDelivery(delivery) {
 }
 
 export default function NetworkScreen() {
-  const { networkStats, sessionStats, latencyStats } = useSleep();
+  const { networkStats, networkStatsBySession, patientStates, latencyStats } = useSleep();
 
-  const totalMessages = sessionStats.total || 0;
+  const totalMessages = Object.values(patientStates)
+    .reduce((sum, st) => sum + (st.sessionStats?.total || 0), 0);
+
+  const sessions = Object.values(networkStatsBySession)
+    .sort((a, b) => b.lastSeen - a.lastSeen);
 
   // `name`/`tierKey` are real system identifiers — the card shows the centralized display topic instead.
   const topics = [
@@ -125,6 +129,30 @@ export default function NetworkScreen() {
           />
         ))}
 
+        {/* Per-stream delivery breakdown (dual-stream demo: one row per session) */}
+        {sessions.length > 0 && (
+          <>
+            <Text style={styles.sectionLabel}>Per-stream delivery</Text>
+            {sessions.map(s => (
+              <View key={s.sessionKey} style={styles.streamCard}>
+                <Text style={styles.streamTitle}>
+                  {s.deviceId || s.patientId || 'Unattributed stream'}
+                </Text>
+                <Text style={styles.streamMeta} numberOfLines={2}>
+                  {[s.patientId, s.sessionId].filter(Boolean).join(' · ') || s.sessionKey}
+                </Text>
+                <View style={styles.streamTiers}>
+                  {topics.map(t => (
+                    <Text key={t.tierKey} style={styles.streamTier}>
+                      {topicDisplayLabel(t.name)}: {formatDelivery(s[t.tierKey]?.delivery)} ({s[t.tierKey]?.count ?? 0})
+                    </Text>
+                  ))}
+                </View>
+              </View>
+            ))}
+          </>
+        )}
+
         {/* QoS comparison table */}
         <Text style={styles.sectionLabel}>QoS level comparison</Text>
         <View style={styles.compareCard}>
@@ -174,8 +202,9 @@ export default function NetworkScreen() {
         </View>
 
         <Text style={styles.disclaimer}>
-          Latency is an app-side estimate (RTT/2). Authoritative figures come
-          from the single-clock benchmark.
+          Latency is an app-side estimate (RTT/2); delivery is an app-side
+          demo diagnostic. Authoritative figures come from the single-clock
+          benchmark.
         </Text>
 
       </ScrollView>
@@ -296,6 +325,16 @@ const styles = StyleSheet.create({
     padding: 14, marginBottom: 10,
     borderLeftWidth: 2.5, borderWidth: 0.5, borderColor: '#1e1e30',
   },
+
+  streamCard:      {
+    backgroundColor: '#13131f', borderRadius: 12,
+    padding: 14, marginBottom: 10,
+    borderWidth: 0.5, borderColor: '#1e1e30',
+  },
+  streamTitle:     { fontSize: 13, color: '#e5e5e5', fontFamily: 'monospace', fontWeight: '600' },
+  streamMeta:      { fontSize: 10, color: '#666', fontFamily: 'monospace', marginTop: 2, marginBottom: 8 },
+  streamTiers:     { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  streamTier:      { fontSize: 11, color: '#9ca3af', minWidth: '45%' },
   topicTop:        {
     flexDirection: 'row', justifyContent: 'space-between',
     alignItems: 'center', marginBottom: 12,

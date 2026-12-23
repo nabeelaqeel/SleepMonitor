@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
 import { connectMQTT, disconnectMQTT, publish } from '../services/mqttService';
 
 const SleepContext = createContext(null);
@@ -14,11 +14,33 @@ const PING_TIMEOUT_MS   = 5000;   // drop a ping that never returns (memory guar
 const SAMPLE_TTL_MS     = 15000;  // forget completed samples older than this → "—"
 const MAX_SAMPLES       = 21;     // hard cap per QoS window
 const QoS_CYCLE         = [2, 1, 0];
+const TIER_KEYS         = ['critical', 'important', 'normal', 'background'];
 
 // A patient counts as "live" while messages bearing its patientId keep arriving; after this the roster shows "last seen".
 export const PATIENT_LIVE_WINDOW_MS = 10000;
 
 const INSTANCE_ID = Math.random().toString(36).slice(2, 8);
+
+const INITIAL_CURRENT_DATA = {
+  tier:        'Normal',
+  spo2:        97,
+  heartRate:   56,
+  hrv:         35,
+  motion:      0,
+  timestamp:   '--:-- --',
+  lastUpdated: 'Waiting...',
+  reason:      '',
+};
+
+const INITIAL_SESSION_STATS = {
+  critical:   0,
+  important:  0,
+  normal:     0,
+  background: 0,
+  total:      0,
+};
+
+const INITIAL_SPO2_HISTORY = Array(10).fill(97);
 
 // Event-log ids derive from the ingest timestamp, which can collide in a burst
 // (QoS 1/2 redelivery after reconnect, fast replay) — duplicate React keys.
@@ -37,42 +59,37 @@ const AWAITING_AI_RECOMMENDATION = {
   disclaimer: 'Awaiting nightly analysis.',
 };
 
+function tierDelivery(acc) {
+  const out = {};
+  for (const tier of TIER_KEYS) {
+    const count = acc.count[tier] || 0;
+    const expected = acc.denom[tier] || 0;
+    out[tier] = {
+      count,
+      expected,
+      delivery: expected > 0
+        ? Math.min(100, Math.round((count / expected) * 100))
+        : null,
+    };
+  }
+  return out;
+}
+
+const pickTier = t => ({
+  count: t?.count || 0,
+  delivery: t?.delivery ?? null,
+});
+
 export function SleepProvider({ children, patientId = null }) {
 
-  const [currentData, setCurrentData] = useState({
-    tier:        'Normal',
-    spo2:        97,
-    heartRate:   56,
-    hrv:         35,
-    motion:      0,
-    timestamp:   '--:-- --',
-    lastUpdated: 'Waiting...',
-    reason:      '',
-  });
+  // Per-patient/stream view state: currentData, sessionStats, sleepTimeline,
+  // spo2History, eventLog. Keyed by payload patientId (deviceId fallback).
+  const [patientStates, setPatientStates] = useState({});
 
-  const [sessionStats, setSessionStats] = useState({
-    critical:   0,
-    important:  0,
-    normal:     0,
-    background: 0,
-    total:      0,
-  });
+  // Per-session delivery accumulators (QoS 0/1/2 topics + background).
+  const [networkStatsBySession, setNetworkStatsBySession] = useState({});
 
-  const [spo2History, setSpo2History] = useState(
-    Array(10).fill(97)
-  );
-
-  const [eventLog, setEventLog] = useState([]);
-
-  const [sleepTimeline, setSleepTimeline] = useState([]);
-
-  const [networkStats, setNetworkStats] = useState({
-    connected:   false,
-    critical:    { count: 0, delivery: null },
-    important:   { count: 0, delivery: null },
-    normal:      { count: 0, delivery: null },
-    background:  { count: 0, delivery: null },
-  });
+  const [brokerConnected, setBrokerConnected] = useState(false);
 
   // Estimated latency (RTT/2) per QoS level, as { ms, samples }.
   const [latencyStats, setLatencyStats] = useState({
@@ -103,12 +120,10 @@ export function SleepProvider({ children, patientId = null }) {
   // reads the current account through a ref instead of the stale closure.
   const patientIdRef = useRef(patientId);
   patientIdRef.current = patientId;
-  const deliveryRef = useRef({
-    sessionId: null,
-    base:  {},   // tierKey → stats[tier] at (or just before) first sight
-    seqs:  {},   // tierKey → Set of seq (dedup)
-    count: {},   // tierKey → distinct received since base
-  });
+
+  // sessionKey → accumulator. seq is per-session, so accumulators must never
+  // share state across concurrent publishers.
+  const deliveryRef = useRef(new Map());
 
   const recomputeLatency = () => {
     const next = {};
@@ -120,34 +135,73 @@ export function SleepProvider({ children, patientId = null }) {
   };
 
   // Delivery is the delta since this app joined the session (pre-join publishes
-  // excluded), so a late joiner starts near 100%. Resets on sessionId change.
-  const recordDelivery = (data) => {
+  // excluded), so a late joiner starts near 100%. Each session keeps its own
+  // baseline/seq/count; a second publisher's session must not reset it.
+  const recordDelivery = (data, now) => {
     const key = (data.tier || 'Normal').toLowerCase();
-    const acc = deliveryRef.current;
     const sid = data.sessionId;
+    const mapKey = (sid !== undefined && sid !== null)
+      ? `session:${sid}`
+      : `stream:${data.patientId || data.deviceId || 'unknown'}`;
 
-    // Reset the window only when we can actually identify a new session.
-    if (sid !== undefined && sid !== null && acc.sessionId !== sid) {
-      acc.sessionId = sid;
-      acc.base  = {};
-      acc.seqs  = {};
-      acc.count = {};
-      if (patientIdRef.current) {
-        setAiRecommendations(prev => ({
-          ...prev,
-          [patientIdRef.current]: AWAITING_AI_RECOMMENDATION,
-        }));
+    let acc = deliveryRef.current.get(mapKey);
+    const isNewSession = !acc;
+    const pruned = [];
+    if (!acc) {
+      // A new session for the same patient/device supersedes its predecessor;
+      // keep per-stream breakdown free of stale session accumulators.
+      if (sid !== undefined && sid !== null) {
+        for (const [k, a] of deliveryRef.current) {
+          const samePatient = data.patientId && a.patientId === data.patientId;
+          const sameDevice  = data.deviceId && a.deviceId === data.deviceId;
+          if (a.sessionId !== sid && (samePatient || sameDevice)) pruned.push(k);
+        }
+        for (const k of pruned) deliveryRef.current.delete(k);
       }
+      acc = {
+        sessionId: sid ?? null,
+        patientId: null,
+        deviceId: null,
+        base:  {},   // tierKey → stats[tier] at (or just before) first sight
+        seqs:  {},   // tierKey → Set of seq (dedup)
+        count: {},   // tierKey → distinct received since base
+        denom: {},   // tierKey → published delta since base
+      };
+      deliveryRef.current.set(mapKey, acc);
     }
+    if (data.patientId) acc.patientId = data.patientId;
+    if (data.deviceId) acc.deviceId = data.deviceId;
+
+    // Only the logged-in patient's own new session may flash "awaiting AI".
+    if (isNewSession && sid !== undefined && sid !== null
+        && patientIdRef.current && data.patientId === patientIdRef.current) {
+      setAiRecommendations(prev => ({
+        ...prev,
+        [patientIdRef.current]: AWAITING_AI_RECOMMENDATION,
+      }));
+    }
+
     if (acc.base[key] === undefined) {
       const published = data.stats && data.stats[key];
       // Baseline only once a payload carries the counter — a wrong denominator would understate delivery.
       if (typeof published !== 'number') {
-        return { key, count: acc.count[key] || 0, delivery: null };
+        const tiers = tierDelivery(acc);
+        return {
+          pruned,
+          entry: {
+            sessionKey: mapKey,
+            sessionId: acc.sessionId,
+            patientId: acc.patientId,
+            deviceId: acc.deviceId,
+            lastSeen: now,
+            ...tiers,
+          },
+        };
       }
       acc.base[key]  = published - 1;
       acc.seqs[key]  = new Set();
       acc.count[key] = 0;
+      acc.denom[key] = 0;
     }
 
     const seen = acc.seqs[key];
@@ -158,14 +212,21 @@ export function SleepProvider({ children, patientId = null }) {
     }
 
     const published = data.stats && data.stats[key];
-    let delivery = null;
     if (typeof published === 'number') {
-      const denom = published - acc.base[key];
-      delivery = denom > 0
-        ? Math.min(100, Math.round((acc.count[key] / denom) * 100))
-        : null;
+      acc.denom[key] = Math.max(0, published - acc.base[key]);
     }
-    return { key, count: acc.count[key], delivery };
+    const tiers = tierDelivery(acc);
+    return {
+      pruned,
+      entry: {
+        sessionKey: mapKey,
+        sessionId: acc.sessionId,
+        patientId: acc.patientId,
+        deviceId: acc.deviceId,
+        lastSeen: now,
+        ...tiers,
+      },
+    };
   };
 
   const handleMessage = (topic, data) => {
@@ -206,73 +267,92 @@ export function SleepProvider({ children, patientId = null }) {
     const account = patientIdRef.current;
     const isOwnPatient = !account || data.patientId === account;
 
-    if (!isStatsOnly && isOwnPatient) {
-      setCurrentData({
-        tier:        data.tier,
-        spo2:        data.spo2,
-        heartRate:   data.heartRate,
-        hrv:         data.hrv,
-        motion:      data.motion || 0,
-        timestamp:   data.timestamp,
-        lastUpdated: 'Just now',
-        reason:      data.reason || '',
-      });
-
-      setSpo2History(prev => {
-        const updated = [...prev, data.spo2];
-        return updated.slice(-10);
-      });
-
-      setSleepTimeline(prev => {
-        const entry = {
-          ts:        now,
-          time:      data.timestamp,
-          spo2:      data.spo2,
-          heartRate: data.heartRate,
-          hrv:       data.hrv,
-          motion:    data.motion || 0,
-          tier:      data.tier,
+    if (isOwnPatient) {
+      const stateKey = data.patientId || data.deviceId || 'unattributed';
+      setPatientStates(prev => {
+        const prior = prev[stateKey] || {};
+        const next = {
+          ...prior,
+          patientId: data.patientId ?? prior.patientId ?? null,
+          deviceId:  data.deviceId ?? prior.deviceId ?? null,
+          sessionId: data.sessionId ?? prior.sessionId ?? null,
+          lastSeen:  now,
         };
-        return [...prev, entry].slice(-120);
-      });
 
-      if (data.tier === 'Critical' || data.tier === 'Important') {
-        setEventLog(prev => {
-          const newEvent = {
-            id:        `${now}-${++eventIdCounter}`,
-            tier:      data.tier,
-            time:      data.timestamp,
-            spo2:      data.spo2,
-            hr:        data.heartRate,
-            duration:  '—',
-            topic:     data.topic,
-            reason:    data.reason || '',
-            // Publish epoch-ms: the payload timestamp is minute-precision, so
-            // the doctor's Alerts tab needs this to dedupe the row against its
-            // persisted GET /alerts copy.
-            tsMs:      data.publishedAt,
+        if (!isStatsOnly) {
+          next.currentData = {
+            tier:        data.tier,
+            spo2:        data.spo2,
+            heartRate:   data.heartRate,
+            hrv:         data.hrv,
+            motion:      data.motion || 0,
+            timestamp:   data.timestamp,
+            lastUpdated: 'Just now',
+            reason:      data.reason || '',
           };
-          return [newEvent, ...prev].slice(0, 50);
-        });
-      }
-    }
 
-    if (data.stats && isOwnPatient) {
-      setSessionStats({
-        critical:   data.stats.critical,
-        important:  data.stats.important,
-        normal:     data.stats.normal,
-        background: data.stats.background,
-        total:      data.stats.total,
+          next.spo2History = [
+            ...(prior.spo2History || INITIAL_SPO2_HISTORY),
+            data.spo2,
+          ].slice(-10);
+
+          next.sleepTimeline = [
+            ...(prior.sleepTimeline || []),
+            {
+              ts:        now,
+              time:      data.timestamp,
+              spo2:      data.spo2,
+              heartRate: data.heartRate,
+              hrv:       data.hrv,
+              motion:    data.motion || 0,
+              tier:      data.tier,
+            },
+          ].slice(-120);
+
+          if (data.tier === 'Critical' || data.tier === 'Important') {
+            const order = ++eventIdCounter;
+            next.eventLog = [{
+              id:        `${now}-${order}`,
+              order,
+              tier:      data.tier,
+              time:      data.timestamp,
+              spo2:      data.spo2,
+              hr:        data.heartRate,
+              duration:  '—',
+              topic:     data.topic,
+              reason:    data.reason || '',
+              patientId: data.patientId || null,
+              deviceId:  data.deviceId || null,
+              sessionId: data.sessionId || null,
+              // Publish epoch-ms: the payload timestamp is minute-precision, so
+              // the doctor's Alerts tab needs this to dedupe the row against its
+              // persisted GET /alerts copy.
+              tsMs:      data.publishedAt,
+            }, ...(prior.eventLog || [])].slice(0, 50);
+          }
+        }
+
+        if (data.stats) {
+          next.sessionStats = {
+            critical:   data.stats.critical,
+            important:  data.stats.important,
+            normal:     data.stats.normal,
+            background: data.stats.background,
+            total:      data.stats.total,
+          };
+        }
+
+        return { ...prev, [stateKey]: next };
+      });
+
+      const { entry, pruned } = recordDelivery(data, now);
+      setNetworkStatsBySession(prev => {
+        const next = { ...prev };
+        for (const k of pruned) delete next[k];
+        next[entry.sessionKey] = entry;
+        return next;
       });
     }
-
-    const { key, count, delivery } = recordDelivery(data);
-    setNetworkStats(prev => ({
-      ...prev,
-      connected: true,
-      [key]: { count, delivery },
-    }));
 
     // Per-patient snapshot for the doctor roster: stats-only background messages
     // refresh lastSeen only; readings (with seq) update the vitals overlay too.
@@ -304,18 +384,21 @@ export function SleepProvider({ children, patientId = null }) {
         const prior = prev[data.deviceId] || {};
         return {
           ...prev,
-          [data.deviceId]: isStatsOnly
-            ? { ...prior, lastSeen: now }
-            : {
-                ...prior,
-                lastSeen:  now,
-                tier:      data.tier,
-                spo2:      data.spo2,
-                heartRate: data.heartRate,
-                hrv:       data.hrv,
-                topic:     data.topic,
-                timestamp: data.timestamp,
-              },
+          [data.deviceId]: {
+            ...prior,
+            ...(isStatsOnly ? {} : {
+              tier:      data.tier,
+              spo2:      data.spo2,
+              heartRate: data.heartRate,
+              hrv:       data.hrv,
+              topic:     data.topic,
+              timestamp: data.timestamp,
+            }),
+            patientId: data.patientId ?? prior.patientId ?? null,
+            deviceId:  data.deviceId,
+            sessionId: data.sessionId ?? prior.sessionId ?? null,
+            lastSeen:  now,
+          },
         };
       });
     }
@@ -323,7 +406,7 @@ export function SleepProvider({ children, patientId = null }) {
 
   useEffect(() => {
     connectMQTT(handleMessage, (isConn) => {
-      setNetworkStats(prev => ({ ...prev, connected: isConn }));
+      setBrokerConnected(isConn);
     });
 
     let pingSeq = 0;
@@ -361,6 +444,80 @@ export function SleepProvider({ children, patientId = null }) {
     };
   }, []);
 
+  const account = patientId || null;
+
+  const networkStats = useMemo(() => {
+    const base = {
+      connected:  brokerConnected,
+      critical:   { count: 0, delivery: null },
+      important:  { count: 0, delivery: null },
+      normal:     { count: 0, delivery: null },
+      background: { count: 0, delivery: null },
+    };
+    const entries = Object.values(networkStatsBySession);
+    if (entries.length === 0) return base;
+
+    if (account) {
+      const latest = entries.reduce((a, b) => (b.lastSeen >= a.lastSeen ? b : a));
+      return {
+        ...base,
+        critical:   pickTier(latest.critical),
+        important:  pickTier(latest.important),
+        normal:     pickTier(latest.normal),
+        background: pickTier(latest.background),
+      };
+    }
+
+    // Concurrent streams: aggregate each device's freshest session so a
+    // publisher restart does not accumulate its superseded session's counts.
+    const latestByStream = new Map();
+    for (const entry of entries) {
+      const streamKey = entry.deviceId || entry.patientId || entry.sessionKey;
+      const prior = latestByStream.get(streamKey);
+      if (!prior || entry.lastSeen >= prior.lastSeen) latestByStream.set(streamKey, entry);
+    }
+
+    for (const tier of TIER_KEYS) {
+      let count = 0;
+      let expected = 0;
+      for (const entry of latestByStream.values()) {
+        const t = entry[tier];
+        if (!t) continue;
+        count += t.count || 0;
+        expected += t.expected || 0;
+      }
+      base[tier] = {
+        count,
+        delivery: expected > 0
+          ? Math.min(100, Math.round((count / expected) * 100))
+          : null,
+      };
+    }
+    return base;
+  }, [networkStatsBySession, brokerConnected, account]);
+
+  const viewState = account
+    ? (patientStates[account] || null)
+    : Object.values(patientStates).reduce(
+        (best, st) => (!best || st.lastSeen >= best.lastSeen ? st : best),
+        null
+      );
+
+  const currentData  = viewState?.currentData  || INITIAL_CURRENT_DATA;
+  const sessionStats = viewState?.sessionStats || INITIAL_SESSION_STATS;
+  const spo2History  = viewState?.spo2History  || INITIAL_SPO2_HISTORY;
+  const sleepTimeline = viewState?.sleepTimeline || [];
+
+  const eventLog = useMemo(() => {
+    if (account) return patientStates[account]?.eventLog || [];
+    const all = [];
+    for (const st of Object.values(patientStates)) {
+      if (st.eventLog) all.push(...st.eventLog);
+    }
+    all.sort((a, b) => (b.order || 0) - (a.order || 0));
+    return all.slice(0, 50);
+  }, [patientStates, account]);
+
   return (
     <SleepContext.Provider value={{
       currentData,
@@ -368,8 +525,10 @@ export function SleepProvider({ children, patientId = null }) {
       spo2History,
       eventLog,
       networkStats,
+      networkStatsBySession,
       latencyStats,
       sleepTimeline,
+      patientStates,
       patientSnapshots,
       deviceSnapshots,
       // Raw per-patient map — doctor screens pick their patient's entry here

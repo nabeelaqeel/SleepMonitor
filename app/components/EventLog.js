@@ -17,7 +17,8 @@ const FILTERS = ['All', 'Critical', 'Important'];
 
 // Shared event log — patient's and doctor's Alerts tabs. `emptyMessage` shows
 // when no events arrived; the "no match for filter" case is handled internally.
-// `patientLabel` is for multi-patient streams: cards then show a patient chip.
+// `patientLabel` (string or event => label) is for multi-patient streams:
+// cards then show a patient chip resolved per row.
 export default function EventLog({
   events,
   emptyMessage = 'Waiting for data from classifier...',
@@ -50,7 +51,12 @@ export default function EventLog({
         keyExtractor={item => item.id}
         contentContainerStyle={styles.list}
         showsVerticalScrollIndicator={false}
-        renderItem={({ item }) => <EventItem event={item} patientLabel={patientLabel} />}
+        renderItem={({ item }) => (
+          <EventItem
+            event={item}
+            patientLabel={typeof patientLabel === 'function' ? patientLabel(item) : patientLabel}
+          />
+        )}
         ListEmptyComponent={
           <View style={styles.emptyWrap}>
             <Text style={styles.empty}>
