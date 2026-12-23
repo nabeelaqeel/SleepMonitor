@@ -328,11 +328,19 @@ flip of the active `DATABASE_URL` line (`docker-compose.aws.yml:6-15,28-33`).
 
 1. Pull the branch, then run `./deploy/bootstrap.sh` — on an existing
    `.env.development` it appends `MQTT_AUTH_SECRET` + `GARMIN_KEY_ENC_KEY`
-   (`deploy/bootstrap.sh:78-107`), syncs `mosquitto/passwd` + `mosquitto/acl`
-   from the local TEST Postgres (`--no-reload`, `:285-324`), restarts a running
-   `sleep-broker` to pick up the synced files (`:344-355`), then runs
+   (`deploy/bootstrap.sh:78-107`), comments out legacy shared-broker override
+   lines (`MQTT_USER=sm` / `MQTT_PASSWORD=…`; the old `sm` user is gone from
+   the synced passwd, and an active override still wins over the derived
+   credentials, so services would fail to connect with `client is not
+   currently connected`; `deploy/bootstrap.sh:108-126`), syncs
+   `mosquitto/passwd` + `mosquitto/acl` from the local TEST Postgres
+   (`--no-reload`, `:304-340`), restarts a running `sleep-broker` to pick up
+   the synced files (`:363-371`), then runs
    `./deploy/deploy-update.sh --skip-pull` to recreate services and verify
-   (`:359-366`).
+   (`:373-386`).
+   If you edit `.env.development` by hand instead, comment/remove those override
+   lines, then re-run `./deploy/deploy-update.sh --image <tag>` or recreate the
+   services: `docker compose -f docker-compose.aws.yml --env-file .env.development up -d --force-recreate api ingest publisher echo`.
 2. If you sync later by hand, run `./deploy/sync-mqtt-auth.sh` and recreate the
    services (`up -d`) so they inherit the env keys; the broker reload/restart
    briefly disrupts live traffic.

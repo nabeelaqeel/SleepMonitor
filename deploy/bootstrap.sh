@@ -105,6 +105,25 @@ if [ -f .env.development ] && [ "$FORCE" != 1 ]; then
       ok "GARMIN_KEY_ENC_KEY generated in existing .env.development"
     fi
   fi
+  # Legacy shared-broker MQTT_USER/MQTT_PASSWORD lines would override the
+  # derived per-account credentials in compose containers and deploy-update.sh's
+  # broker probe — comment them out. Values are never printed.
+  legacy_mqtt=()
+  for key in MQTT_USER MQTT_PASSWORD; do
+    if grep -qE "^${key}=.+" .env.development; then
+      legacy_mqtt+=("$key")
+    fi
+  done
+  if [ "${#legacy_mqtt[@]}" -gt 0 ]; then
+    if [ "$DRY" = 1 ]; then
+      say "[dry-run] .env.development has legacy ${legacy_mqtt[*]} override(s) — would comment them out so derived per-account credentials are used"
+    else
+      for key in "${legacy_mqtt[@]}"; do
+        sed -i -E "s|^(${key}=.+)$|# [legacy shared-broker override disabled by bootstrap] \1|" .env.development
+      done
+      ok "legacy ${legacy_mqtt[*]} commented out in .env.development (values hidden — derived per-account credentials now used)"
+    fi
+  fi
   # --ai-demo on a kept env: append-only addition of the demo publisher's
   # MISSING keys (the same pair ships in the template for fresh bootstraps).
   # Idempotent — a second --ai-demo run appends nothing. Key-scoped on

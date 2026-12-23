@@ -93,14 +93,20 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
 
 1. Pull the branch, run `./deploy/bootstrap.sh` — on an existing
    `.env.development` it appends the generated `MQTT_AUTH_SECRET` +
-   `GARMIN_KEY_ENC_KEY` (`deploy/bootstrap.sh:78-107`) and, since
-   `mosquitto/acl` does not exist yet, syncs `mosquitto/passwd` + `mosquitto/acl`
-   from the local TEST Postgres (`deploy/bootstrap.sh:285-324`).
+   `GARMIN_KEY_ENC_KEY` (`deploy/bootstrap.sh:78-107`), comments out legacy
+   shared-broker override lines (`MQTT_USER=sm` / `MQTT_PASSWORD=…`; the old
+   `sm` user is gone from the synced passwd and an active override wins over
+   derived credentials, so services fail with `client is not currently
+   connected`; `deploy/bootstrap.sh:108-126`) and, since `mosquitto/acl` does
+   not exist yet, syncs `mosquitto/passwd` + `mosquitto/acl` from the local
+   TEST Postgres (`deploy/bootstrap.sh:304-340`).
 2. Deploy/recreate the services so the API, ingest, publisher and echo
    containers inherit the two new env keys — `bootstrap.sh` already restarts a
    running `sleep-broker` and runs `deploy-update.sh --skip-pull`
-   (`deploy/bootstrap.sh:344-366`); if the sync ran separately, `up -d` /
-   `deploy-update.sh` afterwards.
+   (`deploy/bootstrap.sh:363-386`); if the sync ran separately or you edited
+   `.env.development` by hand (comment/remove legacy `MQTT_USER`/`MQTT_PASSWORD`
+   overrides), re-run `./deploy/deploy-update.sh --image <tag>` or
+   `up -d --force-recreate api ingest publisher echo` afterwards.
 3. Confirm one login returns a non-null `mqtt` credential block; if not, the
    API container did not pick up `MQTT_AUTH_SECRET`.
 
