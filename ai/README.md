@@ -70,9 +70,13 @@ Manual runs can still target a single account with `--patient-id`. Drops of
 ~0.1 probability aside, the bands match the model's real behaviour for the
 staged night.
 
-> Demo-only caveat: the trained model artifact (`ai/models/rf_phase2.joblib`)
-> is baked into the image so the demo service can run it. Keep demo images
-> private (they are built on the server, never pushed).
+> Model artifact: the demo model (`ai/models/rf_phase2.joblib`, ~1.3 MB) is
+> tracked in the repository and baked into every CI-built image, so the
+> always-on `sleep-ai-demo` service runs on staging and production. The
+> `Dockerfile` fails the build unless the model and config load, and
+> `ai/tests/test_model_artifact.py` (run by CI) asserts the artifact is
+> present and loads. Other trained artifacts under `ai/models/` stay
+> gitignored.
 
 ## Non-diagnostic disclaimer
 
@@ -83,9 +87,11 @@ Research guidance band only. Not a diagnosis, not clinically validated, and not
 a substitute for medical review.
 ```
 
-The model artifacts and clinical config stay local. The model is trained from
-PAAWS, not SleepMonitor data, so the app treats the output as a research
-prototype and never as a clinical finding.
+The demo model artifact (`ai/models/rf_phase2.joblib`) and the clinical config
+(`ai/config/phase2.yaml`) are tracked in the repo; other trained artifacts under
+`ai/models/` stay gitignored. The model is trained from PAAWS, not SleepMonitor
+data, so the app treats the output as a research prototype and never as a
+clinical finding.
 
 ## Command used after nightly analysis
 

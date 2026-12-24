@@ -83,10 +83,11 @@ app/android
 # local APK saves from deploy/build-apk.sh — artifacts, never for the repo
 app/builds/
 
-# AI module artifacts (kept local, never committed)
-ai/models/rf_phase2.joblib
+# AI module artifacts: the demo model ships so CI-built images can run the AI
+# service; other trained artifacts stay local (never committed).
 ai/models/*.pkl
 ai/models/*.joblib
+!ai/models/rf_phase2.joblib
 
 # Claude Code agent config — local only
 .claude/

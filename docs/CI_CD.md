@@ -264,8 +264,8 @@ ssh <host> 'cd /opt/SleepMonitor && ./deploy/deploy-update.sh --branch v1.3'
 - Secrets stay server-local: `.env.development` (incl. `MQTT_AUTH_SECRET` +
   `GARMIN_KEY_ENC_KEY`) and the generated `mosquitto/passwd` + `mosquitto/acl`
   are per-server, gitignored, bootstrap/sync-generated. CI never sees, builds,
-  or ships them — no build args are passed; the image is code + demo CSV only
-  (ci.yml:22-26).
+  or ships them — no build args are passed; the image is code + demo CSV +
+  the tracked AI demo model only (ci.yml:22-26).
 - Broker untouched by CI: pinned `eclipse-mosquitto:2.1.2-alpine` with the
   locked `mosquitto/mosquitto.conf` (approved amendment: `acl_file` at
   `mosquitto/mosquitto.conf:25-26`) and server-local passwd/acl; not part of
