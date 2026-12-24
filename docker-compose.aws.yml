@@ -11,9 +11,9 @@
 #   DEMO (eval): AWS RDS created+deleted per session (DEPLOYMENT_NOTES §3);
 #               same compose, DATABASE_URL points at the RDS endpoint over TLS.
 #
-# Broker always starts; Postgres only with --profile local-db.
-# api/ingest/publisher/echo subscribe to MQTT — placed after broker so the
-# broker starts first; the broker restart policy covers late re-attempts.
+# Broker always starts with the AWS stack; Postgres only with --profile local-db.
+# api/ingest/publisher/echo/ai-demo connect to MQTT — placed after broker so
+# the broker starts first; the broker restart policy covers late re-attempts.
 
 # Broker LOCKED mode: per-account credentials + ACLs must exist BEFORE first start:
 #   ./deploy/sync-mqtt-auth.sh --no-reload
@@ -126,24 +126,16 @@ services:
     container_name: sleep-echo
     command: ["python", "publisher/echo.py"]
 
-  # ── AI recommendation DEMO service ──
-  # Demo mode is OFF by default: this service only starts when the compose
-  # command carries --profile ai-demo. It loops a synthetic night through the
-  # real trained model and publishes the band to
-  # patient/<patient_uuid>/recommendation every AI_DEMO_INTERVAL seconds
-  # (rotate cycles healthy → monitor → apnea).
+  # ── AI recommendation DEMO service (always on) ──
+  # Starts with the normal stack (no profile): loops a synthetic night through
+  # the real trained model and publishes the band to
+  # patient/<patient_uuid>/recommendation for every role='patient' account
+  # each AI_DEMO_INTERVAL seconds (rotate cycles healthy → monitor → apnea).
   #
-  # ON:   docker compose -f docker-compose.aws.yml --env-file .env.development \
-  #         --profile ai-demo up -d --build
-  #       (script form: ./deploy/deploy-update.sh --ai-demo — appends the
-  #       profile to the mode's profile and verifies sleep-ai-demo after)
-  # OFF:  same command without the flag, then up -d — compose removes only
-  #       this container.
-  #
-  # AI_DEMO_PATIENT_ID must equal the patientId of the app account you log
-  # into during the demo (the app keys recommendations by that field).
+  # DB credentials come from DATABASE_URL in .env.development (TEST postgres
+  # service or DEMO RDS). No depends_on postgres: absent in DEMO mode, and
+  # ai.demo retries DB failures by design.
   ai-demo:
-    profiles: [ai-demo]
     <<: *python-common
     container_name: sleep-ai-demo
     environment:
@@ -151,8 +143,7 @@ services:
       MQTT_PORT: "1883"
     command:
       ["python", "-m", "ai.demo", "--publish-loop", "--scenario", "rotate",
-       "--interval", "${AI_DEMO_INTERVAL:-60}", "--retain",
-       "--patient-id", "${AI_DEMO_PATIENT_ID:-demo-patient}"]
+       "--interval", "${AI_DEMO_INTERVAL:-60}", "--retain", "--all-patients"]
 
 volumes:
   mosquitto_data:

@@ -174,7 +174,7 @@ deploy/                     SERVER OPERATIONS
 mosquitto/                  broker config (locked) + generated passwd/acl (gitignored, server-local)
 postgres/init/01_schema.sql database schema (seq, published_at, password_hash, delivery columns, garmin_keys)
 docker-compose.yml          postgres only (host-venv dev)
-docker-compose.aws.yml      full server-side stack (broker + Postgres/TEST + api/ingest/publisher/echo + optional ai-demo)
+docker-compose.aws.yml      full server-side stack (broker + Postgres/TEST + api/ingest/publisher/echo + always-on ai-demo)
 Makefile                    common dev tasks
 
 benchmark/                  single-clock MQTT QoS benchmark (v2, measured)
@@ -214,7 +214,7 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | Single-clock benchmark | Complete (v2) | 75/75 main + 12/12 sensitivity runs; 0 hard-gate failures; 7 netem band warnings + 1 `$SYS` note; paho wake-up offset calibrated (AF_UNIX, gate PASS) |
 | Benchmark v1 (simulation + frozen stock-paho runs) | Removed | Code and results deleted from `main`; frozen at the `benchmark-v1-frozen` tag, history in `docs/BENCHMARK_V1_HISTORY.md` |
 | Repository hygiene | Clean | `.venv/` untracked, 1060 → ~40 tracked files, app moved to `app/`, datasets to `data/` (with the generator); benchmark reduced to the canonical v2 study |
-| Docker / compose | Working | `docker-compose.aws.yml` runs the full server-side stack (broker, optional `--profile local-db` Postgres, api/ingest/publisher/echo, optional `--profile ai-demo`); `docker-compose.yml` runs Postgres only for the host-venv flow; deploy scripts in `deploy/` (`docs/CI_CD.md`) |
+| Docker / compose | Working | `docker-compose.aws.yml` runs the full server-side stack (broker, optional `--profile local-db` Postgres, api/ingest/publisher/echo, and the always-on `ai-demo` service — no profile — publishing a retained synthetic band to every `role='patient'` account each `AI_DEMO_INTERVAL` seconds); `docker-compose.yml` runs Postgres only for the host-venv flow; deploy scripts in `deploy/` (`docs/CI_CD.md`) |
 | CI/CD pipeline | Working | `.github/workflows/ci.yml` + `docs/CI_CD.md`: checks/test/build-push, staging auto-deploy (syncs `/opt/SleepMonitor` + runs `deploy/garmin-worker-setup.sh` before `deploy-update.sh --image`), prod tag-gated deploy; image = code + demo CSV only (secrets stay server-local) |
 | Latency metrics | Measured (two levels) | App shows the live `RTT/2` estimate; authoritative one-way numbers come from the single-clock benchmark v2 |
 

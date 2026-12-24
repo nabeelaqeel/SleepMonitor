@@ -20,8 +20,8 @@
 #   ./deploy/bootstrap.sh --force              # regenerate .env.development + broker auth
 #   ./deploy/bootstrap.sh --rotate-mqtt-password  # rotate MQTT_AUTH_SECRET + re-sync
 #   ./deploy/bootstrap.sh --no-start           # generate + broker auth only
-#   ./deploy/bootstrap.sh --ai-demo            # also start the AI demo band
-#                                              #   publisher (compose profile ai-demo)
+#   ./deploy/bootstrap.sh --ai-demo            # deprecated no-op (AI demo now
+#                                              #   always starts with the stack)
 #   ./deploy/bootstrap.sh --dry-run            # print every action, write nothing
 #   ./deploy/bootstrap.sh --ip 54.10.20.30     # override the printed broker IP
 #
@@ -33,14 +33,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DRY=0 FORCE=0 ROTATE=0 DEMO=0 NO_START=0 AI_DEMO=0 IP_OVERRIDE=""
+DRY=0 FORCE=0 ROTATE=0 DEMO=0 NO_START=0 IP_OVERRIDE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --force)FORCE=1 ;;
     --rotate-mqtt-password) ROTATE=1 ;;
     --demo) DEMO=1 ;;
     --no-start) NO_START=1 ;;
-    --ai-demo) AI_DEMO=1 ;;
+    --ai-demo)
+      printf '%s\n' "⚠ --ai-demo is deprecated and ignored — the AI demo service now runs by default" ;;
     --dry-run) DRY=1 ;;
     --ip) IP_OVERRIDE="${2:?--ip needs a value}"; shift ;;
     -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
@@ -124,36 +125,6 @@ if [ -f .env.development ] && [ "$FORCE" != 1 ]; then
       ok "legacy ${legacy_mqtt[*]} commented out in .env.development (values hidden — derived per-account credentials now used)"
     fi
   fi
-  # --ai-demo on a kept env: append-only addition of the demo publisher's
-  # MISSING keys (the same pair ships in the template for fresh bootstraps).
-  # Idempotent — a second --ai-demo run appends nothing. Key-scoped on
-  # purpose: appending the whole pair whenever only PATIENT_ID was missing
-  # would clobber an already-configured AI_DEMO_INTERVAL (e.g. a faster
-  # 15 s demo beat) with the 60 s default.
-  if [ "$AI_DEMO" = 1 ]; then
-    need_patient=1;  grep -q '^AI_DEMO_PATIENT_ID=' .env.development && need_patient=0
-    need_interval=1; grep -q '^AI_DEMO_INTERVAL='   .env.development && need_interval=0
-    need_list=""
-    [ "$need_patient" = 1 ]  && need_list="AI_DEMO_PATIENT_ID"
-    [ "$need_interval" = 1 ] && need_list="${need_list:+$need_list / }AI_DEMO_INTERVAL"
-    if [ "$DRY" = 1 ]; then
-      if [ -n "$need_list" ]; then
-        say "[dry-run] would append $need_list to .env.development"
-      fi
-    elif [ -n "$need_list" ]; then
-      {
-        printf '\n# AI demo band publisher (compose profile ai-demo) — bootstrap --ai-demo added.\n'
-        if [ "$need_patient" = 1 ]; then
-          printf "# Must equal the app login's UUID (the seeded patient@sleep.com account).\n"
-          printf 'AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002\n'
-        fi
-        if [ "$need_interval" = 1 ]; then
-          printf 'AI_DEMO_INTERVAL=60\n'
-        fi
-      } >> .env.development
-      ok "$need_list appended to .env.development"
-    fi
-  fi
 else
   DB_PW="$(openssl rand -hex 12)"
   JWT_SECRET="$(openssl rand -hex 32)"
@@ -217,10 +188,8 @@ PATIENT_ID=patient-001
 PATIENT_UUID=00000000-0000-0000-0000-000000000002
 DEVICE_ID=sleepband-001
 
-# AI demo band publisher (compose profile ai-demo — ./deploy/deploy-update.sh
-# --ai-demo starts it). AI_DEMO_PATIENT_ID must equal the app login's UUID —
-# PATIENT_UUID above, the seeded patient@sleep.com account.
-AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002
+# AI demo band publisher (always on in the AWS stack) — publishes a synthetic
+# sleep band to every role='patient' account every AI_DEMO_INTERVAL seconds.
 AI_DEMO_INTERVAL=60
 
 CSV_PATH=data/sleep_data_realistic.csv
@@ -371,18 +340,13 @@ if [ "$ROTATE" = 1 ] || [ "$FORCE" = 1 ] || [ "$SYNCED" = 1 ]; then
 fi
 
 # ── 7. start + verify (single implementation lives in deploy-update.sh) ──
-UP_FLAGS=()
-[ "$AI_DEMO" = 1 ] && UP_FLAGS+=(--ai-demo)
-# "${UP_FLAGS[@]}" on an EMPTY array errors under set -u on Bash 4.3 and
-# older — the `[@]+"…[@]"` guard expands to nothing when empty and to the
-# quoted list when non-empty, so both prints and both exec paths stay safe.
 if [ "$NO_START" = 1 ]; then
-  say "── start skipped (--no-start): ./deploy/deploy-update.sh --skip-pull${UP_FLAGS:+ --ai-demo} whenever you want it"
+  say "── start skipped (--no-start): ./deploy/deploy-update.sh --skip-pull whenever you want it"
 elif [ "$DRY" = 1 ]; then
-  say "[dry-run] SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull${UP_FLAGS:+ --ai-demo} (compose up + verify)"
-  SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull ${UP_FLAGS[@]+"${UP_FLAGS[@]}"}
+  say "[dry-run] SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull (compose up + verify)"
+  SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull
 else
-  ./deploy/deploy-update.sh --skip-pull ${UP_FLAGS[@]+"${UP_FLAGS[@]}"}
+  ./deploy/deploy-update.sh --skip-pull
 fi
 
 # ── 8. handoff: the values the *phone* side needs ─────────────

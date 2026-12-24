@@ -44,6 +44,11 @@ Prefer running each service by hand, one terminal at a time from a host venv? Th
 
 ### AI recommendation demo
 
+The AWS compose stack always includes `sleep-ai-demo`: every `AI_DEMO_INTERVAL`
+seconds (default 60) it publishes a retained band to every `role='patient'`
+account — seeded `patient@sleep.com`, `patient2@sleep.com`, and newly
+registered patients — so the Home screen shows the band with no extra flag.
+
 ```bash
 # Print what the model says for a synthetic night (healthy | monitor | apnea | rotate)
 .venv-dev/bin/python -m ai.demo --scenario apnea
@@ -51,9 +56,12 @@ Prefer running each service by hand, one terminal at a time from a host venv? Th
 # Or publish to the broker so the app account with that patientId shows the band
 .venv-dev/bin/python -m ai.demo --scenario monitor --publish \
   --patient-id 00000000-0000-0000-0000-000000000002 --host localhost
+
+# Or fan out one-shot to every role='patient' account (needs DATABASE_URL)
+.venv-dev/bin/python -m ai.demo --scenario apnea --publish --all-patients
 ```
 
-Details and the container `--profile ai-demo` variant: [`ai/README.md`](ai/README.md).
+Details: [`ai/README.md`](ai/README.md).
 
 ---
 

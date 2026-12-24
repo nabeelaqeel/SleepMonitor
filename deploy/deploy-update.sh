@@ -5,9 +5,9 @@
 #   ./deploy/deploy-update.sh                 # git pull → compose up → verify
 #   ./deploy/deploy-update.sh --skip-pull     # no git step (bootstrap uses this)
 #   ./deploy/deploy-update.sh --allow-dirty   # proceed despite uncommitted edits
-#   ./deploy/deploy-update.sh --ai-demo       # also run the AI demo band publisher
-#                                             #   (compose profile ai-demo; sleep-ai-demo
-#                                             #   joins the verified container list)
+#   ./deploy/deploy-update.sh --ai-demo       # deprecated no-op (AI demo now
+#                                             #   runs and is verified by default;
+#                                             #   flag accepted and ignored)
 #   ./deploy/deploy-update.sh --branch <name> # fetch + checkout <name> (branch or
 #                                             #   tag — detached HEAD) instead of
 #                                             #   git pull, then compose up + verify
@@ -49,7 +49,6 @@ DRY="${SM_BOOTSTRAP_DRY:-0}"
 SKIP_PULL=0
 ALLOW_DIRTY=0
 REPAIR_PG=0
-AI_DEMO=0
 BRANCH=""
 FORCE_BRANCH=0
 IMAGE=""
@@ -60,7 +59,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-pull)  SKIP_PULL=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --ai-demo)    AI_DEMO=1 ;;
+    --ai-demo)
+      printf '%s\n' "⚠ --ai-demo is deprecated and ignored — the AI demo service now runs by default" ;;
     --repair-postgres-password) REPAIR_PG=1 ;;
     --force-branch) FORCE_BRANCH=1 ;;
     --force-image) FORCE_IMAGE=1 ;;
@@ -158,10 +158,6 @@ else
     *) die "ACTIVE DATABASE_URL must select TEST (@postgres:5432) or DEMO (?sslmode=require) — see runbook §5" ;;
   esac
 fi
-# --ai-demo: APPEND the demo profile to the mode's profile (never replace —
-# TEST needs local-db alongside it, and dropping an enabled profile makes the
-# next `compose up` REMOVE that profile's containers).
-[ "$AI_DEMO" = 1 ] && PROFILE+=(--profile ai-demo)
 say "── mode: $MODE (profile: ${PROFILE[*]:-none})"
 
 # ── --repair-postgres-password (TEST): point the VOLUME at .env.development ──
@@ -366,9 +362,8 @@ postgres_dsn_coherence() {
 }
 
 # ── verify (matches runbook §6.1's checks) ───────────────────
-EXPECTED=(sleep-broker sleep-api sleep-ingest sleep-publisher sleep-echo)
+EXPECTED=(sleep-broker sleep-api sleep-ingest sleep-publisher sleep-echo sleep-ai-demo)
 [ "$MODE" = TEST ] && EXPECTED+=(sleep-postgres)
-[ "$AI_DEMO" = 1 ] && EXPECTED+=(sleep-ai-demo)
 
 # sleep-postgres must reach EXACTLY "healthy" within 60 s ("unhealthy", or
 # "starting" forever, must NOT satisfy this — §6.2b's rule):

@@ -23,56 +23,55 @@ It is intentionally never run during the live session. The model requires a
 10-minute / night-level rolling buffer, and the app only needs the completed
 band, not per-reading inference.
 
-## Demo mode (container, off by default)
+## Demo mode (container, always on in the AWS stack)
 
-`ai/demo.py` fabricates a synthetic night of readings in-process (no database)
-and runs them through the REAL trained model, so everything it prints/publishes
-is a genuine model output. Scenarios — `healthy`, `monitor`, `apnea` — mirror
-the three research bands by episode cadence and nightly SpO2 profile.
-`rotate` cycles all three in order.
+`ai/demo.py` fabricates a synthetic night of readings in-process and runs them
+through the REAL trained model, so everything it prints/publishes is a genuine
+model output. Scenarios — `healthy`, `monitor`, `apnea` — mirror the three
+research bands by episode cadence and nightly SpO2 profile. `rotate` cycles all
+three in order.
 
 ```bash
 # Local, print only (what the model says for a synthetic night)
 .venv-dev/bin/python -m ai.demo --scenario apnea
 
-# Local, publish to the host broker
+# Local, publish to the host broker for one account
 .venv-dev/bin/python -m ai.demo --scenario monitor --publish \
   --patient-id 00000000-0000-0000-0000-000000000002 --host localhost
+
+# Local, one-shot fan-out to every role='patient' account in Postgres
+# (needs DATABASE_URL in .env.development; --topic is invalid with --all-patients)
+.venv-dev/bin/python -m ai.demo --scenario apnea --publish --all-patients
 ```
 
-Container demo (AWS stack) — demo mode is a compose profile, OFF by default:
+Container demo (AWS stack) — the `ai-demo` compose service (container
+`sleep-ai-demo`) has no profile and starts with the normal stack:
 
 ```bash
-# ON: one extra flag — sleep-ai-demo publishes every AI_DEMO_INTERVAL seconds
-docker compose -f docker-compose.aws.yml --env-file .env.development \
-  --profile ai-demo up -d --build
+# No AI profile flag; TEST mode keeps its usual --profile local-db for Postgres.
+docker compose -f docker-compose.aws.yml --env-file .env.development up -d --build
 
-# Script form (deploys): ./deploy/deploy-update.sh --ai-demo — same profile,
-# added on top of the mode's profile (TEST keeps local-db), and sleep-ai-demo
-# joins the post-deploy container verification.
-#
-# ⚠ Existing deployments: --ai-demo does NOT write the patient id into
-# .env.development. If the file lacks AI_DEMO_PATIENT_ID, compose falls back
-# to the demo's built-in placeholder patient (demo-patient) — the container
-# looks healthy and verification passes, but the account you actually log
-# into never receives the band. Set AI_DEMO_PATIENT_ID to the login
-# account's patient UUID first (the seeded patient@sleep.com account is
-# 00000000-0000-0000-0000-000000000002), or use ./deploy/bootstrap.sh
-# --ai-demo, which appends the seeded value (existing keys are preserved).
-
-# OFF: drop the flag, then:
-docker compose -f docker-compose.aws.yml --env-file .env.development up -d
+# ./deploy/bootstrap.sh and ./deploy/deploy-update.sh always start and verify
+# sleep-ai-demo. The legacy --ai-demo flag is accepted as a deprecated no-op
+# (prints a notice).
 ```
 
-While demo mode is ON, the sleep-ai-demo service publishes (retained) to
-`patient/<AI_DEMO_PATIENT_ID>/recommendation` every `AI_DEMO_INTERVAL` seconds
-with `AI_DEMO_PATIENT_ID` as the payload's patientId — so the app account you
-log into with that patientId shows the band on the Home screen. Drops of ~0.1
-probability aside, the bands match the model's real behaviour for the staged
-night.
+The container runs
+`python -m ai.demo --publish-loop --scenario rotate --interval ${AI_DEMO_INTERVAL:-60} --retain --all-patients`.
+Every `AI_DEMO_INTERVAL` seconds each cycle it re-queries Postgres for every
+`role='patient'` `user_id` and publishes one QoS 1 retained message per patient
+to `patient/<uuid>/recommendation` with payload `patientId` equal to that uuid
+— covering the seeded `patient@sleep.com` and `patient2@sleep.com` accounts as
+well as newly registered patients. A DB failure inside the loop logs and skips
+the cycle; the next interval retries. The service reads `DATABASE_URL` from
+`.env.development` (TEST: the `postgres` service on `:5432`; DEMO: the RDS
+endpoint with `?sslmode=require`; see `docker-compose.aws.yml:6-15`, `:135-137`).
+Manual runs can still target a single account with `--patient-id`. Drops of
+~0.1 probability aside, the bands match the model's real behaviour for the
+staged night.
 
 > Demo-only caveat: the trained model artifact (`ai/models/rf_phase2.joblib`)
-> is baked into the image so the demo profile can run it. Keep demo images
+> is baked into the image so the demo service can run it. Keep demo images
 > private (they are built on the server, never pushed).
 
 ## Non-diagnostic disclaimer
