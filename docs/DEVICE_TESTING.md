@@ -47,9 +47,15 @@ Goal: turn the rows still marked **Untested** / "on-device check pending" in
    every `AI_DEMO_INTERVAL` seconds publishes a retained band per
    `role='patient'` account: the demo patient (`AI_DEMO_PATIENT_ID`, default
    seeded `patient@sleep.com`) from the rotating synthetic night, every other
-   account from its latest stored sleep session in Postgres (skipped/logged
-   while none exists; `DATABASE_URL` must be set in `.env.development`; see
-   `ai/README.md`). The legacy `--ai-demo` flag is a deprecated no-op.
+   account from its latest stored sleep session in Postgres. Stored readings
+   are evaluated on a row-order epoch timeline (30 s per row) so dense nights
+   pass the normal gates; a sparse/short night (e.g. the 41-row Garmin replay)
+   is published as a best-effort real-model band with `limitedData: true` +
+   `quality` metadata, and the app/PDF show a visible limited-data caveat.
+   Skipped/logged only while no stored session exists at all (app keeps
+   `Awaiting nightly analysis.`); `DATABASE_URL` must be set in
+   `.env.development`; see `ai/README.md`. The legacy `--ai-demo` flag is a
+   deprecated no-op.
 6. **Garmin Connect card** — server must have `GARMIN_KEY_ENC_KEY` set in
    `.env.development` (bootstrap appends it if missing); otherwise
    `/garmin/*` answers 503 and the card shows that error. The Garmin Connect
@@ -100,7 +106,7 @@ Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | E1 | Open Patient — Alerts while a Critical/Important reading crosses | Event appears with a human reason (e.g. "SpO2 critically low"), matching tier_rules wording | |
-| E2 | Open Patient — Home with the stack running (no flag) | Demo patient (`patient@sleep.com`, `AI_DEMO_PATIENT_ID`) cycles healthy → monitor → apnea from the synthetic night; `patient2@sleep.com` / any other account shows the band computed from its latest stored sleep session once ingested, and `Awaiting nightly analysis.` while none exists (no synthetic fallback); a newly ingested night appears within one `AI_DEMO_INTERVAL` | |
+| E2 | Open Patient — Home with the stack running (no flag) | Demo patient (`patient@sleep.com`, `AI_DEMO_PATIENT_ID`) cycles healthy → monitor → apnea from the synthetic night; `patient2@sleep.com` / any other account shows the band computed by the real model from its latest stored sleep session once ingested (dense nights pass the normal gates on the 30 s/row order timeline; a sparse/short night such as the 41-row Garmin replay shows a best-effort band with a visible limited-data caveat on Home, Report, doctor detail and the Sleep Pattern Report/PDF), and `Awaiting nightly analysis.` only while no stored session exists at all (no synthetic data for non-demo patients); a newly ingested night appears within one `AI_DEMO_INTERVAL` | |
 
 ## F. Report & PDF export (patient — Report)
 

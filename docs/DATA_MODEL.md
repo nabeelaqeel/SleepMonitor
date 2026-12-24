@@ -88,7 +88,39 @@ compute delivery loss.
 |---|---|---|
 | `patient/<uuid>/qos/ping` | probe's QoS (0/1/2) | `{type: "ping", pingId, qos}` — patient app only |
 | `patient/<uuid>/qos/pong` | probe's QoS | Ping relayed verbatim by `publisher/echo.py` (`publisher/echo.py:57-69,120`) |
-| `patient/<uuid>/recommendation` | 1 | AI nightly band (`ai/recommend.py`, `ai/demo.py`), keyed by payload `patientId` |
+| `patient/<uuid>/recommendation` | 1 | AI nightly band (`ai/recommend.py`, `ai/demo.py`), keyed by payload `patientId`; payload fields below |
+
+#### Recommendation payload (`patient/<uuid>/recommendation`)
+
+Built by `ai/recommend.py:recommendation_payload`. The always-on
+`sleep-ai-demo` loop (`ai/demo.py --all-patients`) publishes the demo patient's
+synthetic payload and, for every other `role='patient'` account, the latest
+stored session's payload from `ai/recommend.py:latest_recommendation_for_patient`
+(stored readings mapped to an epoch timeline of 30 s per row for feature
+extraction/gating; `window` still reports the stored first→last timestamps).
+
+| Field | Type | Notes |
+|---|---|---|
+| `sessionId` | string (UUID) | Evaluated session |
+| `patientId` | string (UUID) | Owner; app state is keyed on it |
+| `band` | string \| null | `Healthy` / `Monitor` / `See Doctor`; `null` only on an unavailable manual `ai.recommend` result |
+| `p_positive` | number \| null | Model positive score (0–1) |
+| `thresholdFlagged` | boolean | Score crossed the review threshold |
+| `threshold` | number \| null | Threshold used |
+| `nightly` | object | Nightly features plus any gate error context (`error`, `duration_hours`, `min_tst_h`, …) |
+| `window` | object \| null | Stored recording window `{start, end}` |
+| `modelVersion`, `trainedOn`, `disclaimer`, `computedAt` | strings | Model/disclaimer metadata |
+| `demoScenario`, `synthetic` | string / boolean | Demo patient only (`AI_DEMO_PATIENT_ID` rotating synthetic night); ignored by the app; absent on stored-session payloads |
+| `limitedData` | boolean | Present and `true` on the best-effort last-sleep band when the stored night fails the full-night quality gates; absent on nights that pass the normal gates |
+| `quality` | object | Present with `limitedData`: `{limitedData: true, reason, readingsCount, durationHours, coverage, maxGapSeconds, minTstHours, minValidReadingCoverage, maxAllowedGapSeconds}` (`ai/recommend.py:157-170`) |
+
+The limited-data `limitedData: true` + `quality` pair is how the always-on
+last-sleep path reports a best-effort band (e.g. the sparse 41-row Garmin
+night, duration < `min_tst_h` 2.0 h) instead of `band: null`; the app
+(`DISCLAIMER.limitedDataNote`, `app/config/displayText.js:103-104`) and the
+Sleep Pattern Report/PDF (`PATTERN_REPORT_TEXT.limitedDataNotice`) render a
+visible caveat whenever `limitedData` is true. A demo payload never carries
+these keys.
 
 ### `stats` Sub-object
 
@@ -345,8 +377,12 @@ minute, spo2, hr, hrv, motion, event
   keeps the `publisher.load_csv` column contract of the synthetic file.
 - Linear interpolation for HR, hold-last for SpO2/HRV is the adapter's policy;
   downstream nothing else changes. A resulting > 60 s timestamp gap can make the
-  nightly AI gate return "session does not meet coverage/gap criteria"
-  (`ai/nightly_adapter.py:188-202`) — the honest failure mode.
+  nightly AI quality gate reject the night (`ai/nightly_adapter.py:188-202`):
+  the always-on `sleep-ai-demo` last-sleep path evaluates stored readings on
+  the row-order 30 s/row epoch timeline and, when the full-night gates still
+  fail, publishes the real model's best-effort band flagged
+  `limitedData: true` with a `quality` object (`docs/DATA_MODEL.md` recommendation
+  payload; visible caveat in app/report) — no synthetic band is fabricated.
 - Rows are replayed by a publisher instance with `CSV_PATH=data/garmin/<night>.csv`
   and `LOOP_CSV=false` as the second patient's stream (below).
 

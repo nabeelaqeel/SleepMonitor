@@ -38,18 +38,52 @@ two targets:
 | Target | Source | Payload |
 |---|---|---|
 | Demo patient — `AI_DEMO_PATIENT_ID` env, default seeded `patient@sleep.com` (`00000000-0000-0000-0000-000000000002`) | rotating synthetic night (`healthy → monitor → apnea` via `ai.demo`) → real model | demo payload with `demoScenario` / `synthetic` extras (ignored by the app) |
-| Every OTHER `role='patient'` account | that patient's MOST RECENT STORED SLEEP SESSION in Postgres — latest `sessions` row for the patient + its `readings` (`ai/session_loader.py`) → real model | standard `ai/recommend.py` `recommendation_payload` carrying that session's `sessionId`; no `demoScenario` / `synthetic` extras |
+| Every OTHER `role='patient'` account | that patient's MOST RECENT STORED SLEEP SESSION in Postgres — latest `sessions` row for the patient + its `readings` (`ai/session_loader.py`) → row-order epoch timeline → real model | standard `ai/recommend.py` `recommendation_payload` carrying that session's `sessionId`; on a limited-data night also top-level `limitedData` + `quality` (below); no `demoScenario` / `synthetic` extras |
 
-- A non-demo patient with no stored sleep session yet is skipped and logged;
-  the app keeps `Awaiting nightly analysis.` — there is no synthetic fallback.
+The last-sleep path evaluates stored readings on an **epoch timeline
+reconstructed from row order** — reading `i` gets timestamp
+`i × epoch_seconds` (30 s per row, from `ai/config/phase2.yaml`) instead of
+the stored replay wall-clock timestamps (`ai/recommend.py:_timed_readings`).
+Dense recorded/replayed nights therefore pass the model's normal full-night
+gates regardless of how the replay clock was stamped (526 rows → ~4.4 h);
+`window` in the payload remains the stored readings' first→last timestamp
+(`_readings_window`).
+
+If a night still fails the model's full-night quality gates — duration below
+`min_tst_h` 2.0 h, valid-reading coverage below `min_valid_reading_coverage`
+0.5, or a gap above `max_gap_seconds` 60 s, e.g. the sparse 41-row Garmin
+night (~0.34 h) — the service publishes a **best-effort band** from the real
+trained model on the available samples instead of `band: null`, with explicit
+metadata (`ai/recommend.py:latest_recommendation_for_patient`):
+
+- top-level `limitedData: true`
+- `quality` object: `limitedData: true`, `reason` (gate failure, e.g.
+  `"session shorter than min_tst_h"` or
+  `"session does not meet coverage/gap criteria"`), `readingsCount`,
+  `durationHours`, `coverage`, `maxGapSeconds`, `minTstHours`,
+  `minValidReadingCoverage`, `maxAllowedGapSeconds` (`durationHours`,
+  `coverage` and `maxGapSeconds` are measured on the epoch timeline; the last
+  three echo the config thresholds)
+- no `demoScenario` / `synthetic` extras (those stay demo-patient only)
+
+Nights that pass the normal gates carry no `limitedData` / `quality` keys.
+The app shows a visible limited-data caveat on Home, Report and the doctor
+detail whenever `limitedData` is true (`DISCLAIMER.limitedDataNote`,
+`app/config/displayText.js`), and the Sleep Pattern Report/PDF includes the
+limited-data notice (`PATTERN_REPORT_TEXT.limitedDataNotice`).
+
+- A non-demo patient with no stored sleep session at all is skipped and logged;
+  the app keeps `Awaiting nightly analysis.` — no synthetic data is generated
+  for non-demo patients.
 - The loop re-queries patients and latest sessions each cycle, so a newly
   ingested night or a newly registered account is picked up within one
   `AI_DEMO_INTERVAL`; per-patient DB/model errors are logged and isolated (the
   remaining patients still publish), and a directory DB failure logs and skips
   the cycle.
 - Other patients include `patient2@sleep.com` once their recorded night is
-  ingested. The demo patient keeps cycling the synthetic band regardless of
-  its stored sessions.
+  ingested: its sparse 41-row Garmin night yields a best-effort band (e.g.
+  `Monitor`) flagged `limitedData: true` with the visible caveat. The demo
+  patient keeps cycling the synthetic band regardless of its stored sessions.
 
 ```bash
 # Local, print only (what the model says for a synthetic night)
@@ -91,15 +125,19 @@ their recorded night is ingested, plus newly registered accounts after their
 first stored session — receives the band computed by the real model from their
 latest stored session (requires the `users` directory plus `sessions`/
 `readings` rows in the same Postgres; no stored session = skipped/logged, app
-stays on `Awaiting nightly analysis.`). A DB failure inside the loop logs and
-skips the cycle; the next interval retries. The service reads `DATABASE_URL`
+stays on `Awaiting nightly analysis.`; a sparse/short stored night still gets
+the best-effort band flagged `limitedData` described above). A DB failure
+inside the loop logs and skips the cycle; the next interval retries. The
+service reads `DATABASE_URL`
 and `AI_DEMO_PATIENT_ID` from `.env.development` via compose
 `env_file` (`docker-compose.aws.yml:43,141-149`; TEST: the `postgres` service
 on `:5432`; DEMO: the RDS endpoint with `?sslmode=require`; see
 `docker-compose.aws.yml:6-15,129-140`). Manual runs can still target a single
 account with `--patient-id` (synthetic band only). Drops of ~0.1 probability
 aside, the demo bands match the model's real behaviour for the staged night,
-and stored-session bands match `ai.recommend` for that session.
+and stored-session bands are computed by the real model from that session's
+rows (best-effort with `limitedData` + `quality` when the full-night gates
+fail; see above).
 
 > Model artifact: the demo model (`ai/models/rf_phase2.joblib`, ~1.3 MB) is
 > tracked in the repository and baked into every CI-built image, so the
@@ -141,6 +179,13 @@ The message is delivered on `patient/<patient_uuid>/recommendation` with:
 - QoS 1
 - retain false by default
 - non-diagnostic disclaimer
+
+> Note: the manual `ai.recommend --session-id/--patient-id` CLI path calls
+> `ai/nightly_adapter.get_recommendation` directly on the stored timestamps
+> and can still produce `band: null` / `AI recommendation unavailable.` when
+> the strict gates fail; the row-order epoch timeline and best-effort
+> `limitedData` fallback above are specific to the always-on `sleep-ai-demo`
+> last-sleep path (`ai/recommend.py:latest_recommendation_for_patient`).
 
 ```json
 {

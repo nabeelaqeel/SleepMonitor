@@ -49,6 +49,22 @@ function fmt(value, digits = 1) {
   return String(Number(value.toFixed(digits)));
 }
 
+// Sparse-night quality summary from the quality-gate payload, when present.
+function limitedDataDetail(payload) {
+  const q = payload?.quality;
+  if (!q || typeof q !== 'object') return null;
+  const parts = [];
+  if (typeof q.readingsCount === 'number' && Number.isFinite(q.readingsCount)) {
+    parts.push(`${q.readingsCount} readings`);
+  }
+  const hours = fmt(q.durationHours, 2);
+  if (hours !== null) parts.push(`${hours} h recorded`);
+  if (typeof q.reason === 'string' && q.reason.trim()) {
+    parts.push(q.reason.trim().slice(0, 120));
+  }
+  return parts.length ? parts.join(' · ') : null;
+}
+
 function reportIdFrom(payload) {
   const src = typeof payload?.sessionId === 'string' && payload.sessionId
     ? payload.sessionId
@@ -168,6 +184,8 @@ export function buildPatternReportHtml({ payload, patientName, patientId }) {
   const n = payload?.nightly || {};
   const band = payload?.band;
   const hero = BAND_HERO[band] || { icon: '⚠', color: '#d97706' };
+  const limitedData = payload?.limitedData === true;
+  const limitedDetail = limitedData ? limitedDataDetail(payload) : null;
 
   // Header identity line: patient name appears on the doctor's copy.
   const patientLine = patientName
@@ -194,6 +212,9 @@ export function buildPatternReportHtml({ payload, patientName, patientId }) {
       <div class="heroBody">
         <div class="heroBand" style="color:${hero.color}">${escapeHtml(aiBandLabel(band))}</div>
         <div class="heroDesc">${escapeHtml(aiBandDescription(band))}</div>
+        ${limitedData
+          ? `<div class="limitedDataNotice">${escapeHtml(T.limitedDataNotice)}${limitedDetail ? `<div class="limitedDataDetail">${escapeHtml(limitedDetail)}</div>` : ''}</div>`
+          : ''}
         ${score === null
           ? `<div class="scoreNa">${T.scoreLabel}: ${T.na}</div>`
           : `
@@ -266,10 +287,17 @@ export function buildPatternReportHtml({ payload, patientName, patientId }) {
     <div class="card"><p class="nextStep">${escapeHtml(nextStep)}</p></div>`;
 
   const flags = limitationFlags(n);
+  const limitedFlags = limitedData
+    ? [
+        T.limitedDataNotice,
+        ...(limitedDetail ? [`Quality gate detail — ${limitedDetail}`] : []),
+      ]
+    : [];
   const limitationsHtml = `
     <h2>${T.sections.limitations}</h2>
     <div class="card">
       <ul class="limitations">
+        ${limitedFlags.map(f => `<li>${escapeHtml(f)}</li>`).join('')}
         ${flags.map(f => `<li>${escapeHtml(f)}</li>`).join('')}
         ${T.limitations.map(l => `<li>${escapeHtml(l)}</li>`).join('')}
       </ul>
@@ -307,6 +335,8 @@ export function buildPatternReportHtml({ payload, patientName, patientId }) {
   .heroBody { flex: 1; }
   .heroBand { font-size: 18px; font-weight: 700; margin-bottom: 2px; }
   .heroDesc { font-size: 12px; color: #555; margin-bottom: 10px; }
+  .limitedDataNotice { font-size: 12px; font-weight: 600; color: #92400e; background: #fffbeb; border: 1px solid #f59e0b; border-radius: 6px; padding: 8px 10px; margin: 4px 0 10px; line-height: 17px; }
+  .limitedDataDetail { font-size: 11px; font-weight: 400; color: #78350f; margin-top: 4px; }
   .scoreHead { display: flex; justify-content: space-between; font-size: 12px; color: #555; margin-bottom: 4px; }
   .scoreTrack { height: 10px; background: #f3f4f6; border-radius: 5px; overflow: hidden; }
   .scoreFill { height: 100%; background: #818cf8; border-radius: 5px; }

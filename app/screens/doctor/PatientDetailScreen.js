@@ -10,7 +10,7 @@ import { pickLiveDevice } from './rosterLive';
 import { buildSessionReportPdf, exportSessionReport } from '../../services/exportSessionReport';
 import { buildPatternReportPdf, exportPatternReport } from '../../services/exportPatternReport';
 import { canSaveToDevice, savePdfToDevice, SaveCancelledError } from '../../services/saveToDevice';
-import { tierLongLabel, tierShortLabel, OFFLINE_TIER_LABEL, topicDisplayLabel, EXPORT_SHEET_TEXT } from '../../config/displayText';
+import { tierLongLabel, tierShortLabel, aiBandLabel, OFFLINE_TIER_LABEL, topicDisplayLabel, EXPORT_SHEET_TEXT, DISCLAIMER } from '../../config/displayText';
 
 const TIER_CONFIG = {
   Critical:   { bg: '#3d1010', text: '#f87171', border: '#7f1d1d',
@@ -144,6 +144,7 @@ export default function PatientDetailScreen({ route }) {
     || (snapshot?.patientId ? aiRecommendations[snapshot.patientId] : null)
     || null;
   const patternAvailable = !!recommendation?.band;
+  const patternLimitedData = !!recommendation?.limitedData;
 
   function runExport(key, task) {
     if (busyKey) return; // one export at a time — the shared busyKey would race otherwise
@@ -240,7 +241,9 @@ export default function PatientDetailScreen({ route }) {
       key: 'pattern',
       icon: 'moon-waning-crescent',
       title: EXPORT_SHEET_TEXT.pattern.title,
-      subtitle: EXPORT_SHEET_TEXT.pattern.subtitle,
+      subtitle: patternLimitedData
+        ? EXPORT_SHEET_TEXT.pattern.limitedDataSubtitle
+        : EXPORT_SHEET_TEXT.pattern.subtitle,
       enabled: patternAvailable,
       reason: EXPORT_SHEET_TEXT.pattern.unavailable,
       actions: deliveryActions('pattern', handleSharePattern, handleSavePattern),
@@ -297,6 +300,21 @@ export default function PatientDetailScreen({ route }) {
           <Text style={[styles.tierLabel, { color: tier.text }]}>{tier.label}</Text>
         </View>
       </View>
+
+      {/* Nightly AI assessment — stored payload; caveat when the quality gate was bypassed */}
+      {recommendation?.band && (
+        <View style={styles.assessmentWrap}>
+          <Text style={styles.sectionLabel}>Nightly AI assessment</Text>
+          <View style={styles.assessmentCard}>
+            <Text style={styles.assessmentValue}>{aiBandLabel(recommendation.band)}</Text>
+            {patternLimitedData && (
+              <View style={styles.limitedDataBox}>
+                <Text style={styles.limitedDataText}>{DISCLAIMER.limitedDataNote}</Text>
+              </View>
+            )}
+          </View>
+        </View>
+      )}
 
       {/* Vitals grid */}
       <Text style={styles.sectionLabel}>{isLive ? 'Live readings' : 'Last recorded readings'}</Text>
@@ -528,6 +546,36 @@ const styles = StyleSheet.create({
   tierLabel: {
     fontSize: 13,
     fontWeight: '700',
+  },
+
+  assessmentWrap: {
+    marginBottom: 22,
+  },
+  assessmentCard: {
+    backgroundColor: '#13131f',
+    borderRadius: 12,
+    padding: 14,
+    borderWidth: 0.5,
+    borderColor: '#1e1e30',
+  },
+  assessmentValue: {
+    fontSize: 15,
+    color: '#818cf8',
+    fontWeight: '600',
+  },
+  limitedDataBox: {
+    marginTop: 10,
+    backgroundColor: '#2d1f07',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#78350f',
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  limitedDataText: {
+    fontSize: 11,
+    color: '#fbbf24',
+    lineHeight: 16,
   },
 
   sectionLabel: {

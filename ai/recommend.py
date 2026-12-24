@@ -13,12 +13,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 
+from .classifier import load as load_classifier
+from .config import load_config
 from .mqtt import publish, recommendation_topic
-from .nightly_adapter import get_recommendation
+from .nightly_adapter import (
+    _session_duration_hours,
+    _session_quality,
+    get_recommendation,
+    session_to_nightly_features,
+)
 from .session_loader import latest_session_for_patient, session_readings
 
 
@@ -93,6 +100,19 @@ def recommendation_payload(result: dict) -> dict:
     }
 
 
+def _timed_readings(readings: list[dict], epoch_seconds: int) -> list[dict]:
+    """Copy stored readings onto a synthetic UTC epoch timeline (row_index * epoch_seconds)."""
+    base = datetime.now(UTC).replace(microsecond=0)
+    timed = []
+    for index, reading in enumerate(readings):
+        ts = (base + timedelta(seconds=index * epoch_seconds)).isoformat()
+        entry = dict(reading)
+        entry["timestamp"] = ts
+        entry["ts"] = ts
+        timed.append(entry)
+    return timed
+
+
 def latest_recommendation_for_patient(patient_id: str) -> dict | None:
     """Build the real post-night payload from the patient's most recent stored session, or None when none exists."""
     session_id = latest_session_for_patient(patient_id, missing_ok=True)
@@ -101,15 +121,54 @@ def latest_recommendation_for_patient(patient_id: str) -> dict | None:
     readings = session_readings(session_id)
     if not readings:
         return None
+
+    cfg = load_config()
+    timed = _timed_readings(readings, cfg.features.epoch_seconds)
+    window = _readings_window(readings)
     result = get_recommendation(
-        readings,
+        timed,
         session_id=session_id,
         patient_id=patient_id,
     )
-    result["session_id"] = session_id
-    result["patient_id"] = patient_id
-    result["window"] = _readings_window(readings)
-    return recommendation_payload(result)
+    if result.get("band"):
+        result["session_id"] = session_id
+        result["patient_id"] = patient_id
+        result["window"] = window
+        return recommendation_payload(result)
+
+    error = (result.get("nightly") or {}).get("error") or "quality gate rejected session"
+    nightly = session_to_nightly_features(
+        timed,
+        session_id=session_id,
+        patient_id=patient_id,
+    )
+    clf = load_classifier()
+    pred = clf.predict_full(pd.DataFrame([nightly])[clf.feature_names])
+    result = {
+        **pred,
+        "nightly": nightly,
+        "session_id": session_id,
+        "patient_id": patient_id,
+        "window": window,
+    }
+    payload = recommendation_payload(result)
+
+    duration_hours = _session_duration_hours(timed)
+    quality = _session_quality(timed, cfg)
+    coverage, max_gap_seconds = quality if quality is not None else (None, None)
+    payload["limitedData"] = True
+    payload["quality"] = _json_safe({
+        "limitedData": True,
+        "reason": error,
+        "readingsCount": len(readings),
+        "durationHours": duration_hours,
+        "coverage": coverage,
+        "maxGapSeconds": max_gap_seconds,
+        "minTstHours": cfg.min_tst_h,
+        "minValidReadingCoverage": cfg.features.min_valid_reading_coverage,
+        "maxAllowedGapSeconds": cfg.features.max_gap_seconds,
+    })
+    return payload
 
 
 def main() -> int:

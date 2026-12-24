@@ -222,13 +222,14 @@ def analyse(scenario: str, *, epochs: int, base_seed: int,
 
 
 def describe(payload: dict) -> str:
-    """One-line verdict rendering: band, p_positive and any nightly error tag."""
+    """One-line verdict rendering: band, p_positive, any nightly error tag and limited-data caveat."""
     band = payload.get("band")
     p = payload.get("p_positive")
     p = "n/a" if p is None else f"{p:.2f}"
     err = (payload.get("nightly") or {}).get("error")
     tag = f" ({err})" if err else ""
-    return f"band={band!r} p_positive={p}{tag}"
+    limited = " limited-data" if payload.get("limitedData") else ""
+    return f"band={band!r} p_positive={p}{tag}{limited}"
 
 
 # ─── patient directory ───────────────────────────────────────────────────────

@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 from ai.session_loader import latest_session_for_patient
 
-
 TEST_DSN = "postgresql://user:password@localhost:5432/test"
 
 
@@ -35,11 +34,13 @@ class LatestSessionForPatientTestCase(unittest.TestCase):
         conn.__enter__.return_value = conn
         conn.cursor.return_value.__enter__.return_value = cursor
 
-        with patch("psycopg2.connect", return_value=conn):
-            with self.assertRaises(RuntimeError):
-                latest_session_for_patient(
-                    "00000000-0000-0000-0000-000000000002", dsn=TEST_DSN
-                )
+        with (
+            patch("psycopg2.connect", return_value=conn),
+            self.assertRaises(RuntimeError),
+        ):
+            latest_session_for_patient(
+                "00000000-0000-0000-0000-000000000002", dsn=TEST_DSN
+            )
 
     def test_missing_ok_returns_none_when_no_session_exists(self):
         """missing_ok gives the clean no-session lookup used by the last-sleep fan-out."""

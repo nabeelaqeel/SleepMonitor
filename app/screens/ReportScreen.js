@@ -10,7 +10,7 @@ import { buildSessionReportPdf, exportSessionReport } from '../services/exportSe
 import { buildPatternReportPdf, exportPatternReport } from '../services/exportPatternReport';
 import { canSaveToDevice, savePdfToDevice, SaveCancelledError } from '../services/saveToDevice';
 import ReportExportSheet from '../components/ReportExportSheet';
-import { tierShortLabel, EXPORT_SHEET_TEXT } from '../config/displayText';
+import { tierShortLabel, EXPORT_SHEET_TEXT, DISCLAIMER } from '../config/displayText';
 
 export default function ReportScreen() {
   const { sessionStats, currentData, sleepTimeline, aiRecommendation, patientId } = useSleep();
@@ -60,6 +60,7 @@ export default function ReportScreen() {
 
   // Pattern report exportable only once a recommendation band has arrived.
   const patternAvailable = !!aiRecommendation?.band;
+  const patternLimitedData = patternAvailable && !!aiRecommendation?.limitedData;
 
   function runExport(key, task) {
     if (busyKey) return; // one export at a time — the shared busyKey would race otherwise
@@ -137,7 +138,9 @@ export default function ReportScreen() {
       key: 'pattern',
       icon: 'moon-waning-crescent',
       title: EXPORT_SHEET_TEXT.pattern.title,
-      subtitle: EXPORT_SHEET_TEXT.pattern.subtitle,
+      subtitle: patternLimitedData
+        ? EXPORT_SHEET_TEXT.pattern.limitedDataSubtitle
+        : EXPORT_SHEET_TEXT.pattern.subtitle,
       enabled: patternAvailable,
       reason: EXPORT_SHEET_TEXT.pattern.unavailable,
       actions: deliveryActions('pattern', handleSharePattern, handleSavePattern),
@@ -172,6 +175,13 @@ export default function ReportScreen() {
             </Text>
           </TouchableOpacity>
         </View>
+
+        {/* Pattern-report availability status may carry a limited-data caveat */}
+        {patternLimitedData && (
+          <View style={styles.limitedDataBanner}>
+            <Text style={styles.limitedDataText}>{DISCLAIMER.limitedDataNote}</Text>
+          </View>
+        )}
 
         {/* Summary cards */}
         <View style={styles.grid}>
@@ -383,6 +393,20 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     color: '#818cf8',
+  },
+  limitedDataBanner: {
+    backgroundColor: '#2d1f07',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#78350f',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 18,
+  },
+  limitedDataText: {
+    fontSize: 11,
+    color: '#fbbf24',
+    lineHeight: 16,
   },
   sectionLabel: {
     fontSize: 11, color: '#555', marginBottom: 10,

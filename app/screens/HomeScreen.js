@@ -176,6 +176,11 @@ export default function HomeScreen() {
               ? DISCLAIMER.inlineNote
               : DISCLAIMER.awaiting}
           </Text>
+          {aiRecommendation?.limitedData && (
+            <View style={styles.limitedDataBox}>
+              <Text style={styles.limitedDataText}>{DISCLAIMER.limitedDataNote}</Text>
+            </View>
+          )}
         </View>
 
         {/* Always-visible footer — research prototype, guidance only */}
@@ -246,6 +251,12 @@ const styles = StyleSheet.create({
     borderWidth: 0.5, borderColor: '#1e1e30',
   },
   assessmentValue: { fontSize: 15, color: '#818cf8', fontWeight: '600' },
+  limitedDataBox: {
+    marginTop: 10, backgroundColor: '#2d1f07',
+    borderRadius: 8, borderWidth: 1, borderColor: '#78350f',
+    paddingVertical: 8, paddingHorizontal: 10,
+  },
+  limitedDataText: { fontSize: 11, color: '#fbbf24', lineHeight: 16 },
   inlineNote:  { fontSize: 10, color: '#555', marginTop: 8, fontStyle: 'italic', lineHeight: 15 },
   sectionLabel:{ fontSize: 11, color: '#555', marginBottom: 10,
                  letterSpacing: 0.5, textTransform: 'uppercase' },

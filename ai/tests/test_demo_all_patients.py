@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import signal
 import sys
 import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from ai import demo, recommend
@@ -51,6 +53,24 @@ def _last_sleep_payload(session_id: str = "sid-real", band: str = "healthy",
         "disclaimer": "test",
         "computedAt": "2026-12-24T00:00:00+00:00",
     }
+
+
+def _compressed_readings(count: int, *, step_seconds: float = 0.01,
+                         spo2: float = 95.0, heart_rate: float = 60.0,
+                         hrv: float = 40.0, motion: float = 0.1) -> list[dict]:
+    """Stored-reading rows whose wall-clock ts are compressed (e.g. replay bursts)."""
+    base = datetime(2026, 12, 23, 1, 0, 0, tzinfo=UTC)
+    readings = []
+    for index in range(count):
+        ts = (base + timedelta(seconds=index * step_seconds)).isoformat()
+        readings.append({
+            "ts": ts,
+            "spo2": spo2,
+            "heart_rate": heart_rate,
+            "hrv": hrv,
+            "motion": motion,
+        })
+    return readings
 
 
 class ListPatientIdsTestCase(unittest.TestCase):
@@ -132,9 +152,18 @@ class LatestRecommendationForPatientTestCase(unittest.TestCase):
 
         latest_mock.assert_called_once_with(PATIENT_A, missing_ok=True)
         readings_mock.assert_called_once_with("sid-stored")
-        rec_mock.assert_called_once_with(
-            readings, session_id="sid-stored", patient_id=PATIENT_A
+        rec_mock.assert_called_once()
+        self.assertEqual(
+            rec_mock.call_args.kwargs,
+            {"session_id": "sid-stored", "patient_id": PATIENT_A},
         )
+        timed = rec_mock.call_args.args[0]
+        self.assertEqual(len(timed), 2)
+        self.assertIsNot(timed, readings)
+        stamps = [datetime.fromisoformat(entry["timestamp"]) for entry in timed]
+        self.assertEqual((stamps[1] - stamps[0]).total_seconds(), 30.0)
+        self.assertEqual(timed[0]["timestamp"], timed[0]["ts"])
+        self.assertEqual(timed[0]["spo2"], readings[0]["spo2"])
         self.assertEqual(payload["patientId"], PATIENT_A)
         self.assertEqual(payload["sessionId"], "sid-stored")
         self.assertEqual(payload["band"], "healthy")
@@ -145,8 +174,65 @@ class LatestRecommendationForPatientTestCase(unittest.TestCase):
                 "end": "2026-12-23T07:00:00+00:00",
             },
         )
+        self.assertNotIn("limitedData", payload)
+        self.assertNotIn("quality", payload)
         self.assertNotIn("demoScenario", payload)
         self.assertNotIn("synthetic", payload)
+
+    def test_dense_compressed_session_passes_normal_path(self):
+        """A dense night with compressed stored timestamps passes gates via the epoch timeline."""
+        readings = _compressed_readings(260, step_seconds=0.01)
+        with (
+            patch("ai.recommend.latest_session_for_patient",
+                  return_value="sid-dense"),
+            patch("ai.recommend.session_readings", return_value=readings),
+        ):
+            payload = recommend.latest_recommendation_for_patient(PATIENT_A)
+
+        self.assertIsNotNone(payload)
+        self.assertIsNotNone(payload["band"])
+        self.assertNotIn("limitedData", payload)
+        self.assertNotIn("quality", payload)
+        self.assertNotIn("demoScenario", payload)
+        self.assertNotIn("synthetic", payload)
+        self.assertEqual(payload["patientId"], PATIENT_A)
+        self.assertEqual(payload["sessionId"], "sid-dense")
+        self.assertEqual(payload["window"]["start"], "2026-12-23T01:00:00+00:00")
+        self.assertTrue(payload["window"]["end"].startswith("2026-12-23T01:00:02.59"))
+        json.dumps(payload, allow_nan=False)
+
+    def test_sparse_compressed_session_uses_limited_data_fallback(self):
+        """A sparse 41-row compressed night gets a best-effort real-model band plus quality caveat."""
+        readings = _compressed_readings(
+            41, step_seconds=0.01, spo2=94.0, heart_rate=63.0, hrv=43.0, motion=0.0
+        )
+        with (
+            patch("ai.recommend.latest_session_for_patient",
+                  return_value="sid-sparse"),
+            patch("ai.recommend.session_readings", return_value=readings),
+        ):
+            payload = recommend.latest_recommendation_for_patient(PATIENT_A)
+
+        self.assertIsNotNone(payload)
+        self.assertIsNotNone(payload["band"])
+        self.assertIs(payload["limitedData"], True)
+        quality = payload["quality"]
+        self.assertIs(quality["limitedData"], True)
+        self.assertEqual(quality["reason"], "session shorter than min_tst_h")
+        self.assertEqual(quality["readingsCount"], 41)
+        self.assertAlmostEqual(quality["durationHours"], 40 * 30 / 3600)
+        self.assertAlmostEqual(quality["coverage"], 41 / 40)
+        self.assertEqual(quality["maxGapSeconds"], 30.0)
+        self.assertEqual(quality["minTstHours"], 2.0)
+        self.assertEqual(quality["minValidReadingCoverage"], 0.5)
+        self.assertEqual(quality["maxAllowedGapSeconds"], 60.0)
+        self.assertEqual(payload["patientId"], PATIENT_A)
+        self.assertEqual(payload["sessionId"], "sid-sparse")
+        self.assertIsNotNone(payload["window"])
+        self.assertEqual(payload["window"]["start"], "2026-12-23T01:00:00+00:00")
+        self.assertNotIn("demoScenario", payload)
+        self.assertNotIn("synthetic", payload)
+        json.dumps(payload, allow_nan=False)
 
     def test_returns_none_when_patient_has_no_session(self):
         """No stored session returns None without reading a session or running the model."""
@@ -175,6 +261,14 @@ class LatestRecommendationForPatientTestCase(unittest.TestCase):
 
         self.assertIsNone(payload)
         rec_mock.assert_not_called()
+
+
+class DescribeTestCase(unittest.TestCase):
+    def test_describe_appends_limited_data_marker(self):
+        """Real-session log lines flag limited-data payloads."""
+        base = {"band": "monitor", "p_positive": 0.2, "nightly": {}}
+        self.assertNotIn("limited-data", demo.describe(base))
+        self.assertIn("limited-data", demo.describe({**base, "limitedData": True}))
 
 
 class AllPatientsOneShotTestCase(unittest.TestCase):

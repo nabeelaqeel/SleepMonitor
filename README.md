@@ -52,8 +52,13 @@ synthetic band (`healthy → monitor → apnea`); every other patient —
 `patient2@sleep.com` once their recorded night is ingested, and newly
 registered accounts after their first stored session — receives the band
 computed by the real model from that patient's most recent stored sleep session
-in Postgres (skipped while none exists, so the app keeps `Awaiting nightly
-analysis.`; no synthetic fallback).
+in Postgres. Stored readings are evaluated on a row-order epoch timeline (30 s
+per row) so dense nights pass the normal gates; a night that still fails the
+full-night gates (e.g. the sparse 41-row Garmin replay) is published as a
+best-effort band with `limitedData: true` + `quality` metadata and a visible
+limited-data caveat in the app and Sleep Pattern Report/PDF. Only an account
+with no stored session at all is skipped (app keeps `Awaiting nightly
+analysis.`); no synthetic data is generated for non-demo patients.
 
 ```bash
 # Print what the model says for a synthetic night (healthy | monitor | apnea | rotate)
