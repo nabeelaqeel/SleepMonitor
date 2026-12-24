@@ -1,12 +1,20 @@
-"""Synthetic AI-recommendation demo — shows what the trained model would say.
+"""AI-recommendation demo / all-patient publisher using the trained model.
 
-This module exists ONLY for the demo (the always-on `ai-demo` service in
-docker-compose.aws.yml, or a manual host run). It fabricates a plausible night
-of readings in-process and runs the REAL trained model
-(`ai/nightly_adapter.get_recommendation`), so the band / probability /
-disclaimer it publishes are genuine model outputs for that synthetic night.
-With `--all-patients` it reads the patient accounts from Postgres
-(DATABASE_URL) so every registered patient receives the band.
+This module exists for the demo (the always-on `ai-demo` service in
+docker-compose.aws.yml, or a manual host run). It runs the REAL trained model
+(`ai/nightly_adapter.get_recommendation`) in two modes:
+
+* The seeded demo patient (`AI_DEMO_PATIENT_ID` env, default
+  00000000-0000-0000-0000-000000000002) gets synthetic nights fabricated
+  in-process (healthy / monitor / apnea, rotating by default).
+* Every other registered patient account gets the real post-night
+  recommendation computed from their most recent stored sleep session; a
+  patient with no stored session is skipped (no synthetic fallback).
+
+With `--all-patients` the patient accounts come from Postgres (DATABASE_URL);
+in `--publish-loop` mode the patient list and each patient's latest session
+are re-queried every cycle. Single-patient `--patient-id` mode runs the
+synthetic demo for that one account.
 
 Scenario profiles deliberately mirror the research bands of the trained model
 (3-class AHI boundaries in ai/config/phase2.yaml: healthy < 5, monitor 5–15,
@@ -21,11 +29,11 @@ CLI:
     # print the analysis only — nothing is sent anywhere
     .venv-dev/bin/python -m ai.demo --scenario apnea
 
-    # host one-shot publish to patient/<patient_uuid>/recommendation
+    # host one-shot synthetic publish to patient/<patient_uuid>/recommendation
     .venv-dev/bin/python -m ai.demo --scenario apnea --publish \
         --patient-id <app-user-patientId>
 
-    # fan out to every patient account in Postgres (one QoS 1 message each)
+    # all patients: demo patient synthetic, others last stored session
     .venv-dev/bin/python -m ai.demo --scenario apnea --publish --all-patients
 
     # container/demo mode: the always-on ai-demo service runs this loop with
@@ -34,9 +42,9 @@ CLI:
 
 The published payload's patientId must equal the app account's patientId —
 the app stores recommendations keyed by that field (SleepContext.js), so a
-mismatched id never shows on the Home screen. Each publish carries extra
-`demoScenario` / `synthetic` keys (the app ignores them) to make broker logs
-self-explanatory.
+mismatched id never shows on the Home screen. Synthetic publishes carry extra
+`demoScenario` / `synthetic` keys (the app ignores them); last-sleep publishes
+match the real `ai.recommend` payload with no demo extras.
 """
 
 from __future__ import annotations
@@ -57,12 +65,13 @@ from dotenv import load_dotenv
 
 from .mqtt import publish, recommendation_topic
 from .nightly_adapter import get_recommendation
-from .recommend import recommendation_payload
+from .recommend import latest_recommendation_for_patient, recommendation_payload
 
 EPOCH_SECONDS = 30          # matches ai/config/phase2.yaml features.epoch_seconds
 DEFAULT_EPOCHS = 960        # 8 h night = 960 * 30 s
 SCENARIOS = ("healthy", "monitor", "apnea")
 SCENARIO_SEEDS = {"healthy": 11, "monitor": 22, "apnea": 33}
+DEFAULT_DEMO_PATIENT_ID = "00000000-0000-0000-0000-000000000002"
 
 
 # ─── synthetic night generator ────────────────────────────────────────────────
@@ -250,30 +259,31 @@ def list_patient_ids(dsn: str) -> list[str]:
 # ─── main ────────────────────────────────────────────────────────────────────
 
 def main() -> int:
-    """Argparse entry: run the scenario(s) through the real model — print-only by default, --publish one-shot, or --publish-loop every --interval seconds for the container mode. --all-patients fans out to every patient account in Postgres."""
+    """Argparse entry: run synthetic scenario(s) for the demo patient or fan out to every Postgres patient — print-only by default, --publish one-shot, or --publish-loop every --interval seconds for the container mode. In --all-patients the seeded demo patient keeps synthetic bands while every other account gets its latest stored session's recommendation."""
     # Same convention as ai/session_loader / ai/nightly: env comes from
     # .env.development (MQTT host/auth, AI_DEMO_PATIENT_ID, DATABASE_URL).
     load_dotenv(".env.development")
     parser = argparse.ArgumentParser(
-        description="Synthetic AI-recommendation demo (real model; DB only to "
-                    "enumerate patients with --all-patients)",
+        description="AI-recommendation demo publisher (real model; demo patient "
+                    "synthetic, other --all-patients accounts from their latest "
+                    "stored session)",
     )
     parser.add_argument(
         "--scenario", choices=tuple(SCENARIOS) + ("rotate",), default="rotate",
-        help="synthetic night profile; rotate cycles all three (default)",
+        help="synthetic night profile for the demo patient; rotate cycles all three (default)",
     )
     who = parser.add_mutually_exclusive_group()
     who.add_argument(
         "--all-patients", action="store_true",
-        help="publish one message per patient account in Postgres; re-queried "
-             "every cycle in --publish-loop mode",
+        help="fan out to every patient account in Postgres: the seeded demo "
+             "patient gets synthetic bands, other accounts get their latest "
+             "stored session; re-queried every cycle in --publish-loop mode",
     )
     who.add_argument(
         "--patient-id",
         default=None,
-        help="app-user patientId the payload pretends to belong to "
-             "(default: AI_DEMO_PATIENT_ID env, else 'demo-patient'). Must match "
-             "the account you log into for the band to show on the Home screen",
+        help="app-user patientId the synthetic payload pretends to belong to "
+             f"(default: AI_DEMO_PATIENT_ID env, else {DEFAULT_DEMO_PATIENT_ID})",
     )
     parser.add_argument("--publish", action="store_true",
         help="publish each result to MQTT (default: print only)")
@@ -298,9 +308,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.all_patients and args.topic:
         parser.error("--topic cannot be combined with --all-patients")
-    patient_id = None if args.all_patients else (
-        args.patient_id or os.getenv("AI_DEMO_PATIENT_ID") or "demo-patient"
+    demo_patient_id = (
+        (os.getenv("AI_DEMO_PATIENT_ID") or DEFAULT_DEMO_PATIENT_ID).strip().lower()
+        or DEFAULT_DEMO_PATIENT_ID
     )
+    patient_id = None if args.all_patients else (args.patient_id or demo_patient_id)
     topic = None if args.all_patients else recommendation_topic(patient_id, args.topic)
 
     run_state = {"stop": False}
@@ -320,26 +332,32 @@ def main() -> int:
             time.sleep(1)
         return False
 
-    def one(scenario: str) -> dict | None:
-        """Analyse one scenario through the real model; errors become a stderr note and None instead of crashing the loop."""
+    def one(scenario: str, target_patient_id: str) -> dict | None:
+        """Analyse one synthetic scenario for target_patient_id; errors become a stderr note and None instead of crashing the loop."""
         try:
             return analyse(
                 scenario,
                 epochs=args.epochs,
                 base_seed=args.seed,
                 session_id=str(uuid.uuid4()),
-                patient_id=patient_id or None,
+                patient_id=target_patient_id or None,
             )
         except Exception as e:  # noqa: BLE001 — report any model/config failure per scenario
-            print(f"[ai-demo] scenario={scenario} FAILED: {e}", file=sys.stderr)
+            print(f"[ai-demo] scenario={scenario} FAILED patient={target_patient_id}: {e}",
+                  file=sys.stderr, flush=True)
             return None
 
     def emit(payload: dict, publish_patient_id: str,
              publish_topic: str | None = None) -> None:
         """Log a timestamped verdict line (+ the JSON payload) and publish to MQTT in publish modes, with host/topic/retain from args and env."""
         now = datetime.now(UTC).strftime("%H:%M:%SZ")
-        line = (f"[ai-demo] {now} scenario={payload['demoScenario']:<7} "
-                f"{describe(payload)} patient={publish_patient_id}")
+        scenario = payload.get("demoScenario")
+        if scenario:
+            summary = f"scenario={scenario:<7} {describe(payload)}"
+        else:
+            session_id = payload.get("sessionId") or "?"
+            summary = f"mode=last-sleep session={session_id} {describe(payload)}"
+        line = f"[ai-demo] {now} {summary} patient={publish_patient_id}"
         if args.publish or args.publish_loop:
             host = args.host or os.getenv("MQTT_HOST", "localhost")
             port = args.port or int(os.getenv("MQTT_PORT", "1883"))
@@ -352,15 +370,46 @@ def main() -> int:
         print(line, flush=True)
         print(json.dumps(payload, indent=2, default=str), flush=True)
 
-    def fan_out(base_payload: dict, patients: list[str]) -> None:
-        """Publish one patient-scoped copy per account so payload.patientId matches its topic."""
-        for pid in sorted(patients):
-            payload = copy.deepcopy(base_payload)
-            payload["patientId"] = pid
-            nightly = payload.get("nightly")
-            if isinstance(nightly, dict):
-                nightly["patient_id"] = pid
-            emit(payload, pid)
+    def scope_payload(base_payload: dict, target_patient_id: str) -> dict:
+        """Copy payload with patient-scoped fields pointing at target_patient_id."""
+        payload = copy.deepcopy(base_payload)
+        payload["patientId"] = target_patient_id
+        nightly = payload.get("nightly")
+        if isinstance(nightly, dict):
+            nightly["patient_id"] = target_patient_id
+        return payload
+
+    no_session_warned: set[str] = set()
+
+    def publish_synthetic(scenario: str, target_patient_id: str) -> None:
+        payload = one(scenario, target_patient_id)
+        if payload is None:
+            return
+        try:
+            emit(scope_payload(payload, target_patient_id), target_patient_id)
+        except Exception as e:  # noqa: BLE001 — keep other patients publishing
+            print(f"[ai-demo] publish FAILED patient={target_patient_id}: {e}",
+                  file=sys.stderr, flush=True)
+
+    def publish_last_sleep(target_patient_id: str) -> None:
+        try:
+            payload = latest_recommendation_for_patient(target_patient_id)
+        except Exception as e:  # noqa: BLE001 — per-patient failure must not stop fan-out
+            print(f"[ai-demo] last-sleep FAILED patient={target_patient_id}: {e}",
+                  file=sys.stderr, flush=True)
+            return
+        if payload is None:
+            if target_patient_id not in no_session_warned:
+                print(f"[ai-demo] patient={target_patient_id} has no stored session; skipping",
+                      file=sys.stderr, flush=True)
+                no_session_warned.add(target_patient_id)
+            return
+        no_session_warned.discard(target_patient_id)
+        try:
+            emit(scope_payload(payload, target_patient_id), target_patient_id)
+        except Exception as e:  # noqa: BLE001 — keep other patients publishing
+            print(f"[ai-demo] publish FAILED patient={target_patient_id}: {e}",
+                  file=sys.stderr, flush=True)
 
     def load_patients() -> list[str]:
         """Fetch the current patient directory; raises on DB or DATABASE_URL failure."""
@@ -371,7 +420,8 @@ def main() -> int:
     if args.publish_loop:
         if args.all_patients:
             print(f"[ai-demo] loop: publish every {args.interval}s to all patient "
-                  f"accounts (count re-queried each cycle, retain={bool(args.retain)}, "
+                  f"accounts (demo={demo_patient_id} synthetic, others last-sleep; "
+                  f"count re-queried each cycle, retain={bool(args.retain)}, "
                   f"scenario={args.scenario})", flush=True)
         else:
             print(f"[ai-demo] loop: publish every {args.interval}s to {topic} "
@@ -392,13 +442,15 @@ def main() -> int:
                             print("[ai-demo] warning: no patient accounts found; "
                                   "skipping cycle", file=sys.stderr, flush=True)
                     if patients:
-                        payload = one(scenario)
-                        if payload:
-                            fan_out(payload, patients)
+                        for pid in sorted(patients):
+                            if pid == demo_patient_id:
+                                publish_synthetic(scenario, pid)
+                            else:
+                                publish_last_sleep(pid)
                 else:
-                    payload = one(scenario)
+                    payload = one(scenario, patient_id)
                     if payload:
-                        emit(payload, patient_id, topic)
+                        emit(scope_payload(payload, patient_id), patient_id, topic)
                 if interruptible_sleep(args.interval) or run_state["stop"]:
                     break
         print("[ai-demo] demo loop stopped.", flush=True)
@@ -415,17 +467,20 @@ def main() -> int:
             print("[ai-demo] warning: no patient accounts found; nothing to publish",
                   file=sys.stderr, flush=True)
             return 0
-        for scenario in scenarios:
-            payload = one(scenario)
-            if payload:
-                fan_out(payload, patients)
+        ordered = sorted(patients)
+        if demo_patient_id in ordered:
+            for scenario in scenarios:
+                publish_synthetic(scenario, demo_patient_id)
+        for pid in ordered:
+            if pid != demo_patient_id:
+                publish_last_sleep(pid)
         return 0
 
     # One-shot: print (or --publish) each scenario once, in order.
     for scenario in scenarios:
-        payload = one(scenario)
+        payload = one(scenario, patient_id)
         if payload:
-            emit(payload, patient_id, topic)
+            emit(scope_payload(payload, patient_id), patient_id, topic)
     return 0
 
 

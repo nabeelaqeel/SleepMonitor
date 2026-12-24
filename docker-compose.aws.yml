@@ -127,10 +127,13 @@ services:
     command: ["python", "publisher/echo.py"]
 
   # ── AI recommendation DEMO service (always on) ──
-  # Starts with the normal stack (no profile): loops a synthetic night through
-  # the real trained model and publishes the band to
-  # patient/<patient_uuid>/recommendation for every role='patient' account
-  # each AI_DEMO_INTERVAL seconds (rotate cycles healthy → monitor → apnea).
+  # Starts with the normal stack (no profile). Each cycle it re-queries the DB:
+  # the demo patient (AI_DEMO_PATIENT_ID, default seeded patient@sleep.com)
+  # receives the rotating synthetic scenario through the real trained model
+  # (rotate cycles healthy → monitor → apnea), and every other role='patient'
+  # account gets a recommendation computed from its latest stored sleep session
+  # (none: skip/log) — published to patient/<patient_uuid>/recommendation every
+  # AI_DEMO_INTERVAL seconds.
   #
   # DB credentials come from DATABASE_URL in .env.development (TEST postgres
   # service or DEMO RDS). No depends_on postgres: absent in DEMO mode, and

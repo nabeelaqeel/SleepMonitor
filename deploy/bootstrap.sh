@@ -188,8 +188,12 @@ PATIENT_ID=patient-001
 PATIENT_UUID=00000000-0000-0000-0000-000000000002
 DEVICE_ID=sleepband-001
 
-# AI demo band publisher (always on in the AWS stack) — publishes a synthetic
-# sleep band to every role='patient' account every AI_DEMO_INTERVAL seconds.
+# AI demo band publisher (always on in the AWS stack) — the demo patient below
+# receives the rotating synthetic band; every other role='patient' account gets
+# a recommendation from its latest stored sleep session, each AI_DEMO_INTERVAL
+# seconds.
+# Must equal the app login's UUID (the seeded patient@sleep.com account).
+AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002
 AI_DEMO_INTERVAL=60
 
 CSV_PATH=data/sleep_data_realistic.csv

@@ -29,18 +29,41 @@ band, not per-reading inference.
 through the REAL trained model, so everything it prints/publishes is a genuine
 model output. Scenarios — `healthy`, `monitor`, `apnea` — mirror the three
 research bands by episode cadence and nightly SpO2 profile. `rotate` cycles all
-three in order.
+three in order. `--patient-id` (or the `AI_DEMO_PATIENT_ID` env) targets that
+synthetic band at one account.
+
+With `--all-patients` (the container mode) each cycle splits the fan-out into
+two targets:
+
+| Target | Source | Payload |
+|---|---|---|
+| Demo patient — `AI_DEMO_PATIENT_ID` env, default seeded `patient@sleep.com` (`00000000-0000-0000-0000-000000000002`) | rotating synthetic night (`healthy → monitor → apnea` via `ai.demo`) → real model | demo payload with `demoScenario` / `synthetic` extras (ignored by the app) |
+| Every OTHER `role='patient'` account | that patient's MOST RECENT STORED SLEEP SESSION in Postgres — latest `sessions` row for the patient + its `readings` (`ai/session_loader.py`) → real model | standard `ai/recommend.py` `recommendation_payload` carrying that session's `sessionId`; no `demoScenario` / `synthetic` extras |
+
+- A non-demo patient with no stored sleep session yet is skipped and logged;
+  the app keeps `Awaiting nightly analysis.` — there is no synthetic fallback.
+- The loop re-queries patients and latest sessions each cycle, so a newly
+  ingested night or a newly registered account is picked up within one
+  `AI_DEMO_INTERVAL`; per-patient DB/model errors are logged and isolated (the
+  remaining patients still publish), and a directory DB failure logs and skips
+  the cycle.
+- Other patients include `patient2@sleep.com` once their recorded night is
+  ingested. The demo patient keeps cycling the synthetic band regardless of
+  its stored sessions.
 
 ```bash
 # Local, print only (what the model says for a synthetic night)
 .venv-dev/bin/python -m ai.demo --scenario apnea
 
-# Local, publish to the host broker for one account
+# Local, publish the synthetic band to the host broker for ONE account
+# (--patient-id single-account synthetic mode)
 .venv-dev/bin/python -m ai.demo --scenario monitor --publish \
   --patient-id 00000000-0000-0000-0000-000000000002 --host localhost
 
-# Local, one-shot fan-out to every role='patient' account in Postgres
-# (needs DATABASE_URL in .env.development; --topic is invalid with --all-patients)
+# Local, one-shot --all-patients fan-out (needs DATABASE_URL in
+# .env.development; --topic is invalid with --all-patients): demo patient gets
+# the synthetic scenario, other role='patient' accounts their latest
+# stored-session recommendation (skipped when none exists)
 .venv-dev/bin/python -m ai.demo --scenario apnea --publish --all-patients
 ```
 
@@ -59,16 +82,24 @@ docker compose -f docker-compose.aws.yml --env-file .env.development up -d --bui
 The container runs
 `python -m ai.demo --publish-loop --scenario rotate --interval ${AI_DEMO_INTERVAL:-60} --retain --all-patients`.
 Every `AI_DEMO_INTERVAL` seconds each cycle it re-queries Postgres for every
-`role='patient'` `user_id` and publishes one QoS 1 retained message per patient
-to `patient/<uuid>/recommendation` with payload `patientId` equal to that uuid
-— covering the seeded `patient@sleep.com` and `patient2@sleep.com` accounts as
-well as newly registered patients. A DB failure inside the loop logs and skips
-the cycle; the next interval retries. The service reads `DATABASE_URL` from
-`.env.development` (TEST: the `postgres` service on `:5432`; DEMO: the RDS
-endpoint with `?sslmode=require`; see `docker-compose.aws.yml:6-15`, `:135-137`).
-Manual runs can still target a single account with `--patient-id`. Drops of
-~0.1 probability aside, the bands match the model's real behaviour for the
-staged night.
+`role='patient'` `user_id` and publishes one QoS 1 retained message per account
+to `patient/<uuid>/recommendation` with payload `patientId` equal to that uuid.
+The demo patient (`AI_DEMO_PATIENT_ID` from `.env.development`, default the
+seeded `patient@sleep.com`, `00000000-0000-0000-0000-000000000002`) receives
+the rotating synthetic band; every other patient — `patient2@sleep.com` once
+their recorded night is ingested, plus newly registered accounts after their
+first stored session — receives the band computed by the real model from their
+latest stored session (requires the `users` directory plus `sessions`/
+`readings` rows in the same Postgres; no stored session = skipped/logged, app
+stays on `Awaiting nightly analysis.`). A DB failure inside the loop logs and
+skips the cycle; the next interval retries. The service reads `DATABASE_URL`
+and `AI_DEMO_PATIENT_ID` from `.env.development` via compose
+`env_file` (`docker-compose.aws.yml:43,141-149`; TEST: the `postgres` service
+on `:5432`; DEMO: the RDS endpoint with `?sslmode=require`; see
+`docker-compose.aws.yml:6-15,129-140`). Manual runs can still target a single
+account with `--patient-id` (synthetic band only). Drops of ~0.1 probability
+aside, the demo bands match the model's real behaviour for the staged night,
+and stored-session bands match `ai.recommend` for that session.
 
 > Model artifact: the demo model (`ai/models/rf_phase2.joblib`, ~1.3 MB) is
 > tracked in the repository and baked into every CI-built image, so the
@@ -132,5 +163,8 @@ The message is delivered on `patient/<patient_uuid>/recommendation` with:
 | `ai/classifier.py` | Trained model wrapper (`ai/models/rf_phase2.joblib`) |
 | `ai/nightly_adapter.py` | Session-to-nightly-feature bridge |
 | `ai/nightly.py` | Optional post-night CLI |
+| `ai/recommend.py` | Post-night CLI + `recommendation_payload` / `latest_recommendation_for_patient` |
+| `ai/session_loader.py` | Reads stored `readings` and the latest `sessions` row for a patient |
+| `ai/demo.py` | Always-on demo publisher: synthetic band for `AI_DEMO_PATIENT_ID`, stored-session bands for other patients (`--all-patients`) |
 | `ai/mqtt.py` | Broker publisher used by the AI module only |
 | `ai/config/phase2.yaml` | Band boundaries and feature thresholds |

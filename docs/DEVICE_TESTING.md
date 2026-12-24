@@ -44,9 +44,11 @@ Goal: turn the rows still marked **Untested** / "on-device check pending" in
    stack run `./deploy/sync-mqtt-auth.sh` after any register/link/admin
    change** — the broker ACL is static until re-synced.
 5. **AI demo (always on)** — `sleep-ai-demo` starts with the compose stack and
-   publishes a retained band to every `role='patient'` account every
-   `AI_DEMO_INTERVAL` seconds (seeded `patient@sleep.com` + `patient2@sleep.com`
-   included; `DATABASE_URL` must be set in `.env.development`; see
+   every `AI_DEMO_INTERVAL` seconds publishes a retained band per
+   `role='patient'` account: the demo patient (`AI_DEMO_PATIENT_ID`, default
+   seeded `patient@sleep.com`) from the rotating synthetic night, every other
+   account from its latest stored sleep session in Postgres (skipped/logged
+   while none exists; `DATABASE_URL` must be set in `.env.development`; see
    `ai/README.md`). The legacy `--ai-demo` flag is a deprecated no-op.
 6. **Garmin Connect card** — server must have `GARMIN_KEY_ENC_KEY` set in
    `.env.development` (bootstrap appends it if missing); otherwise
@@ -98,7 +100,7 @@ Mark each row ✅ / ❌ / n-a in the last column; log misses at the bottom.
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | E1 | Open Patient — Alerts while a Critical/Important reading crosses | Event appears with a human reason (e.g. "SpO2 critically low"), matching tier_rules wording | |
-| E2 | Open Patient — Home with the stack running (no flag) | A nightly recommendation renders on every patient account, including `patient@sleep.com` + `patient2@sleep.com` (and newly registered patients), cycling healthy → monitor → apnea | |
+| E2 | Open Patient — Home with the stack running (no flag) | Demo patient (`patient@sleep.com`, `AI_DEMO_PATIENT_ID`) cycles healthy → monitor → apnea from the synthetic night; `patient2@sleep.com` / any other account shows the band computed from its latest stored sleep session once ingested, and `Awaiting nightly analysis.` while none exists (no synthetic fallback); a newly ingested night appears within one `AI_DEMO_INTERVAL` | |
 
 ## F. Report & PDF export (patient — Report)
 

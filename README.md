@@ -45,19 +45,26 @@ Prefer running each service by hand, one terminal at a time from a host venv? Th
 ### AI recommendation demo
 
 The AWS compose stack always includes `sleep-ai-demo`: every `AI_DEMO_INTERVAL`
-seconds (default 60) it publishes a retained band to every `role='patient'`
-account — seeded `patient@sleep.com`, `patient2@sleep.com`, and newly
-registered patients — so the Home screen shows the band with no extra flag.
+seconds (default 60) it publishes a retained band per `role='patient'` account,
+so the Home screen shows the band with no extra flag. The demo patient
+(`AI_DEMO_PATIENT_ID`, default seeded `patient@sleep.com`) receives the rotating
+synthetic band (`healthy → monitor → apnea`); every other patient —
+`patient2@sleep.com` once their recorded night is ingested, and newly
+registered accounts after their first stored session — receives the band
+computed by the real model from that patient's most recent stored sleep session
+in Postgres (skipped while none exists, so the app keeps `Awaiting nightly
+analysis.`; no synthetic fallback).
 
 ```bash
 # Print what the model says for a synthetic night (healthy | monitor | apnea | rotate)
 .venv-dev/bin/python -m ai.demo --scenario apnea
 
-# Or publish to the broker so the app account with that patientId shows the band
+# Or publish the synthetic band for one account (single-account synthetic mode)
 .venv-dev/bin/python -m ai.demo --scenario monitor --publish \
   --patient-id 00000000-0000-0000-0000-000000000002 --host localhost
 
-# Or fan out one-shot to every role='patient' account (needs DATABASE_URL)
+# Or one-shot --all-patients fan-out (needs DATABASE_URL): demo patient gets
+# the synthetic scenario, other patients their latest stored-session band
 .venv-dev/bin/python -m ai.demo --scenario apnea --publish --all-patients
 ```
 

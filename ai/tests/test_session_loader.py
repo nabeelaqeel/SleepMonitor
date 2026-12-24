@@ -41,6 +41,23 @@ class LatestSessionForPatientTestCase(unittest.TestCase):
                     "00000000-0000-0000-0000-000000000002", dsn=TEST_DSN
                 )
 
+    def test_missing_ok_returns_none_when_no_session_exists(self):
+        """missing_ok gives the clean no-session lookup used by the last-sleep fan-out."""
+        cursor = MagicMock()
+        cursor.fetchone.return_value = None
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.cursor.return_value.__enter__.return_value = cursor
+
+        with patch("psycopg2.connect", return_value=conn):
+            self.assertIsNone(
+                latest_session_for_patient(
+                    "00000000-0000-0000-0000-000000000002",
+                    dsn=TEST_DSN,
+                    missing_ok=True,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

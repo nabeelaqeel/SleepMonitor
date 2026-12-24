@@ -93,6 +93,25 @@ def recommendation_payload(result: dict) -> dict:
     }
 
 
+def latest_recommendation_for_patient(patient_id: str) -> dict | None:
+    """Build the real post-night payload from the patient's most recent stored session, or None when none exists."""
+    session_id = latest_session_for_patient(patient_id, missing_ok=True)
+    if session_id is None:
+        return None
+    readings = session_readings(session_id)
+    if not readings:
+        return None
+    result = get_recommendation(
+        readings,
+        session_id=session_id,
+        patient_id=patient_id,
+    )
+    result["session_id"] = session_id
+    result["patient_id"] = patient_id
+    result["window"] = _readings_window(readings)
+    return recommendation_payload(result)
+
+
 def main() -> int:
     """CLI entry: build the payload for the requested session (or the patient's
     latest), print it, and publish to patient/<patient_uuid>/recommendation when --publish."""

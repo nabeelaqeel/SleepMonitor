@@ -6,7 +6,6 @@ The ingest worker keeps this module separate; no writes happen here.
 from __future__ import annotations
 
 import os
-from typing import Any
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -45,8 +44,13 @@ def session_readings(session_id: str, dsn: str | None = None) -> list[dict]:
     return table.to_dict(orient="records")
 
 
-def latest_session_for_patient(patient_id: str, dsn: str | None = None) -> str:
-    """Return the most recent session id for a single patient."""
+def latest_session_for_patient(
+    patient_id: str,
+    dsn: str | None = None,
+    *,
+    missing_ok: bool = False,
+) -> str | None:
+    """Return the most recent session id for a single patient, or None when missing_ok and no session exists."""
     load_dotenv(".env.development")
     dsn = dsn or os.getenv("DATABASE_URL")
     if not dsn:
@@ -67,5 +71,7 @@ def latest_session_for_patient(patient_id: str, dsn: str | None = None) -> str:
         result = cur.fetchone()
 
     if result is None:
+        if missing_ok:
+            return None
         raise RuntimeError(f"No session found for patient_id={patient_id}")
     return str(result[0])

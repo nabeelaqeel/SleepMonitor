@@ -46,19 +46,19 @@ def test_compose_ai_demo_runs_by_default_for_all_patients():
         assert arg in command
     assert "${AI_DEMO_INTERVAL:-60}" in command
     assert "--patient-id" not in command
+    assert "AI_DEMO_PATIENT_ID" not in " ".join(command)
     assert "postgres" not in (svc.get("depends_on") or [])
 
-    assert "AI_DEMO_PATIENT_ID" not in text
+    assert "AI_DEMO_PATIENT_ID" in text
     assert "--profile ai-demo" not in text
     assert "profiles: [ai-demo]" not in text
 
 
-def test_env_example_drops_patient_id_and_keeps_interval():
+def test_env_example_configures_demo_patient_and_interval():
     text = ENV_EXAMPLE.read_text()
     lines = text.splitlines()
     assert "AI_DEMO_INTERVAL=60" in lines
-    assert not any(line.startswith("AI_DEMO_PATIENT_ID=") for line in lines)
-    assert "AI_DEMO_PATIENT_ID" not in text
+    assert "AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002" in lines
 
 
 def test_shell_scripts_parse():
@@ -177,7 +177,7 @@ def test_bootstrap_fresh_env_enables_ai_demo_by_default(tmp_path):
 
     lines = (root / ".env.development").read_text().splitlines()
     assert "AI_DEMO_INTERVAL=60" in lines
-    assert not any(line.startswith("AI_DEMO_PATIENT_ID=") for line in lines)
+    assert "AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002" in lines
     assert not any("<FILL" in line for line in lines if not line.startswith("#"))
 
 
