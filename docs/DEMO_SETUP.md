@@ -303,27 +303,27 @@ read access) until the next sync.
   queues the row (`last_fetch_status='queued'`, `api/db.py:512-547`), and the
   every-minute host cron picks it up: `--queued` selects only rows with
   `status='active' AND last_fetch_status='queued'`
-  (`garmin/patient_job.py:168-180,440-447,537-538`) and runs the same
+  (`garmin/patient_job.py:225-237,501-508,605-606`) and runs the same
   fetch → adapt → publish path, so a new key fetches the current night ~1 min
   after save. This assumes the Garmin cloud already has the night (the watch
   synced in the morning); if Garmin has no data yet the attempt records
   `no_data` — which consumes the `queued` flag, keeps the key `active`
-  (`garmin/patient_job.py:131-146,213-229,266-287`) — and the nightly `--all`
-  run retries it. `--queued --dry-run` writes fixture/CSV only and leaves the
-  statuses `queued` (`garmin/patient_job.py:266-275,356-362`).
+  (`garmin/patient_job.py:135-150,270-286,348-443`) — and the next morning
+  `--all` retry picks it up. `--queued --dry-run` writes fixture/CSV only and
+  leaves the statuses `queued` (`garmin/patient_job.py:324-333,414-420`).
 - **Nightly pull (host cron on the server box):** `garmin/patient_job.py`
   fetches each active patient's previous night via the Personal API, adapts it
   with `garmin/adapter.py` (recorded/batch, `event = unlabeled`), writes raw +
   fixture/CSV under gitignored per-patient dirs, binds device
   `garmin-<patient_uuid>` and publishes once through the unchanged publisher
-  as `p-<patient_uuid>` (`garmin/patient_job.py:290-385`;
+  as `p-<patient_uuid>` (`garmin/patient_job.py:289-443`;
   [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
   `garmin/` stays out of the shared image,
   so the job runs from the repo checkout with the host venv (install
   `api/requirements.txt` + `publisher/requirements.txt` — psycopg2,
   cryptography, paho-mqtt, pandas, numpy, python-dotenv): `patient_job.py`
   launches the unchanged `publisher/publisher.py` as a subprocess
-  (`garmin/patient_job.py:259-290`), so the host venv needs the publisher
+  (`garmin/patient_job.py:289-321`), so the host venv needs the publisher
   deps too. If publisher deps are missing the worker still starts, but the
   publisher subprocess exits non-zero (`ModuleNotFoundError: No module named
   'paho'` in `logs/garmin-worker.log`) and the night records `publish_failed`.
@@ -331,9 +331,9 @@ read access) until the next sync.
   compose container, so before connecting it maps compose-only service names
   to loopback: `DATABASE_URL` host `postgres` → `127.0.0.1`
   (`GARMIN_JOB_DATABASE_URL` still wins when set;
-  `garmin/patient_job.py:150-182,556-572`) and the publisher subprocess's
+  `garmin/patient_job.py:166-185,580-596`) and the publisher subprocess's
   `MQTT_HOST` `broker`/`mosquitto`/empty/unset → `127.0.0.1`
-  (`:155-160,268-300,283`; the publisher's own default is `mosquitto`,
+  (`garmin/patient_job.py:158-163,289-321,304`; the publisher's own default is `mosquitto`,
   `publisher/publisher.py:48`); explicit hosts (LAN IP, `localhost`, DNS name,
   RDS endpoint) pass through. Compose service names only resolve inside the
   compose network; the host reaches the published TEST Postgres
@@ -351,15 +351,15 @@ read access) until the next sync.
   the image deploy (`.github/workflows/ci.yml:274-286`); the script is
   idempotent and repairs `.venv-dev` (creates the venv if missing, bootstraps
   pip via `bootstrap.pypa.io/get-pip.py` when pip is missing;
-  `deploy/garmin-worker-setup.sh:73-133`), installs `api/requirements.txt` +
+  `deploy/garmin-worker-setup.sh:108-168`), installs `api/requirements.txt` +
   `publisher/requirements.txt` when api imports (`psycopg2`, `cryptography`)
   or publisher imports (`paho.mqtt.client`, `pandas`, `numpy`, `dotenv`)
   fail, or the sha256 marker `.venv-dev/.garmin-worker-reqs.sha256` (digest
   over both files) is stale
-  (`deploy/garmin-worker-setup.sh:37-39,57-62,135-162`), and installs/updates
+  (`deploy/garmin-worker-setup.sh:37-39,97,170-198`), and installs/updates
   the two managed cron lines (removes prior lines
   containing `garmin.patient_job` or the managed comment, preserves every
-  other crontab entry; `deploy/garmin-worker-setup.sh:42-51,177-192`). A
+  other crontab entry; `deploy/garmin-worker-setup.sh:42-86,200-227`). A
   setup failure fails the job before the image deploy; a checkout-sync
   failure warns, skips setup and still deploys the prebuilt image
   (`ci.yml:276-286`).
@@ -369,16 +369,30 @@ read access) until the next sync.
   `logs/garmin-worker.log` (`logs/` is gitignored, `.gitignore:62-63`; the
   deploy user cannot write `/var/log`). The installed block (managed comment +
   two lines) is the every-minute queued worker (`flock -n /tmp/garmin-job.lock`
-  prevents overlapping runs) and the nightly `--all` sweep at 07:17 (`--all`
-  selects every active row, queued included,
-  `garmin/patient_job.py:155-166`), both dated `Asia/Kuala_Lumpur` = Garmin
-  sleep calendar date, ROOT expanded to `/opt/SleepMonitor`:
+  prevents overlapping runs) and the `--all` sweep at 07:17, 09:17 and 12:17
+  `Asia/Kuala_Lumpur` — three morning retries so late Garmin cloud syncs are
+  still picked up, each also under `flock -n /tmp/garmin-job.lock`
+  (`deploy/garmin-worker-setup.sh:43-49`). The script converts those MYT hours
+  to server-local cron hours from `date +%z` (`:51-78`; fractional-hour server
+  offsets are rejected): a UTC box gets `17 23,1,4 * * *`, an MYT server
+  `17 7,9,12 * * *`. `--all` is date-idempotent: `list_due_keys(night)`
+  selects `status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR
+  last_fetch_status IS DISTINCT FROM 'ok')` (`garmin/patient_job.py:207-223`),
+  so retries skip patients already `ok` for that date and only retry
+  `no_data`/failures/other nights; with nothing due it prints `no due
+  garmin_keys rows for <night> — nothing to do` and exits 0
+  (`garmin/patient_job.py:613-618`). `--queued` and `--patient-id` are
+  unchanged. Both lines are dated `Asia/Kuala_Lumpur` = Garmin sleep calendar
+  date, ROOT expanded to `/opt/SleepMonitor`:
 
   ```cron
   # SleepMonitor Garmin worker — managed by deploy/garmin-worker-setup.sh
   * * * * * cd /opt/SleepMonitor && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --queued --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1
-  17 7 * * * cd /opt/SleepMonitor && .venv-dev/bin/python -m garmin.patient_job --all --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1
+  17 23,1,4 * * * cd /opt/SleepMonitor && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --all --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1
   ```
+
+  (UTC-server example: the `--all` hours render as `23,1,4`; on an
+  `Asia/Kuala_Lumpur` server the script emits `17 7,9,12 * * *`.)
 
   Dry-run one night first (writes fixture/CSV, skips device/publish/status;
   `--queued --dry-run` leaves the selected rows `queued`):
@@ -392,7 +406,7 @@ read access) until the next sync.
   (`queued` set by key save, then `ok | no_data | auth_failed | rate_limited |
   adapter_refused:<Class> | publish_failed`; `auth_failed` flips the key to
   `invalid` until the patient re-saves it)
-  (`garmin/patient_job.py:131-146,213-229,266-287,290-385`). Post-night AI stays
+  (`garmin/patient_job.py:135-150,270-286,289-443`). Post-night AI stays
   **manual** (`ai.recommend --patient-id <uuid> --publish`).
 
 ---
@@ -440,7 +454,7 @@ flip of the active `DATABASE_URL` line (`docker-compose.aws.yml:6-15,28-33`).
 |---|---|---|---|
 | 1 | Login `doctor@sleep.com` / `1234` | Patients tab | `api/main.py:531-541`, `PatientListScreen.js` |
 | 2 | Watch the Patients tab | Ali Hassan's card shows the LIVE pill while streaming (values = live snapshot) | `LIVE_CONFIG` `app/screens/doctor/PatientListScreen.js:24-26`, `rosterLive.js:35-47` |
-| 3 | Open Ali Hassan → detail | Vitals + Age/Weight/Height/BMI + history + live overlay; session report export | `PatientDetailScreen.js:80-102,295-307,149-161` |
+| 3 | Open Ali Hassan → detail | Vitals + Age/Weight/Height/BMI + history + live overlay; session report export (PDF summary cards read Critical Events / Moderate Events / Low Priority Readings; Current Tier, Tier Distribution and timeline tier column show Moderate / Low Priority, while the QoS topic table keeps raw `sleep/important` / `sleep/normal` topics — `app/config/displayText.js:20-25`, `app/services/exportSessionReport.js:39,91-99,113,120-142`) | `PatientDetailScreen.js:80-102,295-307,149-161` |
 | 4 | Alerts tab | Persisted history merged with live Critical/Important events, no duplicates | `DoctorAlertsScreen.js:55`, `alertHistory.js:19-23` |
 | 5 | Logout → login `patient@sleep.com` / `1234` | Own live readings, timeline, stats | `app/App.js:204-207`, `SleepContext.js:611-631` |
 | 6 | New account via Google | Zeros / `Waiting...` placeholder — by design (no stream is aimed at that account id) | `HomeScreen.js:37-39` |
@@ -610,9 +624,9 @@ single-stream (§8).
   A venv missing the publisher deps records `publish_failed` with
   `ModuleNotFoundError: No module named 'paho'` in that log. Compose-only host
   names are rewritten for the host run — `DATABASE_URL` `postgres` →
-  `127.0.0.1` (`garmin/patient_job.py:163-182,572`) and publisher `MQTT_HOST`
+  `127.0.0.1` (`garmin/patient_job.py:166-185,580-596`) and publisher `MQTT_HOST`
   `broker`/`mosquitto`/empty → `127.0.0.1`
-  (`garmin/patient_job.py:155-160,283`); explicit hosts pass through. A host
+  (`garmin/patient_job.py:158-163,304`); explicit hosts pass through. A host
   job still logging `[Errno -3] Temporary failure in name resolution`
   (broker connect retried 10×, `publisher/publisher.py:153-162`) records
   `publish_failed` — verify the checkout is current and `MQTT_HOST` resolves

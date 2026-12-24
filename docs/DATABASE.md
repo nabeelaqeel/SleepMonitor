@@ -230,13 +230,13 @@ upgrade on API start):
 | `status` | VARCHAR(16) NOT NULL, default `'active'` | `CHECK (status IN ('active', 'invalid'))` — `invalid` only after HTTP 401/403 from Garmin; re-saving the key resets to `active` |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last key save |
 | `last_fetch_at` / `last_fetch_night` | TIMESTAMPTZ / DATE | Last nightly job attempt and its sleep calendar date |
-| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:512-547`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:131-146,213-229,266-287`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:168-180,440-447,537-550`; `docs/DEMO_SETUP.md` §6.2) |
+| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:512-547`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:135-150,270-286,289-443`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`; `docs/DEMO_SETUP.md` §6.2). The three morning `--all` retries select only due rows via `list_due_keys(night)` (`status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`; `garmin/patient_job.py:70-71,207-223,607-608`): rows already `ok` for that night are skipped, `no_data`/failures/other nights retry, and an empty due set prints `no due garmin_keys rows for <night> — nothing to do` exit 0 (`:613-618`). |
 
 The API's `/garmin/key|status` endpoints are patient-only and return only
 `key_last4` + status fields (`api/main.py:560-608`, `api/db.py:512-600`); the
 plaintext key exists only inside the PUT request (encrypted immediately) and
 inside the nightly host job (decrypted in memory just before the token
-exchange, `garmin/patient_job.py:108-124`). Secrets env names:
+exchange, `garmin/patient_job.py:116-132`). Secrets env names:
 `MQTT_AUTH_SECRET` and `GARMIN_KEY_ENC_KEY` (`api/config.py:41-47`,
 `.env.example:42-46,81-84`).
 

@@ -43,7 +43,7 @@ topic with `parseTopic` and consumes the payload. Legacy un-namespaced topics
 | `patientId` | string | Yes | Identifies the monitored patient. In the live app this is the patient's **app account UUID** (e.g. `00000000-0000-0000-0000-000000000002`); it must equal the topic's patient segment (ingest drops a mismatch, `ingest/worker.py:166-172`) and patient-mode state gates on it (`app/context/SleepContext.js:355-357`). The doctor roster matches devices, not `patientId` (`docs/DEMO_SETUP.md` §4) |
 | `seq` | number | Yes | Monotonic per-session counter starting at 0. Gaps reveal QoS 0 loss |
 | `publishedAt` | number | Yes | Publish time as epoch milliseconds. Enables real end-to-end latency (`ts - published_at`) |
-| `tier` | string | Yes | `"Critical"` / `"Important"` / `"Normal"` / `"Background"` — drives all UI logic |
+| `tier` | string | Yes | `"Critical"` / `"Important"` / `"Normal"` / `"Background"` — drives all UI logic. Raw wire/topic strings; display labels map Important → **Moderate** and Normal → **Low Priority** (`TIER_LONG_LABELS`, `app/config/displayText.js:20-25`), including session PDF cards/timeline (`Critical Events` / `Moderate Events` / `Low Priority Readings`) while the QoS topic table keeps raw topic strings (`app/services/exportSessionReport.js:39,91-99,113,120-142`) |
 | `spo2` | number | Yes | Blood oxygen saturation (%) |
 | `heartRate` | number | Yes | Heart rate in BPM |
 | `hrv` | number | Yes | Heart rate variability — RMSSD in milliseconds |
@@ -273,10 +273,17 @@ python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<
 > `garmin/patient_job.py` (`docs/design/real-use-hardening.md` §C).
 > The job has two host-cron modes: `--queued` (every minute, `flock`) selects
 > rows with `status='active' AND last_fetch_status='queued'`
-> (`garmin/patient_job.py:168-180,440-447,537-538`) — the flag set by
-> `PUT /garmin/key` on save/re-save (`api/db.py:512-547`) — and `--all` sweeps
-> active rows nightly (`docs/DEMO_SETUP.md` §6.2). `--queued --dry-run` leaves
-> the selected rows `queued` (`garmin/patient_job.py:266-275`).
+> (`garmin/patient_job.py:225-237,501-508,605-606`) — the flag set by
+> `PUT /garmin/key` on save/re-save (`api/db.py:512-547`) — and `--all` runs
+> at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur` (three morning retries
+> converted to server-local cron hours; `docs/DEMO_SETUP.md` §6.2) over only
+> due rows: `list_due_keys(night)` selects `status='active' AND
+> (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT
+> FROM 'ok')` (`garmin/patient_job.py:207-223,607-608`), so retries skip
+> patients already `ok` for that date and retry `no_data`/failures/other
+> nights; no due rows prints `no due garmin_keys rows for <night> — nothing
+> to do` exit 0 (`:613-618`). `--queued --dry-run` leaves the selected rows
+> `queued` (`:324-333,414-420`); `--patient-id` is unchanged (`:599-604`).
 
 ### Column Headers
 
@@ -338,10 +345,10 @@ minute, spo2, hr, hrv, motion, event
   (`tests/test_dual_stream.py`). The launcher `deploy/watch-up.sh` starts both
   watch containers from `deploy/watches.conf` (`docs/DEMO_SETUP.md` §7.4).
 - Per-patient Garmin nights fetched by the job (`--queued` within ~1 min of a
-  key save via `last_fetch_status='queued'`, `api/db.py:512-547`, or the
-  nightly `--all`) live under gitignored
+  key save via `last_fetch_status='queued'`, `api/db.py:512-547`, or a morning
+  `--all` retry) live under gitignored
   `data/garmin/patients/<uuid>/<night>.json|.csv` and publish as device
-  `garmin-<full-uuid>` (`garmin/patient_job.py:107-109,290-385`); the replayed
+  `garmin-<full-uuid>` (`garmin/patient_job.py:111-113,289-443`); the replayed
   CSV keeps the same `minute,spo2,hr,hrv,motion,event` contract above.
 
 ---

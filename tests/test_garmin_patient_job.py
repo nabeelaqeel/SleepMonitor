@@ -138,21 +138,38 @@ class FakeStore:
         *,
         device_conflicts: set[str] | None = None,
         row_status: dict[str, tuple[str, str | None]] | None = None,
+        fetch_nights: dict[str, str | None] | None = None,
     ):
         self.records = {record.patient_id: record for record in records}
         self.active = list(records)
         self.device_conflicts = device_conflicts or set()
         self.device_binds: list[tuple[str, str]] = []
         self.outcomes: list[dict[str, Any]] = []
+        self.due_dates: list[str] = []
         # patient_id -> (status, last_fetch_status); unset rows are active.
         defaults = {record.patient_id: ("active", None) for record in records}
         self.row_status = defaults | (row_status or {})
+        self.fetch_nights = {
+            record.patient_id: None for record in records
+        } | (fetch_nights or {})
 
     def list_active_keys(self) -> list[patient_job.KeyRecord]:
         return [
             record
             for record in self.active
             if self.row_status[record.patient_id][0] == "active"
+        ]
+
+    def list_due_keys(self, calendar_date: str) -> list[patient_job.KeyRecord]:
+        self.due_dates.append(calendar_date)
+        return [
+            record
+            for record in self.active
+            if self.row_status[record.patient_id][0] == "active"
+            and not (
+                self.fetch_nights.get(record.patient_id) == calendar_date
+                and self.row_status[record.patient_id][1] == "ok"
+            )
         ]
 
     def list_queued_keys(self) -> list[patient_job.KeyRecord]:
@@ -185,6 +202,7 @@ class FakeStore:
             "invalid" if invalidate_key else current,
             status,
         )
+        self.fetch_nights[patient_id] = night
 
 
 def new_enc_key() -> str:
@@ -1018,17 +1036,171 @@ def test_cli_main_dry_run_skips_side_effects(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "patients" / PATIENT_ID / f"{NIGHT}.csv").is_file()
 
 
-def test_cli_main_all_with_no_active_keys_is_noop(tmp_path, monkeypatch, capsys):
+# ── --all due selection (idempotent nightly cron retries) ───
+
+
+def test_list_due_keys_includes_retryable_rows_and_excludes_ok_for_date():
+    enc_key = new_enc_key()
+    ids = [f"{n:08d}-0000-4000-8000-000000000000" for n in range(1, 9)]
+    records = [make_record(pid, enc_key=enc_key) for pid in ids]
+    store = FakeStore(
+        records,
+        row_status={
+            ids[0]: ("active", None),
+            ids[1]: ("active", "ok"),
+            ids[2]: ("active", "no_data"),
+            ids[3]: ("active", "publish_failed"),
+            ids[4]: ("active", "rate_limited"),
+            ids[5]: ("active", "queued"),
+            ids[6]: ("active", "ok"),
+            ids[7]: ("invalid", "ok"),
+        },
+        fetch_nights={
+            ids[1]: "2026-12-22",
+            ids[2]: NIGHT,
+            ids[3]: NIGHT,
+            ids[4]: NIGHT,
+            ids[5]: NIGHT,
+            ids[6]: NIGHT,
+            ids[7]: NIGHT,
+        },
+    )
+
+    due = store.list_due_keys(NIGHT)
+
+    assert [record.patient_id for record in due] == ids[:6]
+    assert store.due_dates == [NIGHT]
+
+
+def test_postgres_store_list_due_keys_query_filters_active_and_not_ok_for_date(
+    monkeypatch,
+):
+    executed: list[tuple[str, object]] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return [(PATIENT_ID, memoryview(b"cipher"))]
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    fake_psycopg2 = types.SimpleNamespace(connect=lambda _dsn: FakeConnection())
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_psycopg2)
+    store = patient_job.PostgresKeyStore("postgresql://unused")
+
+    assert store.list_due_keys(NIGHT) == [
+        patient_job.KeyRecord(patient_id=PATIENT_ID, api_key_enc=b"cipher")
+    ]
+    sql, params = executed[-1]
+    normalised = " ".join(sql.split())
+    assert "status = 'active'" in normalised
+    assert "last_fetch_night IS DISTINCT FROM %s::date" in normalised
+    assert "last_fetch_status IS DISTINCT FROM 'ok'" in normalised
+    assert "ORDER BY patient_id" in normalised
+    assert params == (NIGHT,)
+
+
+def test_cli_main_all_processes_due_rows_and_skips_ok_night(
+    tmp_path, monkeypatch, capsys
+):
     monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    already_ok = make_record(PATIENT_ID, enc_key=enc_key)
+    due_other_night = make_record(OTHER_PATIENT_ID, enc_key=enc_key)
+    store = FakeStore(
+        [already_ok, due_other_night],
+        row_status={
+            PATIENT_ID: ("active", "ok"),
+            OTHER_PATIENT_ID: ("active", "ok"),
+        },
+        fetch_nights={PATIENT_ID: NIGHT, OTHER_PATIENT_ID: "2026-12-22"},
+    )
+    transport = FakeTransport(data_responses(make_raw()))
+
     code = patient_job.main(
         ["--all", "--date", NIGHT],
-        store=FakeStore([]),
+        store=store,
+        transport=transport,
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [f"{OTHER_PATIENT_ID} {NIGHT} ok"]
+    assert store.due_dates == [NIGHT]
+    assert [outcome["patient_id"] for outcome in store.outcomes] == [OTHER_PATIENT_ID]
+    assert store.row_status[PATIENT_ID] == ("active", "ok")
+    assert store.fetch_nights[PATIENT_ID] == NIGHT
+
+
+def test_cli_main_all_with_no_active_keys_prints_summary_and_exits_zero(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    store = FakeStore([])
+
+    code = patient_job.main(
+        ["--all", "--date", NIGHT],
+        store=store,
         enc_key=new_enc_key(),
         raw_root=tmp_path / "raw",
         patients_root=tmp_path / "patients",
     )
+
     assert code == 0
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert f"no due garmin_keys rows for {NIGHT}" in captured.out
+    assert store.due_dates == [NIGHT]
+
+
+def test_cli_main_all_when_every_row_ok_for_date_is_noop(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(patient_job, "DEFAULT_ENV_FILE", tmp_path / "missing.env")
+    enc_key = new_enc_key()
+    record = make_record(enc_key=enc_key)
+    store = FakeStore(
+        [record],
+        row_status={PATIENT_ID: ("active", "ok")},
+        fetch_nights={PATIENT_ID: NIGHT},
+    )
+
+    class FailOnFetchTransport:
+        def __call__(self, *_args, **_kwargs):
+            raise AssertionError("already-ok night must not re-fetch")
+
+    code = patient_job.main(
+        ["--all", "--date", NIGHT],
+        store=store,
+        transport=FailOnFetchTransport(),
+        publish=lambda _csv, _pid: True,
+        enc_key=enc_key,
+        raw_root=tmp_path / "raw",
+        patients_root=tmp_path / "patients",
+    )
+
+    assert code == 0
+    assert f"no due garmin_keys rows for {NIGHT}" in capsys.readouterr().out
+    assert store.due_dates == [NIGHT]
+    assert store.outcomes == []
 
 
 # ── --queued selection and status consumption ────────────────

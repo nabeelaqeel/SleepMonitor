@@ -94,19 +94,19 @@ owner currently pushes to `staging` directly, which is fine for the FYP flow.
    on branch `staging` with pull access to GitHub (the `deploy-staging` job
    runs `git fetch --all --prune && git checkout staging && git pull --ff-only`
    on every push, ci.yml:276). The host also needs `python3` (with
-   `python3-venv`), `crontab` (cron), `flock` (util-linux, used by the
-   every-minute cron line, `deploy/garmin-worker-setup.sh:43`), `sha256sum`
+   `python3-venv`), `crontab` (cron), `flock` (util-linux, used by both
+   managed cron lines, `deploy/garmin-worker-setup.sh:43-44`), `sha256sum`
    (coreutils), and outbound HTTPS to `bootstrap.pypa.io` for the get-pip.py
-   pip bootstrap when a venv has no pip (`deploy/garmin-worker-setup.sh:73-106`;
-   preflight checks at `:57-60,115`). The script installs both requirement
+   pip bootstrap when a venv has no pip (`deploy/garmin-worker-setup.sh:108-141`;
+   preflight checks at `:92-95,159-168`). The script installs both requirement
    sets (`api/requirements.txt` + `publisher/requirements.txt`) into
    `.venv-dev` with `pip`; the worker also runs `publisher/publisher.py` as a
    subprocess, so publisher deps are required on the host venv too. The
    host-run worker rewrites compose-only service names before use —
    `DATABASE_URL` host `postgres` → `127.0.0.1`
-   (`garmin/patient_job.py:163-182,572`) and
+   (`garmin/patient_job.py:166-185,580-596`) and
    the publisher subprocess's `MQTT_HOST` `broker`/`mosquitto`/empty →
-   `127.0.0.1` (`garmin/patient_job.py:155-160,283`); explicit hosts pass
+   `127.0.0.1` (`garmin/patient_job.py:158-163,304`); explicit hosts pass
    through — so the synced `.env.development` can keep the compose values
    while the host reaches published TEST Postgres `127.0.0.1:5432` and broker
    `127.0.0.1:1883` (without it: `[Errno -3] Temporary failure in name
@@ -184,27 +184,38 @@ What `deploy/garmin-worker-setup.sh` does (idempotent, `--dry-run` /
 `--help` at `:10-21`):
 
 - **Venv:** `.venv-dev/bin/python` present or created with `python3 -m venv`
-  (`:108-122`).
+  (`:143-157`).
 - **Pip:** present, or bootstrapped from `https://bootstrap.pypa.io/get-pip.py`
-  (curl, python urllib fallback; `:73-106`).
+  (curl, python urllib fallback; `:108-141`).
 - **Deps:** runs `.venv-dev/bin/python -m pip install -q -r
   api/requirements.txt -r publisher/requirements.txt` when api imports
   (`psycopg2`, `cryptography`) or publisher imports (`paho.mqtt.client`,
   `pandas`, `numpy`, `dotenv` — `patient_job.py` runs `publisher.py` as a
   subprocess) fail, or the sha256 marker `.venv-dev/.garmin-worker-reqs.sha256`
   (digest over both files) does not match the current `api/requirements.txt`
-  + `publisher/requirements.txt` (`:37-39,57-62,135-162`). Missing publisher
+  + `publisher/requirements.txt` (`:37-39,97,170-198`). Missing publisher
   deps surface as `publish_failed` in the job log
   (`ModuleNotFoundError: No module named 'paho'`).
-- **Logs dir:** creates repo-local `logs/` (`:165-175`; gitignored,
+- **Logs dir:** creates repo-local `logs/` (`:205-209`; gitignored,
   `.gitignore:62-63`; Ubuntu deploy users cannot write `/var/log`).
 - **Crontab:** removes prior lines containing `garmin.patient_job` or the
   managed comment, renders the managed block with absolute ROOT, and writes
-  it only if changed (`cmp -s`; `:42-51,177-192`). The two lines are the
+  it only if changed (`cmp -s`; `:80-86,200-227`). The two lines are the
   every-minute `--queued` worker with `flock -n /tmp/garmin-job.lock` and the
-  nightly `17 7 * * *` `--all` sweep, both `--date
-  "$(TZ=Asia/Kuala_Lumpur date +\%F)"`, both redirecting to
-  `logs/garmin-worker.log` (`:42-44`).
+  `--all` sweep at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur` (three morning
+  retries for late Garmin cloud syncs), each also under
+  `flock -n /tmp/garmin-job.lock`; the script converts the MYT hours to
+  server-local cron hours from `date +%z` — a UTC box gets `17 23,1,4 * * *`,
+  an MYT server `17 7,9,12 * * *`, and fractional-hour server offsets are
+  rejected (`:43-78`). Both lines use `--date
+  "$(TZ=Asia/Kuala_Lumpur date +\%F)"` and redirect to
+  `logs/garmin-worker.log` (`:42-44`). `--all` selects only due rows:
+  `list_due_keys(night)` filters `status='active' AND (last_fetch_night IS
+  DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`
+  (`garmin/patient_job.py:70-71,207-223,607-608`), so retries skip patients
+  already `ok` for the date and retry `no_data`/failures/other nights; no due
+  rows prints `no due garmin_keys rows for <night> — nothing to do` and exits
+  0 (`:613-618`). `--queued` and `--patient-id` are unchanged.
 
 `deploy-production` is unchanged: no checkout sync, no worker setup — the
 single-line ssh call (ci.yml:307-308).

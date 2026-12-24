@@ -237,7 +237,7 @@ measured delivery and estimated latency.
 | Recreate after env/code edits | Re-run `up -d --build` — compose only remakes changed containers |
 | After account/link changes | `./deploy/sync-mqtt-auth.sh` (regenerates `mosquitto/passwd` + `mosquitto/acl`, SIGHUP reload; `--dry-run` / `--no-reload` flags) |
 | Start/stop simulated watches | `./deploy/watch-up.sh --all` / `./deploy/watch-down.sh --all` (`deploy/watches.conf`, containers `sleep-pub-<device>`) |
-| Garmin nightly pull (host cron) | `.venv-dev/bin/python -m garmin.patient_job --all --date YYYY-MM-DD` (see `docs/DEMO_SETUP.md` §6.2) |
+| Garmin nightly pull (host cron) | `.venv-dev/bin/python -m garmin.patient_job --all --date YYYY-MM-DD` — date-idempotent: skips patients already `ok` for that date; managed cron retries at 07:17/09:17/12:17 `Asia/Kuala_Lumpur` (UTC box `17 23,1,4 * * *`, MYT `17 7,9,12 * * *`; see `docs/DEMO_SETUP.md` §6.2) |
 | Install/repair Garmin worker + cron lines | `./deploy/garmin-worker-setup.sh [--dry-run]` — runs automatically in `deploy-staging` on each push to `staging`; installs `api/requirements.txt` + `publisher/requirements.txt` into `.venv-dev`; logs to repo-local `logs/garmin-worker.log` (see `docs/DEMO_SETUP.md` §6.2, `docs/CI_CD.md`) |
 
 Authenticated tap of the live pipeline (the broker is locked, so anonymous

@@ -205,11 +205,20 @@ malformed (`api/main.py:259-276`).
 - The host job records outcomes on `last_fetch_at` / `last_fetch_night` /
   `last_fetch_status` (`queued` is set by `PUT /garmin/key`, then the worker
   writes `ok | no_data | auth_failed | rate_limited | adapter_refused:<Class> |
-  publish_failed`; `garmin/patient_job.py:131-146,213-229,440-447,537-538`);
+  publish_failed`; `garmin/patient_job.py:135-150,270-286,289-443`);
   HTTP 401/403 flips `status` to `invalid` until the patient saves a key
   again, which resets it to `active` and re-queues the fetch. The
   every-minute `--queued` host cron (`docs/DEMO_SETUP.md` §6.2) consumes the
-  `queued` flag; `--queued --dry-run` leaves it `queued`.
+  `queued` flag (`garmin/patient_job.py:225-237,605-606`); `--queued --dry-run`
+  leaves it `queued` (`:324-333,414-420`). The `--all` sweep runs at 07:17,
+  09:17 and 12:17 `Asia/Kuala_Lumpur` (three morning retries, converted to
+  server-local cron hours) and is date-idempotent: `list_due_keys(night)`
+  selects `status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR
+  last_fetch_status IS DISTINCT FROM 'ok')` (`:70-71,207-223,607-608`), so it
+  skips rows already `ok` for that night and retries `no_data`/failures/other
+  nights; with nothing due it prints `no due garmin_keys rows for <night> —
+  nothing to do` and exits 0 (`:613-618`). `--patient-id` is unchanged
+  (`:599-604`).
 
 ---
 

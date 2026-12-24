@@ -41,13 +41,48 @@ LOGS="$ROOT/logs"
 
 CRON_COMMENT='# SleepMonitor Garmin worker — managed by deploy/garmin-worker-setup.sh'
 CRON_QUEUED_TMPL='* * * * * cd @ROOT@ && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --queued --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1'
-CRON_ALL_TMPL='17 7 * * * cd @ROOT@ && .venv-dev/bin/python -m garmin.patient_job --all --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1'
+CRON_ALL_TMPL='17 @HOURS@ * * * cd @ROOT@ && flock -n /tmp/garmin-job.lock .venv-dev/bin/python -m garmin.patient_job --all --date "$(TZ=Asia/Kuala_Lumpur date +\%F)" >> logs/garmin-worker.log 2>&1'
+
+# Garmin cloud data can still be syncing at the first MYT morning attempt;
+# --all skips patients already ok for the date and retries the rest.
+MYT_UTC_OFFSET_HOURS=8
+MYT_ALL_HOURS=(7 9 12)
+
+server_utc_offset_hours() {
+  local raw="${1:-$(date +%z)}"
+  raw="${raw//:/}"
+  [[ "$raw" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || return 1
+  local sign="${BASH_REMATCH[1]}"
+  local hh=$((10#${BASH_REMATCH[2]}))
+  local mm=$((10#${BASH_REMATCH[3]}))
+  # Cron hour lists cannot represent a fractional-hour server offset.
+  [ "$mm" -eq 0 ] || return 1
+  if [ "$sign" = "-" ]; then
+    printf '%s\n' "$((-hh))"
+  else
+    printf '%s\n' "$hh"
+  fi
+}
+
+cron_all_hours() {
+  local server_offset_hours="$1"
+  local out="" target hour
+  for target in "${MYT_ALL_HOURS[@]}"; do
+    hour=$(( ((target - MYT_UTC_OFFSET_HOURS + server_offset_hours) % 24 + 24) % 24 ))
+    out="${out:+$out,}$hour"
+  done
+  printf '%s\n' "$out"
+}
+
+SERVER_UTC_OFFSET_HOURS="$(server_utc_offset_hours)" || die "unsupported server timezone offset from 'date +%z' — whole-hour offsets only"
+CRON_ALL_HOURS="$(cron_all_hours "$SERVER_UTC_OFFSET_HOURS")"
 
 render_cron_block() {
-  local root="$1"
+  local root="$1" all_line
+  all_line="${CRON_ALL_TMPL//@HOURS@/$CRON_ALL_HOURS}"
   printf '%s\n' "$CRON_COMMENT"
   printf '%s\n' "${CRON_QUEUED_TMPL//@ROOT@/$root}"
-  printf '%s\n' "${CRON_ALL_TMPL//@ROOT@/$root}"
+  printf '%s\n' "${all_line//@ROOT@/$root}"
 }
 
 die_pip() {

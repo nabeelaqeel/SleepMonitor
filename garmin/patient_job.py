@@ -67,6 +67,9 @@ class KeyStore(Protocol):
     def list_active_keys(self) -> list[KeyRecord]:
         """Return every garmin_keys row with status='active'."""
 
+    def list_due_keys(self, calendar_date: str) -> list[KeyRecord]:
+        """Return active rows not already fetched ``ok`` for ``calendar_date``."""
+
     def list_queued_keys(self) -> list[KeyRecord]:
         """Return every active garmin_keys row queued by a key save."""
 
@@ -195,6 +198,24 @@ class PostgresKeyStore:
             cur.execute(
                 "SELECT patient_id::text, api_key_enc FROM garmin_keys "
                 "WHERE status = 'active' ORDER BY patient_id"
+            )
+            return [
+                KeyRecord(patient_id=row[0], api_key_enc=bytes(row[1]))
+                for row in cur.fetchall()
+            ]
+
+    def list_due_keys(self, calendar_date: str) -> list[KeyRecord]:
+        import psycopg2
+
+        with psycopg2.connect(self._dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT patient_id::text, api_key_enc FROM garmin_keys "
+                "WHERE status = 'active' "
+                # IS DISTINCT FROM keeps NULL last_fetch_night/status rows due.
+                "AND (last_fetch_night IS DISTINCT FROM %s::date "
+                "OR last_fetch_status IS DISTINCT FROM 'ok') "
+                "ORDER BY patient_id",
+                (calendar_date,),
             )
             return [
                 KeyRecord(patient_id=row[0], api_key_enc=bytes(row[1]))
@@ -472,7 +493,10 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument(
         "--all",
         action="store_true",
-        help="process every garmin_keys row whose status is active",
+        help=(
+            "process active garmin_keys rows not already fetched ok for "
+            "--date (safe for cron retries)"
+        ),
     )
     selection.add_argument(
         "--queued",
@@ -581,7 +605,7 @@ def main(
         elif args.queued:
             records = store.list_queued_keys()
         else:
-            records = store.list_active_keys()
+            records = store.list_due_keys(night)
     except Exception as exc:  # noqa: BLE001 - driver/DB errors
         print(f"error: could not read garmin_keys ({type(exc).__name__})", file=sys.stderr)
         return 2
@@ -590,7 +614,7 @@ def main(
         if args.queued:
             print("no queued garmin_keys rows — nothing to do")
         else:
-            log.info("no active garmin_keys rows — nothing to do")
+            print(f"no due garmin_keys rows for {night} — nothing to do")
         return 0
 
     outcomes = run_job(
