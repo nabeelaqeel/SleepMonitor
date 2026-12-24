@@ -335,9 +335,9 @@ SleepMonitor/
 │   ├── app.json                      # Expo config (new arch enabled, package IDs)
 │   ├── .env.example                  # EXPO_PUBLIC_BROKER_IP + EXPO_PUBLIC_API_URL templates
 │   ├── auth/
-│   │   └── apiAuth.js                # DB-backed login (POST /auth/login via api/), AsyncStorage session + JWT
+│   │   └── apiAuth.js                # DB-backed login (POST /auth/login via api/), AsyncStorage session + JWT, latest-readings fetch
 │   ├── context/
-│   │   └── SleepContext.js           # Global MQTT state — useSleep() hook
+│   │   └── SleepContext.js           # Global MQTT state + persisted latest-session seed — useSleep() hook
 │   ├── services/
 │   │   ├── mqttService.js            # Paho WebSocket MQTT client + publish()
 │   │   ├── exportSessionReport.js    # Session PDF builder + native share (patient + doctor)
@@ -354,7 +354,7 @@ SleepMonitor/
 │   │   └── useNow.js                 # 1 s re-render tick (LIVE badges, last seen)
 │   └── screens/
 │       ├── LoginScreen.js
-│       ├── HomeScreen.js             # Live vitals + SpO2 sparkline (patient)
+│       ├── HomeScreen.js             # Live vitals + SpO2 sparkline; persisted last night on focus (patient)
 │       ├── AlertsScreen.js           # Event log (thin wrapper around EventLog)
 │       ├── ReportScreen.js           # Session statistics + PDF export (patient)
 │       ├── NetworkScreen.js          # Broker status + measured metrics (patient)

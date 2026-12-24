@@ -5,8 +5,8 @@ MQTT → Postgres → app data path, which account sees what on screen, and the
 one-server runbook for demo day. Audience: the project owner presenting, and
 evaluators reading the repo.
 
-**Last updated:** 2026-12-23
-**Branch:** `feature/auto-worker-deploy` (automatic host worker setup via `deploy/garmin-worker-setup.sh` on each `staging` deploy; base `feature/garmin-auto-fetch` — auto-fetch on key save: `last_fetch_status='queued'`, `patient_job --queued` worker + host cron)
+**Last updated:** 2026-12-24
+**Branch:** `feature/patient-latest-load` (persisted latest-session load: `GET /readings/latest` + app seed on patient mount / Home focus; base `feature/auto-worker-deploy`)
 
 > **Cross-references:** database/ingest internals live in
 > [`DATABASE.md`](DATABASE.md), login + seeded accounts + MQTT credential
@@ -106,7 +106,7 @@ block (`api/main.py:198-215`).
 | 5. Topics | `publisher/publisher.py:213,253,279` | `patient/<PATIENT_ID>/sleep/<tier>` (`session/start\|end` at :213, Last Will :138); stats to `patient/<PATIENT_ID>/sleep/background` (:279). Latency probe: app → `patient/<own-uuid>/qos/ping`, `publisher/echo.py:54-69` → `patient/<uuid>/qos/pong`; recommendation `patient/<uuid>/recommendation` (`ai/mqtt.py:23-30`) |
 | 6. Ingest | `ingest/worker.py:136-172,209` | Subscribes `patient/+/sleep/#` (QoS 2) + `patient/+/session/#` (QoS 1); topic patient is authoritative, payload `patientId` mismatch dropped (:166-172); drops seq-less stats (:209); idempotent on `(session_id, seq)` (:17); measures QoS-0 loss at session end as `missing = expected − received` (`ingest/db.py:148-196`, `docs/DATABASE.md:344`) |
 | 7. Postgres | `postgres/init/01_schema.sql:73,96` | `readings` and `alerts` (Critical/Important only, `UNIQUE (session_id, seq)`); alert bulk-insert `ingest/db.py:126-146` |
-| 8. API | `api/main.py` | FastAPI surfaces: `GET /patients` roster (:531-541), `GET /alerts` (:544-557), auth endpoints, `GET /auth/mqtt-credentials` (:444-461), device registry `/devices*` (:479-528), `/garmin/*` (:560-608) |
+| 8. API | `api/main.py` | FastAPI surfaces: `GET /patients` roster (:531-541), `GET /alerts` (:544-557), auth endpoints, `GET /auth/mqtt-credentials` (:444-461), device registry `/devices*` (:479-528), latest session snapshot `GET /readings/latest` (:562-576), `/garmin/*` (:579-628) |
 | 9. App | `app/App.js:180-212` | `<SleepProvider>` mounts per role: doctor/admin (no `patientId`), patient (`patientId={user.patientId \|\| user.id}` :204-207) with `mqttCredentials` from the login response |
 
 Dataset verification (exact):
@@ -460,6 +460,7 @@ flip of the active `DATABASE_URL` line (`docker-compose.aws.yml:6-15,28-33`).
 | 6 | New account via Google | Zeros / `Waiting...` placeholder — by design (no stream is aimed at that account id) | `HomeScreen.js:37-39` |
 | 7 | My Device (empty device list) → Garmin Connect | Save a Personal API key → `garmin-<patient_uuid>` (`Garmin Connect`) appears under My Devices and both option cards hide; tap Remove on that device row → notice `Watch removed; Garmin key cleared`, both cards return with Garmin Connect `Not configured` | `DeviceScreen.js:316-317,431-565`, `api/main.py:514-528,560-587` |
 | 8 | (Optional) `--ai-demo` stack | AI band card cycles healthy → monitor → apnea for the demo patient | `docker-compose.aws.yml:143-155`, `SleepContext.js:332-341` |
+| 9 | After a recorded night has been ingested, **reopen the app / focus Home with no publisher running** (e.g. `patient2@sleep.com` after the Garmin job) | The last stored night appears from Postgres: Home vitals + tier card with **Last synced**, Alerts event log and Report stats/timeline — no live replay needed; a newer live replay still overrides it when it arrives. API: `GET /readings/latest` returns `{session: {...}}` or `{session: null}` for an empty account | `api/main.py:562-576`, `api/db.py:821-916`, `SleepContext.js:119-188,286-313,673-676`, `HomeScreen.js:41-45` |
 
 ### 7.3 Watch the wire while presenting
 
@@ -564,12 +565,28 @@ single-stream (§8).
    shows both LIVE; the Garmin patient's AI recommendation may legitimately
    return "unavailable" (sparse night fails coverage/gap criteria — AI stays
    manual for Garmin). Ingest/DB need no change (`tests/test_dual_stream.py`;
-   DB-backed, self-skips without Postgres).
+   DB-backed, self-skips without Postgres). **After the night is persisted,
+   reopening the app / focusing Home shows that last night from Postgres via
+   `GET /readings/latest` even with the replay stopped** (`api/main.py:562-576`,
+   `SleepContext.js:286-313,673-676`, `HomeScreen.js:41-45`); a newer live
+   replay still overrides the persisted snapshot (`lastPublishedAt` guard,
+   `SleepContext.js:300-307`).
 
 ---
 
 ## 8. Limitations (state these on demo day if asked)
 
+- **Persisted latest session is a readings-only snapshot, not the live session.**
+  On patient reopen / Home focus the app seeds from `GET /readings/latest`
+  (`api/main.py:562-576`, `api/db.py:821-916`): `readings` is the newest 500
+  `seq`s of the newest reading-bearing session, and `stats` counts persisted
+  `readings` rows only — background-stats messages are not stored, so the
+  seeded `sessionStats.total` can be lower than the publisher's live totals.
+  The UI marks this state `Last synced`; a live MQTT message with a newer
+  `publishedAt` replaces it (`lastPublishedAt` guard, `SleepContext.js:300-307`),
+  and doctor/admin screens, `deviceSnapshots`, delivery and latency are not
+  seeded. An account with no persisted readings still shows the
+  `Waiting...` placeholder.
 - **Evaluation claims are single-stream; the demo runs two streams.** Every
   evaluation and benchmark number stays single-stream on the synthetic
   `data/sleep_data_realistic.csv` (one publisher, one `DEVICE_ID`). The demo

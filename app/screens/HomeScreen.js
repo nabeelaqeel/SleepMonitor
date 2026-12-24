@@ -1,8 +1,10 @@
+import { useCallback } from 'react';
 import {
   View, Text, StyleSheet,
   ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import VitalCard from '../components/VitalCard';
 import { useSleep } from '../context/SleepContext';
 import {
@@ -32,7 +34,15 @@ const NO_DATA_TIER  = {
 };
 
 export default function HomeScreen() {
-  const { currentData, spo2History, aiRecommendation, networkStats } = useSleep();
+  const {
+    currentData, spo2History, aiRecommendation, networkStats, refreshLatestReading,
+  } = useSleep();
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshLatestReading();
+    }, [refreshLatestReading])
+  );
 
   // MQTT socket state from the connectMQTT status callback (SleepContext);
   // measured delivery/latency diagnostics stay on the admin Network screen.

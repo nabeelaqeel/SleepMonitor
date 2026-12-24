@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { connectMQTT, disconnectMQTT, publish, setTopics as setMqttTopics } from '../services/mqttService';
-import { fetchPatients } from '../auth/apiAuth';
+import { fetchPatients, fetchLatestReadings } from '../auth/apiAuth';
 
 const SleepContext = createContext(null);
 
@@ -104,6 +104,89 @@ const AWAITING_AI_RECOMMENDATION = {
   disclaimer: 'Awaiting nightly analysis.',
 };
 
+function readingEpoch(reading) {
+  const epoch = reading.publishedAt || Date.parse(reading.ts);
+  return Number.isFinite(epoch) ? epoch : Date.now();
+}
+
+function formatTime(ms) {
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime())
+    ? '--:-- --'
+    : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function buildPersistedPatientState(account, session) {
+  const latest = session.latest;
+  const readings = Array.isArray(session.readings) ? session.readings : [];
+  const stats = session.stats || {};
+  const latestPublishedAt = latest.publishedAt ?? null;
+
+  const spo2Values = readings.slice(-10).map(r => r.spo2);
+  const persistedEvents = readings
+    .filter(r => r.tier === 'Critical' || r.tier === 'Important')
+    .slice()
+    .reverse()
+    .slice(0, 50)
+    .map(r => {
+      const tsMs = readingEpoch(r);
+      return {
+        id:        `persisted-${session.sessionId}-${r.seq}`,
+        order:     r.seq,
+        tier:      r.tier,
+        time:      formatTime(tsMs),
+        spo2:      r.spo2,
+        hr:        r.heartRate,
+        duration:  '—',
+        topic:     r.topic,
+        reason:    r.reason || '',
+        patientId: account,
+        deviceId:  session.deviceId,
+        sessionId: session.sessionId,
+        tsMs,
+      };
+    });
+
+  return {
+    patientId:       account,
+    deviceId:        session.deviceId,
+    sessionId:       session.sessionId,
+    lastSeen:        Date.now(),
+    lastPublishedAt: latestPublishedAt,
+    currentData: {
+      tier:        latest.tier,
+      spo2:        latest.spo2,
+      heartRate:   latest.heartRate,
+      hrv:         latest.hrv,
+      motion:      latest.motion ?? 0,
+      timestamp:   formatTime(readingEpoch(latest)),
+      lastUpdated: 'Last synced',
+      reason:      latest.reason || '',
+    },
+    sessionStats: {
+      critical:   stats.critical ?? 0,
+      important:  stats.important ?? 0,
+      normal:     stats.normal ?? 0,
+      background: stats.background ?? 0,
+      total:      stats.total ?? 0,
+    },
+    spo2History: spo2Values.length ? spo2Values : INITIAL_SPO2_HISTORY,
+    sleepTimeline: readings.slice(-120).map(r => {
+      const ts = readingEpoch(r);
+      return {
+        ts,
+        time:      formatTime(ts),
+        spo2:      r.spo2,
+        heartRate: r.heartRate,
+        hrv:       r.hrv,
+        motion:    r.motion ?? 0,
+        tier:      r.tier,
+      };
+    }),
+    eventLog: persistedEvents,
+  };
+}
+
 function tierDelivery(acc) {
   const out = {};
   for (const tier of TIER_KEYS) {
@@ -172,6 +255,7 @@ export function SleepProvider({
   const roleRef = useRef(activeRole);
   roleRef.current = activeRole;
   const doctorRosterInFlightRef = useRef(false);
+  const latestReadingInFlightRef = useRef(false);
 
   // sessionKey → accumulator. seq is per-session, so accumulators must never
   // share state across concurrent publishers.
@@ -198,6 +282,35 @@ export function SleepProvider({
       doctorRosterInFlightRef.current = false;
     }
   }, [applyDoctorPatientIds]);
+
+  const refreshLatestReading = useCallback(async () => {
+    const accountNow = patientIdRef.current;
+    if (roleRef.current !== 'patient' || !accountNow) return;
+    if (latestReadingInFlightRef.current) return;
+    latestReadingInFlightRef.current = true;
+    try {
+      const body = await fetchLatestReadings();
+      const session = body && body.session;
+      if (!session || !session.latest) return;
+      // Account/role may have changed while the request was in flight.
+      if (roleRef.current !== 'patient' || patientIdRef.current !== accountNow) return;
+
+      const seeded = buildPersistedPatientState(accountNow, session);
+      const fetchedPublishedAt = session.latest.publishedAt ?? null;
+      setPatientStates(prev => {
+        const prior = prev[accountNow];
+        if (prior && prior.lastPublishedAt != null
+            && !(fetchedPublishedAt != null && fetchedPublishedAt >= prior.lastPublishedAt)) {
+          return prev;
+        }
+        return { ...prev, [accountNow]: { ...(prior || {}), ...seeded } };
+      });
+    } catch {
+      // Best-effort restore: 401/offline keeps the live-only behaviour intact.
+    } finally {
+      latestReadingInFlightRef.current = false;
+    }
+  }, []);
 
   const recomputeLatency = () => {
     const next = {};
@@ -367,6 +480,7 @@ export function SleepProvider({
           sessionId: data.sessionId ?? prior.sessionId ?? null,
           lastSeen:  now,
         };
+        if (data.publishedAt != null) next.lastPublishedAt = data.publishedAt;
 
         if (!isStatsOnly) {
           next.currentData = {
@@ -556,6 +670,11 @@ export function SleepProvider({
     };
   }, [activeRole, patientId, mqttUsername, mqttPassword, refreshDoctorSubscriptions]);
 
+  useEffect(() => {
+    if (activeRole !== 'patient' || !patientId) return;
+    refreshLatestReading();
+  }, [activeRole, patientId, refreshLatestReading]);
+
   const account = patientId || null;
 
   const networkStats = useMemo(() => {
@@ -645,6 +764,7 @@ export function SleepProvider({
       patientSnapshots,
       deviceSnapshots,
       syncDoctorPatientIds: applyDoctorPatientIds,
+      refreshLatestReading,
       // Raw per-patient map — doctor screens pick their patient's entry here
       // (aiRecommendation below is only for the patient-app provider).
       aiRecommendations,

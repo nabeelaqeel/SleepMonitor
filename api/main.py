@@ -20,6 +20,7 @@ Endpoints:
     DELETE /devices/{device_id} → patient removes own device (Garmin clears key) | 401 | 403 | 404
     GET  /patients            → the doctor's roster (linked patients + data snapshot) | 401 | 403
     GET  /alerts              → the doctor's alert history | 401 | 403
+    GET  /readings/latest     → the patient's newest session snapshot (last night) | 401 | 403
     PUT  /garmin/key          → patient saves encrypted Garmin API key (auto-binds Garmin device) | 401 | 403 | 422 | 503
     GET  /garmin/status       → patient Garmin key/fetch status (no key) | 401 | 403 | 503
     DELETE /garmin/key        → patient deletes Garmin key (idempotent) | 401 | 403 | 503
@@ -71,6 +72,7 @@ from api.db import (
     get_or_create_pairing_code,
     get_user_by_email,
     get_user_by_id,
+    latest_patient_session,
     link_doctor,
     list_devices,
     list_doctor_alerts,
@@ -555,6 +557,23 @@ def alerts_history(authorization: str = Header(default="")):
             detail="Only doctors list their patients' alerts",
         )
     return {"alerts": list_doctor_alerts(str(claims["sub"]))}
+
+
+@app.get("/readings/latest")
+def latest_readings(authorization: str = Header(default="")):
+    """The calling patient's newest reading-bearing session snapshot.
+
+    Powers the last-night view when the patient opens the app after a batch
+    replay. `stats` counts persisted readings only by tier (no background
+    stats messages), so `stats.total` can differ from the publisher's live
+    session stats. Returns {"session": null} when the patient has no readings.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(
+            status_code=403, detail="Only patients view their latest readings"
+        )
+    return {"session": latest_patient_session(str(claims["sub"]))}
 
 
 @app.put("/garmin/key")

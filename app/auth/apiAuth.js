@@ -414,6 +414,11 @@ export async function fetchDevices() {
   return body.devices || [];
 }
 
+/** GET /readings/latest (patient) — last persisted session for the caller; body.session is null when none. */
+export async function fetchLatestReadings() {
+  return authedFetch('/readings/latest', { fallback: 'Could not load latest readings' });
+}
+
 /** POST /devices/bind (patient) — same-patient rebind is a display_name refresh;
  *  omitting displayName keeps the stored one. 409 surfaces verbatim. */
 export async function bindDevice(deviceId, displayName) {

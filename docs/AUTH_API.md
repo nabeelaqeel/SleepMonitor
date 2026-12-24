@@ -8,8 +8,8 @@ that bcrypt-verifies passwords and issues short-lived JWTs.
 > section has the terminal-by-terminal version (the API is Terminal 3).
 > Database schema details live in [`DATABASE.md`](DATABASE.md#users--login).
 
-**Last updated:** 2026-12-23
-**Branch:** `feature/watch-connect-ux` (Device UX: option-card visibility, Garmin auto-device, `DELETE /devices/{device_id}`; base `feature/real-use`)
+**Last updated:** 2026-12-24
+**Branch:** `feature/patient-latest-load` (persisted latest-session load: `GET /readings/latest` + app seed on patient mount / Home focus; base `feature/watch-connect-ux`)
 
 ---
 
@@ -105,6 +105,7 @@ and provision accounts separately). Three consequences:
 | GET | `/devices` (patient) | Caller's bound devices, oldest first — `{devices: [{device_id, patient_id, display_name, created_at}]}` or 401/403 |
 | POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller — `{device}` or 401/403/409/422 |
 | DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key |
+| GET | `/readings/latest` (patient) | Caller's newest reading-bearing session snapshot from Postgres — `{session: {...} \| null}` or 401/403 |
 | PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest and auto-bind their `garmin-<patient_uuid>` device row — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
 | GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` (`last_fetch_status` is `queued` right after a key save) or 401/403/503 |
 | DELETE | `/garmin/key` (patient) | Remove the stored Garmin key (idempotent) — `{configured: false}` or 401/403/503 |
@@ -255,6 +256,46 @@ a valid bearer (**401**) and are patient-only (**403** for doctor/admin)
 
 ---
 
+## Latest session snapshot endpoint (patient only)
+
+`GET /readings/latest` returns the calling patient's newest persisted
+reading-bearing session — the app uses it to show the last batch night after
+reopening without the replay publisher running (`docs/ARCHITECTURE.md`). It
+requires a valid bearer (**401** when missing or invalid) and is patient-only:
+doctor/admin callers get **403** `Only patients view their latest readings`
+(`api/main.py:562-576`). The query layer is `latest_patient_session()`
+(`api/db.py:821-916`).
+
+```bash
+curl -s http://localhost:8000/readings/latest \
+  -H "Authorization: Bearer $PATIENT_TOKEN"
+```
+
+| Aspect | Contract |
+|---|---|
+| Selection | Newest `sessions` row by `started_at DESC, session_id DESC` where `sessions.patient_id = caller` **and** at least one matching `readings` row has `readings.patient_id = caller` — zero-reading sessions are skipped (`api/db.py:838-852`) |
+| No data | `200 {"session": null}` (`api/db.py:853-855`) |
+| Session fields | `sessionId`, `deviceId`, `startedAt`, `endedAt`, `totalReadings`, `stats`, `latest`, `readings` (`api/db.py:901-916`) |
+| Timestamps | `startedAt` / `endedAt` / `ts` are UTC ISO-8601 strings (`endedAt` may be `null`); `publishedAt` is epoch milliseconds (`int`) or `null` (`api/db.py:772-782`) |
+| `stats` | `{critical, important, normal, background, total}` counted from persisted `readings` only; `total` is their sum and equals `totalReadings`. Background-stats messages are never stored in `readings`, so this intentionally differs from the publisher's live `stats` (`api/db.py:828-830,858-871`) |
+| `readings` | Newest **500** `seq` rows in `seq ASC` order; each entry has `seq, ts, publishedAt, tier, spo2, heartRate, hrv, motion, topic, reason` (`api/db.py:790-818,873-900`) |
+| `latest` | Highest-`seq` persisted reading of the session, same entry shape as a `readings` item (`api/db.py:914`) |
+| `topic` / `reason` | From the matching `alerts` row when present (`session_id` + `seq` + `patient_id`), else `topic = patient/<caller>/sleep/<tier.lower()>` (`background` when `tier` is null) and `reason = ""` (`api/db.py:804-817,879-882`) |
+| Scoping | Every query filters `patient_id = caller`; a newer session carrying only another patient's readings is never selected and cross-patient rows never appear in a body (`api/db.py:840-847,865-866,883-884`) |
+
+Stats aggregate **all** persisted readings of the session, not just the capped
+500-row page (`tests/test_api_readings.py:307-357`). The endpoint reads
+Postgres only — it does not depend on a live publisher or the in-memory session
+stats.
+
+- Test coverage: `tests/test_api_readings.py` (6 DB-backed cases) covers the
+  401 bearer gate, 403 for doctor/admin, `{"session": null}`, response
+  shape/ordering/stats/alert-topic override, newest-by-`started_at` with
+  empty-session skip and cross-patient isolation, and the newest-500 cap with
+  full stats. Full sweep: 489 passed (`tests/ benchmark/tests/ ai/tests/ -q`).
+
+---
+
 ## Admin role (system operator)
 
 The three roles partition the system by scope:
@@ -376,6 +417,7 @@ that means end-to-end.
 | `app/auth/apiAuth.js` | `login()` POSTs `/auth/login` (plain HTTP refused for non-LAN hosts); resolves with the DB user, `null` on 401, throws on network/server errors so the screen shows a distinct message. It also stores the returned `mqtt` credential block in SecureStore (`mqtt_credentials`) or clears it when `null` (`apiAuth.js:40-54,114-155`). `getStoredUser()` restores a session only when the stored JWT is present **and unexpired** (client-side `exp` check); anything stale is cleared |
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` on session restore / after rotation; refreshes the stored credential (`apiAuth.js:388-397`). `App.js` loads the cached credential first, then refreshes best-effort (offline restore keeps cached creds, `app/App.js:101-119`) |
 | Device / Garmin calls | `fetchDevices()` / `bindDevice()` / `deleteDevice()` (`apiAuth.js:411-437`) and `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` (`apiAuth.js:459-483`) via `authedFetch`, used by `app/screens/DeviceScreen.js:67-311,425-608` |
+| `fetchLatestReadings()` | `GET /readings/latest` via `authedFetch` (`apiAuth.js:417-420`); returns `{session}` (`session` null when the patient has no readings). Called by `SleepContext.refreshLatestReading()` on patient provider mount and `HomeScreen` `useFocusEffect` (`app/context/SleepContext.js:286-313,673-676`; `app/screens/HomeScreen.js:41-45`) to seed the last persisted session (`docs/ARCHITECTURE.md`) |
 | `app/.env.development` | `EXPO_PUBLIC_API_URL=http://<LAN-IP>:8000` — same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP`, so **restart `npx expo start`** after changing it. No MQTT user/password keys: broker credentials come from the login/refresh path |
 | User storage / token storage | User object (`current_user`, AsyncStorage — non-sensitive). JWT (`auth_token`, `expo-secure-store` → iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build). MQTT credential JSON (`mqtt_credentials`, same SecureStore/AsyncStorage rule; `apiAuth.js:18-30`) |
 | `logout()` | Clears the AsyncStorage user, deletes the secure-store token **and** the stored MQTT credential (`apiAuth.js:56-60,153-155`) |

@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 import secrets
 from contextlib import contextmanager
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 
 import psycopg2
 
@@ -764,6 +764,156 @@ def list_doctor_alerts(doctor_id: str) -> list[dict]:
         for (alert_id, patient_id, name, severity, spo2, heart_rate,
              ts, session_id) in rows
     ]
+
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    """UTC ISO-8601 string for TIMESTAMPTZ values; None passes through."""
+    return value.astimezone(UTC).isoformat() if value is not None else None
+
+
+def _epoch_ms(value: datetime | None) -> int | None:
+    """TIMESTAMPTZ → epoch milliseconds; integer math avoids float rounding."""
+    if value is None:
+        return None
+    delta = value.astimezone(UTC) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+
+def _plain_float(value) -> float | None:
+    """Cast DB numeric/float to plain float; None passes through."""
+    return None if value is None else float(value)
+
+
+def _reading_entry(
+    patient_id: str,
+    seq: int,
+    ts: datetime,
+    published_at: datetime | None,
+    tier: str | None,
+    spo2,
+    heart_rate,
+    hrv,
+    motion,
+    mqtt_topic: str | None,
+    reason: str | None,
+) -> dict:
+    """Shape one persisted reading for the patient's latest-session snapshot."""
+    segment = tier.lower() if tier else "background"
+    return {
+        "seq": seq,
+        "ts": _utc_iso(ts),
+        "publishedAt": _epoch_ms(published_at),
+        "tier": tier,
+        "spo2": _plain_float(spo2),
+        "heartRate": _plain_float(heart_rate),
+        "hrv": _plain_float(hrv),
+        "motion": _plain_float(motion),
+        # Alert topic wins when the alert carried one; otherwise the canonical
+        # topic the publisher used for that tier.
+        "topic": mqtt_topic or f"patient/{patient_id}/sleep/{segment}",
+        "reason": reason or "",
+    }
+
+
+def latest_patient_session(patient_id: str) -> dict | None:
+    """Snapshot of the patient's newest reading-bearing session; None if none.
+
+    A session is selectable only when both `sessions.patient_id` and the
+    matching `readings.patient_id` equal the caller, so zero-reading sessions
+    are skipped and cross-patient rows can never select or leak into a body.
+
+    `stats` counts persisted readings only, by tier, and `total` is their
+    sum — background-stats messages are never stored in `readings`, so this
+    intentionally differs from the publisher's live session stats.
+    `readings` holds the newest 500 seqs in `seq ASC` order; `latest` is the
+    highest-seq reading of the session (same shape as a `readings` entry).
+    Timestamps (`ts`, `startedAt`, `endedAt`) are UTC ISO-8601 strings;
+    `publishedAt` is integer epoch milliseconds or None.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.session_id::text, s.device_id, s.started_at, s.ended_at
+            FROM sessions s
+            WHERE s.patient_id = %s::uuid
+              AND EXISTS (
+                  SELECT 1
+                  FROM readings r
+                  WHERE r.session_id = s.session_id
+                    AND r.patient_id = %s::uuid
+              )
+            ORDER BY s.started_at DESC, s.session_id DESC
+            LIMIT 1
+            """,
+            (patient_id, patient_id),
+        )
+        session_row = cur.fetchone()
+        if session_row is None:
+            return None
+        session_id, device_id, started_at, ended_at = session_row
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE tier = 'Critical'),
+                COUNT(*) FILTER (WHERE tier = 'Important'),
+                COUNT(*) FILTER (WHERE tier = 'Normal'),
+                COUNT(*) FILTER (WHERE tier = 'Background')
+            FROM readings
+            WHERE session_id = %s::uuid AND patient_id = %s::uuid
+            """,
+            (session_id, patient_id),
+        )
+        critical, important, normal, background = cur.fetchone()
+        total = critical + important + normal + background
+
+        cur.execute(
+            """
+            SELECT r.seq, r.ts, r.published_at, r.tier,
+                   r.spo2, r.heart_rate, r.hrv, r.motion,
+                   a.mqtt_topic, a.reason
+            FROM readings r
+            LEFT JOIN alerts a
+                   ON a.session_id = r.session_id
+                  AND a.seq = r.seq
+                  AND a.patient_id = r.patient_id
+            WHERE r.session_id = %s::uuid
+              AND r.patient_id = %s::uuid
+            ORDER BY r.seq DESC
+            LIMIT 500
+            """,
+            (session_id, patient_id),
+        )
+        reading_rows = cur.fetchall()
+
+    readings = [
+        _reading_entry(
+            patient_id, seq, ts, published_at, tier,
+            spo2, heart_rate, hrv, motion, mqtt_topic, reason,
+        )
+        for (seq, ts, published_at, tier,
+             spo2, heart_rate, hrv, motion, mqtt_topic, reason)
+        in reversed(reading_rows)
+    ]
+    return {
+        "sessionId": session_id,
+        "deviceId": device_id,
+        "startedAt": _utc_iso(started_at),
+        "endedAt": _utc_iso(ended_at),
+        "totalReadings": total,
+        "stats": {
+            "critical": critical,
+            "important": important,
+            "normal": normal,
+            "background": background,
+            "total": total,
+        },
+        "latest": readings[-1],
+        "readings": readings,
+    }
 
 
 # ── Admin (system-operator) queries ────────────────────────────

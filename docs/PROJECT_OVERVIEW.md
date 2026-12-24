@@ -2,7 +2,7 @@
 
 A QoS-aware real-time sleep monitoring system built as a Final Year Project (FYP).
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 ---
 
@@ -63,9 +63,9 @@ Mosquitto broker  (locked container stack: per-account passwd + mosquitto/acl;
 app/services/mqttService.js  (Paho JS client — per-role topic subscriptions)
       │
       ▼
-app/context/SleepContext.js  (React Context — parseTopic + per-patient state + per-session delivery)
+app/context/SleepContext.js  (React Context — parseTopic + per-patient state + persisted latest-session seed + per-session delivery)
       │
-      ├── HomeScreen     live vitals + SpO2 sparkline
+      ├── HomeScreen     live vitals + SpO2 sparkline + last-persisted-night seed on focus
       ├── DeviceScreen   watch binding + doctor link + Garmin Connect key card
       ├── AlertsScreen   filterable Critical/Important event log
       ├── ReportScreen   session statistics + timeline + PDF export
@@ -97,13 +97,13 @@ app/                        Expo React Native app (own project root)
   app.json                  Expo config (new arch, package IDs)
   .env.example              EXPO_PUBLIC_BROKER_IP template (copy to .env.development)
 
-  auth/apiAuth.js           database-backed login (bcrypt + JWT + mqtt creds via api/), AsyncStorage session + SecureStore token/creds, Garmin key calls
+  auth/apiAuth.js           database-backed login (bcrypt + JWT + mqtt creds via api/), AsyncStorage session + SecureStore token/creds, Garmin key + latest-readings calls
   services/mqttService.js   Paho WebSocket client (credentials + per-role topics passed by SleepContext)
-  context/SleepContext.js   parseTopic + per-patient live state + per-session delivery, useSleep() hook
+  context/SleepContext.js   parseTopic + per-patient live state + persisted latest-session seed (`GET /readings/latest`) + per-session delivery, useSleep() hook
 
   screens/
     LoginScreen.js
-    HomeScreen.js           live vitals + SpO2 sparkline
+    HomeScreen.js           live vitals + SpO2 sparkline + persisted seed on focus
     DeviceScreen.js         watch binding, doctor link, Garmin Connect key card
     AlertsScreen.js         Critical/Important event log
     ReportScreen.js         session stats, timeline, PDF export
@@ -156,8 +156,8 @@ ingest/                     DATABASE INGEST
   requirements.txt
 
 api/                        AUTH (FASTAPI, HOST VENV) — see docs/AUTH_API.md
-  main.py                   FastAPI app — auth endpoints, mqtt creds block, /garmin/* endpoints
-  db.py                     users/devices/roster/garmin_keys access + idempotent seeding/migrations
+  main.py                   FastAPI app — auth endpoints, mqtt creds block, /readings/latest, /garmin/* endpoints
+  db.py                     users/devices/roster/garmin_keys + latest-session snapshot access, idempotent seeding/migrations
   security.py               bcrypt hash/verify, HS256 JWT (12h expiry)
   mqtt_auth.py              per-account MQTT credential derivation + broker ACL generation (stdlib)
   config.py                 loads .env.development first (DATABASE_URL, JWT_SECRET, MQTT_AUTH_SECRET, GARMIN_KEY_ENC_KEY)
@@ -198,7 +198,7 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | App authentication | Working | DB-backed login: bcrypt in `users.password_hash`, 12h JWT from the `api/` FastAPI service; session persisted via `AsyncStorage` + SecureStore. Login/register/Google now also return the account's derived `mqtt` credential block (`docs/AUTH_API.md`). API must be running before login |
 | Per-account MQTT isolation (pilot hardening, B-lite) | Working (offline-tested; on-device pending) | Namespaced topics `patient/<uuid>/...`; HMAC-derived credentials (`api/mqtt_auth.py`), generated `mosquitto/passwd` + `mosquitto/acl` (`deploy/sync-mqtt-auth.sh`), `acl_file` added to the locked broker config; publisher/echo/ingest/AI/app updated. Offline tests: `tests/test_mqtt_auth.py`, `tests/test_mqtt_sync.py`, `tests/test_api_mqtt_credentials.py`, `tests/test_echo.py`, extended `tests/test_publisher_contract.py` / `tests/test_ingest_worker.py` / `tests/test_dual_stream.py`. On-device two-account isolation checklist pending (`docs/DEVICE_TESTING.md` §I); static ACL sync limitation (`docs/DEMO_SETUP.md` §6.1) |
 | Watch launcher (pilot hardening, A) | Working (dry-run tested) | `deploy/watches.conf` + `deploy/watch-up.sh` / `watch-down.sh`: one config line per simulated watch, one detached `sleep-pub-<device>` container, host Garmin CSV bind-mounted read-only at `/data/watch.csv`, publisher derives credentials from `PATIENT_ID` + `MQTT_AUTH_SECRET` (no credential edits). Server-side run verified via `--dry-run`; end-to-end launcher run on the stack pending |
-| Patient — Home | Working | Live vitals, SpO2 sparkline, tier card |
+| Patient — Home | Working | Live vitals, SpO2 sparkline, tier card; on patient mount / Home focus `GET /readings/latest` seeds the last persisted session from Postgres (`currentData.lastUpdated: 'Last synced'`, stats, last-10 SpO2, last-120 timeline, Critical/Important eventLog cap 50; `lastPublishedAt` guard keeps newer live MQTT; `docs/ARCHITECTURE.md`) |
 | Patient — Device screen | Partial | Watch binding (`POST /devices/bind`), doctor pairing (`POST /auth/link-doctor`), and the **Garmin Connect** card (save/remove Personal API key, status + last4 + last fetch). API endpoints offline-tested (`tests/test_api_garmin.py`); on-device card check pending (`docs/DEVICE_TESTING.md` §I) |
 | Patient — Alerts | Working | Filterable event log |
 | Network diagnostics (admin System tab) | Working | Delivery measured from `seq` vs publisher `stats`; latency is estimated `RTT/2` via `echo.py` (patient probes only; admin/doctor show `—`) |
@@ -418,7 +418,7 @@ on-device two-account checklist pending (`docs/DEVICE_TESTING.md` §I). Details:
 | 2 | Single-clock latency benchmark — ✅ Complete (v2) | The panel's explicit ask — authoritative numbers for the write-up. 75/75 main + 12/12 sensitivity runs, AF_UNIX offset calibrated (gate PASS), 0 hard gates; v1 withdrawn to `benchmark-v1-frozen` |
 | 3 | On-device end-to-end demo (app disconnect/reconnect delivery + latency + per-account isolation checklist) | Confirms the QoS claim under interruption and the pilot isolation guarantee (`docs/DEVICE_TESTING.md`) |
 | 4 | AWS deployment via GitHub Container Registry + SSH — CI/CD stack landed on `staging` (`.github/workflows/ci.yml`, `docker-compose.aws.yml`, `docs/CI_CD.md`); staging deploy + existing-server env/sync rollout pending | Learner Lab cannot use the legacy ECR pipeline |
-| 5 | Automated tests (Issue 10) — ✅ Python suites landed (428 passed, 2026-12-23); Jest/Maestro for the app still pending | Regression safety net |
+| 5 | Automated tests (Issue 10) — ✅ Python suites landed (489 passed, 2026-12-24); Jest/Maestro for the app still pending | Regression safety net |
 | 6 | Garmin Venu 3 recorded-night replay (tracked in `docs/design/garmin-venu3-integration.md` + `docs/design/real-use-hardening.md`) — adapter, dual-stream correctness, Personal API fetcher, per-patient encrypted keys + nightly `garmin/patient_job.py` landed; real night 2026-12-23 captured **local only** (not committed). Replay E2E/QA pending; host cron auto-installed by `deploy-staging` (`deploy/garmin-worker-setup.sh`, `.github/workflows/ci.yml:270-287`); post-night AI stays manual | Optional real-data replay source for the live MQTT QoS demo; evaluation corpus stays the synthetic dataset |
 | 7 | Pilot hardening (per-patient isolation, watch launcher, per-user Garmin pull) — code + offline tests on `feature/real-use`; docs/QA/staging deploy pending | Credible closed-pilot deployment (`docs/design/real-use-hardening.md`) |
 
