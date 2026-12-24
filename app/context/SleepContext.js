@@ -332,7 +332,6 @@ export function SleepProvider({
       : `stream:${data.patientId || data.deviceId || 'unknown'}`;
 
     let acc = deliveryRef.current.get(mapKey);
-    const isNewSession = !acc;
     const pruned = [];
     if (!acc) {
       // A new session for the same patient/device supersedes its predecessor;
@@ -358,15 +357,6 @@ export function SleepProvider({
     }
     if (data.patientId) acc.patientId = data.patientId;
     if (data.deviceId) acc.deviceId = data.deviceId;
-
-    // Only the logged-in patient's own new session may flash "awaiting AI".
-    if (isNewSession && sid !== undefined && sid !== null
-        && patientIdRef.current && data.patientId === patientIdRef.current) {
-      setAiRecommendations(prev => ({
-        ...prev,
-        [patientIdRef.current]: AWAITING_AI_RECOMMENDATION,
-      }));
-    }
 
     if (acc.base[key] === undefined) {
       const published = data.stats && data.stats[key];
