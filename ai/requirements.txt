@@ -1,6 +1,8 @@
 # Minimal dependencies for the AI recommendation module
 joblib>=1.3,<2
-scikit-learn>=1.4,<2
+# Must match the pickled demo model (ai/models/rf_phase2.joblib); bump only
+# together with a re-exported model.
+scikit-learn==1.9.1
 numpy>=1.24,<3
 pandas>=2.0,<4
 PyYAML>=6,<7
