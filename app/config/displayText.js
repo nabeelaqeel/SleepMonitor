@@ -168,7 +168,7 @@ export const EXPORT_SHEET_TEXT = {
 };
 
 // Every string the nightly PDF shows; the finding templates receive numbers from the trained-model payload.
-export const APP_VERSION = '1.0.0'; // stamped on reports — keep in sync with package.json
+export const APP_VERSION = '0.2.0'; // stamped on reports — keep in sync with app.json version and package.json
 export const PATTERN_REPORT_TEXT = {
   title:            'Sleep Pattern Report',
   researchTag:      'Research Prototype',
