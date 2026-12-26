@@ -461,6 +461,14 @@ export async function getMyDoctor() {
   return authedFetch('/auth/my-doctor', { fallback: 'Could not load your doctor' });
 }
 
+/** DELETE /auth/my-doctor (patient) — removes the doctor link; idempotent. */
+export async function unlinkDoctor() {
+  return authedFetch('/auth/my-doctor', {
+    method: 'DELETE',
+    fallback: 'Could not remove doctor link',
+  });
+}
+
 /** PUT /garmin/key (patient) — stores the Garmin Personal API key encrypted
  *  server-side; the response echoes only the last-4 hint, never the key. */
 export async function saveGarminKey(apiKey, expiresOn) {
@@ -515,4 +523,12 @@ export async function resetAdminUserPassword(userId, password) {
     fallback: 'Could not reset password',
   });
   return body.user;
+}
+
+/** DELETE /admin/users/{id} — hard-deletes the account and cascaded data; 400 self-delete / 404 unknown surface as readable errors. */
+export async function deleteAdminUser(userId) {
+  return authedFetch(`/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+    fallback: 'Could not delete user',
+  });
 }

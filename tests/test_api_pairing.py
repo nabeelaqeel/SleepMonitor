@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+import api.main
 from api.main import app
+from api.security import create_token
 
 client = TestClient(app)
 
@@ -178,3 +180,98 @@ def test_seeded_doctor_code_is_generated_lazily(pg):
     code = r.json()["pairing_code"]
     assert len(code) == 12
     assert all(ch in CODE_ALPHABET for ch in code)
+
+
+def test_patient_unlink_round_trip(pg):
+    """Link → DELETE clears the row, 200 {unlinked: true}, my-doctor null."""
+    doc_headers, _, _ = register_and_login(pg, "doctor")
+    pat_headers, pat_id, _ = register_and_login(pg, "patient")
+    code = client.get("/auth/pairing-code", headers=doc_headers).json()["pairing_code"]
+    assert client.post("/auth/link-doctor", json={"code": code}, headers=pat_headers).status_code == 200
+
+    r = client.delete("/auth/my-doctor", headers=pat_headers)
+    assert r.status_code == 200
+    assert r.json() == {"unlinked": True}
+
+    rows = pg.query(
+        "SELECT 1 FROM doctor_patients WHERE patient_id = %s::uuid", (pat_id,)
+    )
+    assert rows == []
+    mine = client.get("/auth/my-doctor", headers=pat_headers)
+    assert mine.status_code == 200
+    assert mine.json() == {"doctor": None}
+
+
+def test_unlink_twice_is_idempotent(pg):
+    """A repeat DELETE (and an unlinked patient) stays 200 {"unlinked": true}."""
+    doc_headers, _, _ = register_and_login(pg, "doctor")
+    pat_headers, _, _ = register_and_login(pg, "patient")
+    code = client.get("/auth/pairing-code", headers=doc_headers).json()["pairing_code"]
+    assert client.post("/auth/link-doctor", json={"code": code}, headers=pat_headers).status_code == 200
+
+    first = client.delete("/auth/my-doctor", headers=pat_headers)
+    second = client.delete("/auth/my-doctor", headers=pat_headers)
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json() == {"unlinked": True}
+
+
+def test_patient_linked_to_multiple_doctors_unlinks_all(pg):
+    """DELETE clears every doctor_patients row for the calling patient."""
+    doc_a, _, _ = register_and_login(pg, "doctor")
+    doc_b, _, _ = register_and_login(pg, "doctor")
+    pat_headers, pat_id, _ = register_and_login(pg, "patient")
+    code_a = client.get("/auth/pairing-code", headers=doc_a).json()["pairing_code"]
+    code_b = client.get("/auth/pairing-code", headers=doc_b).json()["pairing_code"]
+    assert client.post("/auth/link-doctor", json={"code": code_a}, headers=pat_headers).status_code == 200
+    assert client.post("/auth/link-doctor", json={"code": code_b}, headers=pat_headers).status_code == 200
+
+    r = client.delete("/auth/my-doctor", headers=pat_headers)
+    assert r.status_code == 200
+    assert r.json() == {"unlinked": True}
+    rows = pg.query(
+        "SELECT 1 FROM doctor_patients WHERE patient_id = %s::uuid", (pat_id,)
+    )
+    assert rows == []
+
+
+def test_unlink_keeps_other_patients_of_same_doctor(pg):
+    """Unlinking one patient to a shared doctor must not touch the other's row."""
+    doc_headers, doc_id, _ = register_and_login(pg, "doctor")
+    pat_a_headers, _, _ = register_and_login(pg, "patient")
+    pat_b_headers, pat_b_id, _ = register_and_login(pg, "patient")
+    code = client.get("/auth/pairing-code", headers=doc_headers).json()["pairing_code"]
+    assert client.post("/auth/link-doctor", json={"code": code}, headers=pat_a_headers).status_code == 200
+    assert client.post("/auth/link-doctor", json={"code": code}, headers=pat_b_headers).status_code == 200
+
+    r = client.delete("/auth/my-doctor", headers=pat_a_headers)
+    assert r.status_code == 200
+    assert r.json() == {"unlinked": True}
+
+    rows = pg.query(
+        "SELECT doctor_id::text, patient_id::text FROM doctor_patients WHERE doctor_id = %s::uuid",
+        (doc_id,),
+    )
+    assert rows == [(doc_id, pat_b_id)]
+
+
+def test_unlink_requires_patient_role(pg):
+    """A doctor calling DELETE /auth/my-doctor gets 403."""
+    doc_headers, _, _ = register_and_login(pg, "doctor")
+    r = client.delete("/auth/my-doctor", headers=doc_headers)
+    assert r.status_code == 403
+    assert "Only patients" in r.json()["detail"]
+
+
+def test_unlink_requires_bearer(pg):
+    for headers in ({}, {"Authorization": "Token abc"}, {"Authorization": "Bearer junk"}):
+        r = client.delete("/auth/my-doctor", headers=headers)
+        assert r.status_code == 401
+
+
+def test_unlink_401_when_user_row_gone(monkeypatch):
+    """Valid unexpired patient token whose users row was deleted since issuance."""
+    monkeypatch.setattr(api.main, "get_user_by_id", lambda _uid: None)
+    token = create_token("11111111-1111-1111-1111-111111111111", "patient")
+    r = client.delete("/auth/my-doctor", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401
+    assert r.json()["detail"] == "Invalid or expired token"

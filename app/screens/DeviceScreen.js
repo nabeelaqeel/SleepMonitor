@@ -18,13 +18,15 @@ import {
   deleteDevice,
   linkDoctor,
   getMyDoctor,
+  unlinkDoctor,
   fetchGarminStatus,
   saveGarminKey,
   deleteGarminKey,
 } from '../auth/apiAuth';
 
-// The API owns the linkage; this cache mirrors the last known doctor so the
-// card survives remounts and offline — refreshed on link and on screen focus.
+// Mirrors the last known doctor so the card paints on remounts; a successful
+// /auth/my-doctor read is authoritative and clears it when unlinked, while
+// request failures keep it so the card survives offline.
 const LINKED_DOCTOR_KEY = 'linked_doctor';
 
 const GARMIN_FETCH_STATUS_LABELS = {
@@ -122,7 +124,7 @@ export default function DeviceScreen() {
   const [displayName, setDisplayName] = useState('');
   const [pairCode, setPairCode]       = useState('');
   const [linkedDoctor, setLinkedDoctor] = useState(null);
-  const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | ''
+  const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | 'unlink' | ''
 
   const [garminStatus, setGarminStatus] = useState(null);
   const [garminLoading, setGarminLoading] = useState(true);
@@ -166,8 +168,9 @@ export default function DeviceScreen() {
     useCallback(() => {
       load();
       loadGarminStatus();
-      // Cache paints instantly; /auth/my-doctor then refreshes the name so a
-      // doctor rename shows up — on failure or no link the cache is kept.
+      // Cache paints instantly; /auth/my-doctor then refreshes the name — a
+      // successful read with no doctor is authoritative and clears the cache,
+      // while request failures keep it so the card survives offline.
       AsyncStorage.getItem(LINKED_DOCTOR_KEY)
         .then(raw => raw && setLinkedDoctor(JSON.parse(raw)))
         .catch(() => {})
@@ -177,6 +180,8 @@ export default function DeviceScreen() {
             setLinkedDoctor(body.doctor);
             return AsyncStorage.setItem(LINKED_DOCTOR_KEY, JSON.stringify(body.doctor));
           }
+          setLinkedDoctor(null);
+          return AsyncStorage.removeItem(LINKED_DOCTOR_KEY);
         })
         .catch(() => {});
       return () => {};
@@ -224,6 +229,23 @@ export default function DeviceScreen() {
     } catch (err) {
       // 404 "Unknown pairing code" etc. surface verbatim.
       setError(err.message || 'Could not link to doctor');
+    } finally {
+      setFormBusy('');
+    }
+  }
+
+  async function handleUnlinkDoctor() {
+    setError('');
+    setNotice('');
+    setFormBusy('unlink');
+    try {
+      await unlinkDoctor();
+      setLinkedDoctor(null);
+      await AsyncStorage.removeItem(LINKED_DOCTOR_KEY);
+      setPairCode('');
+      setNotice('Doctor link removed');
+    } catch (err) {
+      setError(err.message || 'Could not remove doctor link');
     } finally {
       setFormBusy('');
     }
@@ -357,40 +379,54 @@ export default function DeviceScreen() {
               <Text style={styles.deviceName}>{linkedDoctor.name}</Text>
               <Text style={styles.deviceMeta}>{linkedDoctor.email}</Text>
             </View>
-            <View style={[styles.boundBadge, { backgroundColor: '#0a2010', borderColor: '#14532d' }]}>
-              <Text style={[styles.boundText, { color: '#4ade80' }]}>Linked</Text>
+            <View style={styles.deviceActions}>
+              <View style={[styles.boundBadge, { backgroundColor: '#0a2010', borderColor: '#14532d' }]}>
+                <Text style={[styles.boundText, { color: '#4ade80' }]}>Linked</Text>
+              </View>
+              <TouchableOpacity
+                style={[styles.rowRemoveButton, formBusy === 'unlink' && styles.buttonDisabled]}
+                onPress={handleUnlinkDoctor}
+                disabled={formBusy !== ''}
+                activeOpacity={0.8}
+              >
+                {formBusy === 'unlink'
+                  ? <ActivityIndicator size="small" color="#f87171" />
+                  : <Text style={styles.rowRemoveText}>Remove</Text>}
+              </TouchableOpacity>
             </View>
           </View>
         ) : (
-          <Text style={styles.cardHint}>
-            Not linked yet — enter the 12-character code your doctor shares with you.
-          </Text>
+          <>
+            <Text style={styles.cardHint}>
+              Not linked yet — enter the 12-character code your doctor shares with you.
+            </Text>
+            <View style={styles.inputGroup}>
+              <Text style={styles.label}>Pairing code</Text>
+              <View style={styles.inputWrap}>
+                <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
+                <TextInput
+                  style={styles.input}
+                  placeholder="e.g. AB12CD34EF56"
+                  placeholderTextColor="#444"
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  value={pairCode}
+                  onChangeText={setPairCode}
+                />
+              </View>
+            </View>
+            <TouchableOpacity
+              style={[styles.button, formBusy === 'link' && styles.buttonDisabled]}
+              onPress={handleLink}
+              disabled={formBusy !== ''}
+              activeOpacity={0.8}
+            >
+              {formBusy === 'link'
+                ? <ActivityIndicator color="#fff" size="small" />
+                : <Text style={styles.buttonText}>Link to Doctor</Text>}
+            </TouchableOpacity>
+          </>
         )}
-        <View style={styles.inputGroup}>
-          <Text style={styles.label}>Pairing code</Text>
-          <View style={styles.inputWrap}>
-            <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              placeholder="e.g. AB12CD34EF56"
-              placeholderTextColor="#444"
-              autoCapitalize="characters"
-              autoCorrect={false}
-              value={pairCode}
-              onChangeText={setPairCode}
-            />
-          </View>
-        </View>
-        <TouchableOpacity
-          style={[styles.button, formBusy === 'link' && styles.buttonDisabled]}
-          onPress={handleLink}
-          disabled={formBusy !== ''}
-          activeOpacity={0.8}
-        >
-          {formBusy === 'link'
-            ? <ActivityIndicator color="#fff" size="small" />
-            : <Text style={styles.buttonText}>Link to Doctor</Text>}
-        </TouchableOpacity>
       </View>
 
       {/* ── Bound devices ── */}

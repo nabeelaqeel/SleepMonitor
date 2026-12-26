@@ -258,6 +258,17 @@ The tab navigator sets `headerShown: false`: the Patients stack renders its own 
 `System` stack (`SystemStack` → `NetworkScreen`, live broker/pipeline view),
 `Users` (`AdminUsersScreen`), and `Profile`.
 
+`AdminUsersScreen` (`app/screens/admin/AdminUsersScreen.js`) lists every
+account with a per-row delete button (`trash-can-outline`) that opens a
+**Delete user** confirmation modal ("Remove <email>? This permanently deletes
+the account and all its data.", Cancel / red Delete) calling
+`DELETE /admin/users/{id}` (`submitDelete`, `:214-229`; modal `:486-540`;
+`deleteAdminUser`, `app/auth/apiAuth.js:528-534`). The button is hidden on the
+admin's own row (`item.id !== currentUserId`, `:259-268`, matched from the
+stored user via `getStoredUser`, `:123-134`), mirroring the API's 400
+self-delete refusal; success shows `Removed <email>` and reloads the list,
+failures render in-modal.
+
 `PatientListScreen` calls `navigation.navigate('PatientDetail', { patient: item })` — the full patient object is passed as a route param.
 
 Both navigators have their own `NavigationContainer` and mount exclusively (never simultaneously), so there is no nested container issue.
@@ -289,32 +300,43 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 ### DeviceScreen (patient — "My Device")
 
 - **Reads/writes:** `GET /devices`, `POST /devices/bind`, `DELETE /devices/{device_id}`
-  (`fetchDevices` / `bindDevice` / `deleteDevice`, `app/auth/apiAuth.js:411-437`;
-  screen calls `app/screens/DeviceScreen.js:129-200,274-300`), `GET /auth/my-doctor`,
-  `POST /auth/link-doctor`, plus the Garmin key endpoints below
-  (`apiAuth.js:459-483`).
+  (`fetchDevices` / `bindDevice` / `deleteDevice`, `app/auth/apiAuth.js:411-442`;
+  screen calls `app/screens/DeviceScreen.js:137-211,302-328`), `GET /auth/my-doctor`,
+  `POST /auth/link-doctor`, `DELETE /auth/my-doctor` (`getMyDoctor` / `linkDoctor` /
+  `unlinkDoctor`, `apiAuth.js:459-470`; `handleLink` / `handleUnlinkDoctor`,
+  `DeviceScreen.js:213-252`), plus the Garmin key endpoints below
+  (`apiAuth.js:472-496`).
+- **My Doctor card** (`DeviceScreen.js:372-430`): while unlinked it shows the
+  pairing-code input and **Link to Doctor** button (`:398-428`,
+  `POST /auth/link-doctor`); once linked it shows the doctor's name/email, a
+  **Linked** badge and a **Remove** button (`:375-397`) that calls
+  `handleUnlinkDoctor` (`:237-252`) → `DELETE /auth/my-doctor`, clears the
+  `linked_doctor` AsyncStorage cache and brings the pairing form back. The
+  `useFocusEffect` read (`:167-189`) seeds from that cache (`:30`) and overwrites
+  it from `GET /auth/my-doctor`: a successful `doctor: null` is authoritative
+  and clears the cache, while request failures keep the cached doctor offline.
 - **Option-card visibility:** the **Garmin Connect** card
-  (`DeviceScreen.js:431-565`) and the **Connect watch (simulated band)** bind
-  form (`:567-612`) render only when `GET /devices` has loaded successfully
-  and returned an empty list (`showConnectOptions`, `:316-317`). With any
-  device listed, only My Devices and the My Doctor (link-doctor) card remain —
+  (`DeviceScreen.js:467-601`) and the **Connect watch (simulated band)** bind
+  form (`:603-648`) render only when `GET /devices` has loaded successfully
+  and returned an empty list (`showConnectOptions`, `:338-339`). With any
+  device listed, only My Devices and the My Doctor card remain —
   and Garmin Connect appears before the simulated-band form. Saving a Garmin
   key reloads devices, so the auto-created `garmin-<patient_uuid>` device
-  hides both cards immediately (`handleSaveGarmin`, `:232-260`); removing the
+  hides both cards immediately (`handleSaveGarmin`, `:254-282`); removing the
   last device brings them back.
 - **My Devices:** each row shows display name, `device_id`, connected date, a
-  **Bound** badge and a **Remove** button (`DeviceRow`, `:73-109` →
-  `handleRemoveDevice`, `:280-306`), calling `DELETE /devices/{device_id}`.
+  **Bound** badge and a **Remove** button (`DeviceRow`, `:75-111` →
+  `handleRemoveDevice`, `:302-328`), calling `DELETE /devices/{device_id}`.
   Deleting the caller's derived Garmin row also clears their Garmin key in the
   same transaction, so the Garmin card returns `Not configured`; deleting any
-  other device leaves the key untouched. Per-row delete errors render inline;
-  a failed devices load renders "Devices unavailable" with a pull-to-refresh
-  hint (`:399-415`).
+  other device leaves the key untouched. Per-row delete errors render inline
+  (`:87-92`); a failed devices load renders "Devices unavailable" with a
+  pull-to-refresh hint (`:435-449`).
 - **Garmin Connect card:** masked Personal API
   key input (secure text entry), optional `YYYY-MM-DD` expiry, Save Key /
   Remove buttons, and a status box showing Configured/Not configured,
   `•••• <key_last4>`, expiry, last fetch night and human-mapped last fetch
-  status (`formatGarminFetchStatus`, `:30-64`; `queued` → **Fetch queued**,
+  status (`formatGarminFetchStatus`, `:41-50`; `queued` → **Fetch queued**,
   set by `PUT /garmin/key`). The card carries the terms note
   ("Uses your own Garmin Personal API key; recorded overnight data only …").
   The saved key is never displayed; a 503 from the API surfaces inline when

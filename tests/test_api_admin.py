@@ -44,15 +44,21 @@ def _admin_token(pg) -> str:
     return r.json()["token"]
 
 
-def _registered_token(pg, role: str) -> str:
-    """A self-registered doctor/patient account for 403 checks."""
+def _register(pg, role: str) -> tuple[str, dict]:
+    """Register a fresh doctor/patient account; returns (token, user)."""
     email = pg.unique_email(f"reg-{role}")
     r = client.post(
         "/auth/register",
         json={"email": email, "password": PASSWORD, "role": role},
     )
     assert r.status_code == 200
-    return r.json()["token"]
+    body = r.json()
+    return body["token"], body["user"]
+
+
+def _registered_token(pg, role: str) -> str:
+    """A self-registered doctor/patient account for 403 checks."""
+    return _register(pg, role)[0]
 
 
 def test_role_check_migration_idempotent(pg):
@@ -104,6 +110,7 @@ def test_admin_endpoints_reject_patient_and_doctor(pg):
             f"/admin/users/{uuid.uuid4()}/reset-password",
             {"password": PASSWORD},
         ),
+        ("delete", f"/admin/users/{uuid.uuid4()}", None),
         ("get", "/admin/health", None),
         ("get", "/admin/qos-sessions", None),
     ]
@@ -115,9 +122,9 @@ def test_admin_endpoints_reject_patient_and_doctor(pg):
             assert "admin" in r.json()["detail"].lower()
     for method, path, body in calls:
         r = client.request(method, path, json=body, headers=_auth(admin))
-        # the reset call targets a random uuid → 404 by design (real-id
-        # reset is covered by test_admin_reset_password_old_fails_new_works)
-        expected = 404 if "reset-password" in path else 200
+        # reset/delete target a random uuid → 404 by design (real-id paths
+        # are covered by their dedicated tests)
+        expected = 404 if ("reset-password" in path or method == "delete") else 200
         assert r.status_code == expected, f"admin {method} {path} must be {expected}"
 
 
@@ -130,12 +137,17 @@ def test_admin_endpoints_require_bearer_token(pg):
     for method, path in (
         ("get", "/admin/users"),
         ("post", "/admin/users"),
+        ("delete", f"/admin/users/{uuid.uuid4()}"),
         ("get", "/admin/health"),
         ("get", "/admin/qos-sessions"),
     ):
         r = client.request(method, path, json=bodies.get(method))
         assert r.status_code == 401, f"{method} {path} without token must be 401"
     r = client.get("/admin/users", headers=_auth("not-a-jwt"))
+    assert r.status_code == 401
+    r = client.delete(
+        f"/admin/users/{uuid.uuid4()}", headers=_auth("not-a-jwt")
+    )
     assert r.status_code == 401
 
 
@@ -278,6 +290,127 @@ def test_admin_reset_password_validates_and_404s(pg):
         json={"password": PASSWORD},
     )
     assert r.status_code == 404
+
+
+def test_admin_deletes_user_and_login_fails(pg):
+    admin = _admin_token(pg)
+    _, user = _register(pg, "patient")
+
+    r = client.delete(f"/admin/users/{user['id']}", headers=_auth(admin))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["removed"] is True
+    assert set(body["user"]) == {"id", "email", "name", "role"}
+    assert body["user"] == user
+
+    assert pg.query(
+        "SELECT COUNT(*) FROM users WHERE user_id = %s", (user["id"],)
+    ) == [(0,)]
+    login = client.post(
+        "/auth/login", json={"email": user["email"], "password": PASSWORD}
+    )
+    assert login.status_code == 401
+
+
+def test_admin_delete_user_cascades_dependents(pg):
+    admin = _admin_token(pg)
+    doctor_token, _ = _register(pg, "doctor")
+    patient_token, patient = _register(pg, "patient")
+    patient_id = patient["id"]
+
+    code = client.get(
+        "/auth/pairing-code", headers=_auth(doctor_token)
+    ).json()["pairing_code"]
+    assert client.post(
+        "/auth/link-doctor",
+        headers=_auth(patient_token),
+        json={"code": code},
+    ).status_code == 200
+    device_id = f"dev-{uuid.uuid4().hex[:12]}"
+    assert client.post(
+        "/devices/bind",
+        headers=_auth(patient_token),
+        json={"device_id": device_id, "display_name": "Test Watch"},
+    ).status_code == 200
+
+    session_id = str(uuid.uuid4())
+    pg.execute(
+        """
+        INSERT INTO sessions (session_id, patient_id, started_at)
+        VALUES (%s, %s, NOW())
+        """,
+        (session_id, patient_id),
+    )
+    pg.execute(
+        """
+        INSERT INTO readings (session_id, patient_id, seq, ts, spo2, heart_rate)
+        VALUES (%s, %s, 1, NOW(), 97.0, 62.0)
+        """,
+        (session_id, patient_id),
+    )
+
+    checks = (
+        ("doctor_patients", "patient_id"),
+        ("devices", "patient_id"),
+        ("sessions", "patient_id"),
+        ("readings", "patient_id"),
+    )
+    for table, col in checks:
+        assert pg.query(
+            f"SELECT COUNT(*) FROM {table} WHERE {col} = %s", (patient_id,)
+        ) == [(1,)]
+
+    r = client.delete(f"/admin/users/{patient_id}", headers=_auth(admin))
+    assert r.status_code == 200
+    for table, col in checks:
+        assert pg.query(
+            f"SELECT COUNT(*) FROM {table} WHERE {col} = %s", (patient_id,)
+        ) == [(0,)], f"{table} rows for the deleted user must cascade"
+
+
+def test_admin_can_delete_another_admin(pg):
+    admin = _admin_token(pg)
+    email = pg.unique_email("admin-created")
+    created = client.post(
+        "/admin/users",
+        headers=_auth(admin),
+        json={"email": email, "password": PASSWORD, "role": "admin"},
+    )
+    assert created.status_code == 200
+    target = created.json()["user"]
+    assert client.post(
+        "/auth/login", json={"email": email, "password": PASSWORD}
+    ).status_code == 200
+
+    r = client.delete(f"/admin/users/{target['id']}", headers=_auth(admin))
+    assert r.status_code == 200
+    assert r.json()["removed"] is True
+    assert r.json()["user"] == target
+    assert client.post(
+        "/auth/login", json={"email": email, "password": PASSWORD}
+    ).status_code == 401
+
+
+def test_admin_cannot_delete_self(pg):
+    admin = _admin_token(pg)
+    own_id = client.get("/auth/verify", headers=_auth(admin)).json()["sub"]
+
+    r = client.delete(f"/admin/users/{own_id}", headers=_auth(admin))
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Admins cannot delete their own account"
+    assert pg.query(
+        "SELECT COUNT(*) FROM users WHERE user_id = %s", (own_id,)
+    ) == [(1,)]
+
+
+def test_admin_delete_unknown_and_malformed_id(pg):
+    admin = _admin_token(pg)
+    r = client.delete(f"/admin/users/{uuid.uuid4()}", headers=_auth(admin))
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Unknown user"
+    r = client.delete("/admin/users/not-a-uuid", headers=_auth(admin))
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Unknown user"
 
 
 def test_admin_qos_sessions_shape_and_fixture_row(pg):

@@ -417,6 +417,21 @@ def get_doctor_of_patient(patient_id: str) -> dict | None:
     return dict(zip(_USER_COLS, row)) if row else None
 
 
+def unlink_doctor(patient_id: str) -> int:
+    """Remove every doctor link for this patient; returns the deleted row count.
+
+    A patient may be linked to several doctors (and get_doctor_of_patient
+    only shows the newest), so deleting one row would leave stale links
+    behind. No-op on zero rows keeps the endpoint idempotent.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM doctor_patients WHERE patient_id = %s",
+            (patient_id,),
+        )
+        return cur.rowcount
+
+
 _DEVICE_COLS = ("device_id", "patient_id", "display_name", "created_at")
 
 
@@ -963,6 +978,28 @@ def update_user_password(user_id: str, password_hash: str) -> dict | None:
             RETURNING {', '.join(_USER_COLS)}
             """,
             (password_hash, user_id),
+        )
+        row = cur.fetchone()
+    return dict(zip(_USER_COLS, row)) if row else None
+
+
+def delete_user(user_id: str) -> dict | None:
+    """Hard-delete an account; dependent rows cascade from the schema.
+
+    Returns the deleted row shaped like update_user_password, or None when
+    unknown. Broker ACLs are regenerated from users + doctor_patients by
+    deploy/sync-mqtt-auth.sh — derived MQTT credentials for the deleted uuid
+    stay valid at the broker until that sync, same operational contract as
+    link/unlink doctor.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            DELETE FROM users
+            WHERE user_id = %s
+            RETURNING {', '.join(_USER_COLS)}
+            """,
+            (user_id,),
         )
         row = cur.fetchone()
     return dict(zip(_USER_COLS, row)) if row else None

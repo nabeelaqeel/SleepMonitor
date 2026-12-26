@@ -102,6 +102,7 @@ and provision accounts separately). Three consequences:
 | POST | `/auth/login` | Verify credentials, `{user, token, mqtt}` or 401 |
 | GET | `/auth/mqtt-credentials` (any role) | Caller's derived MQTT credential `{mqtt: {username, password} \| null}` or 401 |
 | GET | `/auth/verify` (Authorization: Bearer) | Decode/validate a JWT (claims echo or 401) |
+| DELETE | `/auth/my-doctor` (patient) | Remove every doctor link for the caller (idempotent) — `{unlinked: true}` or 401/403 |
 | GET | `/devices` (patient) | Caller's bound devices, oldest first — `{devices: [{device_id, patient_id, display_name, created_at}]}` or 401/403 |
 | POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller — `{device}` or 401/403/409/422 |
 | DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key |
@@ -112,6 +113,7 @@ and provision accounts separately). Three consequences:
 | GET | `/admin/users` (admin) | Every account — id, name, email, role, created_at |
 | POST | `/admin/users` (admin) | Provision an account with any role (admin included) |
 | POST | `/admin/users/{id}/reset-password` (admin) | Set a new password for any account |
+| DELETE | `/admin/users/{id}` (admin) | Hard-delete an account; dependent rows cascade — `{removed: true, user: {id, email, name, role}}` or 400 self-delete / 401/403/404 |
 | GET | `/admin/health` (admin) | API + DB + broker status, last data received |
 | GET | `/admin/qos-sessions` (admin) | Recent QoS delivery accounting (20 newest) |
 
@@ -176,6 +178,32 @@ shows `—`) and seeded unlinked, so it appears in `GET /patients` only after
 `POST /auth/link-doctor`. Broker credentials for all four accounts are
 derived at login / sync time (`docs/MQTT_SETUP.md` §6.1) — no MQTT password
 is stored in `users`.
+
+### `DELETE /auth/my-doctor`
+
+Patient-only (`api/main.py:448-464`): doctor/admin callers get **403**
+`Only patients unlink from a doctor`, and a missing/expired bearer or a valid
+token whose `users` row was deleted gets **401** `Invalid or expired token`.
+Deletes **every** `doctor_patients` row for the caller (`api/db.py:420-432`) —
+a patient may be linked to several doctors and `GET /auth/my-doctor` only
+reports the newest, so no stale link survives. Idempotent: an unlinked patient
+or a repeat call still returns `200 {"unlinked": true}`. Other patients linked
+to the same doctor keep their rows.
+
+```bash
+curl -s -X DELETE http://localhost:8000/auth/my-doctor \
+  -H "Authorization: Bearer $PATIENT_TOKEN"
+```
+
+Response (200): `{"unlinked": true}`.
+
+Broker ACLs are regenerated from `users` + `doctor_patients` by
+`deploy/sync-mqtt-auth.sh` (`docs/MQTT_SETUP.md:407-410`); the endpoint does
+not reload the broker — the same operational contract as
+`POST /auth/link-doctor` (`api/main.py:453-455`). Run the sync afterwards for
+the revoked link's ACL to drop. Covered by `tests/test_api_pairing.py:185-277`
+(round trip, double unlink, multi-doctor unlink, co-patients untouched, 403
+role gate, 401 bearer/deleted user row).
 
 ---
 
@@ -358,6 +386,30 @@ Body: `{"password": "new-password-8+"}` (same 8-char floor → 422). Sets
 the stored bcrypt hash; the old password stops verifying on the next
 login. 200 `{"user":{id,email,name,role}}`, 404 unknown/malformed
 `user_id`, 401/403 as above.
+
+### `DELETE /admin/users/{user_id}`
+
+Hard-deletes the account (`api/main.py:723-744` → `delete_user`,
+`api/db.py:986-1005`): `DELETE FROM users … RETURNING` removes the `users`
+row and every dependent row cascades from the schema
+(`postgres/init/01_schema.sql`): `doctor_patients`, `devices`, `sessions` and
+their `readings`, `alerts` and `session_stats` (the `patient_id` /
+`session_id` foreign keys are `ON DELETE CASCADE`), and `garmin_keys`. 200
+`{"removed": true, "user": {id, email, name, role}}`.
+
+- **Self-delete refused:** targeting the caller's own UUID answers **400**
+  `Admins cannot delete their own account` (the row is kept).
+- **Unknown/malformed id:** **404** `Unknown user` — a non-UUID path segment
+  is reported as unknown instead of reaching the DB cast.
+- **Auth:** 401/403 like every `/admin/*` route; another admin account can be
+  deleted.
+- **Broker ACLs:** regenerated from `users` + `doctor_patients` by
+  `deploy/sync-mqtt-auth.sh` (`docs/MQTT_SETUP.md` §6.3); the endpoint does
+  not reload the broker — run the sync afterwards so the deleted account's
+  derived credential and ACLs drop.
+- Covered by `tests/test_api_admin.py:295-414` (delete + login fails, schema
+  cascade, deleting another admin, self-delete 400, unknown/malformed 404);
+  the 403/401 matrices at `:97-151` include the DELETE route.
 
 ### `GET /admin/health`
 

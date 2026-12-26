@@ -13,6 +13,7 @@ Endpoints:
     GET  /auth/pairing-code   → the doctor's pairing code | 401 | 403
     POST /auth/link-doctor    → patient attaches to a doctor | 401 | 403 | 404 | 422
     GET  /auth/my-doctor      → the caller's linked doctor (or null) | 401
+    DELETE /auth/my-doctor    → patient removes the doctor link | 401 | 403
     GET  /auth/mqtt-credentials → caller's derived MQTT creds (or null) | 401
     PATCH /auth/me            → rename self (name only) | 401 | 422
     POST /devices/bind        → patient binds a device (registry) | 401 | 403 | 409 | 422
@@ -28,6 +29,7 @@ Endpoints:
     GET  /admin/users         → every account (admin) | 401 | 403
     POST /admin/users         → provision any role (admin) | 401 | 403 | 409 | 422
     POST /admin/users/{id}/reset-password → set a password (admin) | 401 | 403 | 404 | 422
+    DELETE /admin/users/{id}  → remove an account, data cascades (admin) | 400 | 401 | 403 | 404
     GET  /admin/health        → api + db + broker + last-reading (admin) | 401 | 403
     GET  /admin/qos-sessions  → recent QoS delivery stats (admin) | 401 | 403
 
@@ -65,6 +67,7 @@ from api.db import (
     db_health,
     delete_device,
     delete_garmin_key,
+    delete_user,
     ensure_setup,
     find_user_by_pairing_code,
     get_doctor_of_patient,
@@ -79,6 +82,7 @@ from api.db import (
     list_doctor_patients,
     list_recent_qos_sessions,
     list_users,
+    unlink_doctor,
     update_user_name,
     update_user_password,
     upsert_garmin_key,
@@ -443,6 +447,25 @@ def my_doctor(authorization: str = Header(default="")):
     return {"doctor": _doctor_summary(doctor) if doctor else None}
 
 
+@app.delete("/auth/my-doctor")
+def unlink_from_doctor(authorization: str = Header(default="")):
+    """Detach the calling patient from every linked doctor (idempotent).
+
+    Clears all doctor_patients rows for the caller; a repeat delete is a
+    no-op 200. Broker ACLs are regenerated from users + doctor_patients
+    by deploy/sync-mqtt-auth.sh — no automatic broker reload here, same
+    operational contract as link-doctor.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients unlink from a doctor")
+    if get_user_by_id(str(claims["sub"])) is None:
+        # Valid signature but the user row is gone — the token is no longer usable.
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    unlink_doctor(str(claims["sub"]))
+    return {"unlinked": True}
+
+
 @app.get("/auth/mqtt-credentials")
 def mqtt_credentials(authorization: str = Header(default="")):
     """Derive the caller's broker credential from JWT claims (any role).
@@ -695,6 +718,30 @@ def admin_reset_password(
     if user is None:
         raise HTTPException(status_code=404, detail="Unknown user")
     return {"user": _safe_user(user)}
+
+
+@app.delete("/admin/users/{user_id}")
+def admin_delete_user(user_id: str, authorization: str = Header(default="")):
+    """Remove an account; dependent rows cascade from the schema.
+
+    Self-delete is refused so an admin cannot lock themselves out. Broker
+    ACLs refresh on the next deploy/sync-mqtt-auth.sh run, not live.
+    """
+    claims = _require_admin(authorization)
+    try:
+        target = UUID(user_id)
+    except ValueError:
+        # Malformed path id — psycopg2 would raise on the uuid cast (500);
+        # report it as simply unknown instead.
+        raise HTTPException(status_code=404, detail="Unknown user")
+    if str(target) == str(claims["sub"]):
+        raise HTTPException(
+            status_code=400, detail="Admins cannot delete their own account"
+        )
+    user = delete_user(str(target))
+    if user is None:
+        raise HTTPException(status_code=404, detail="Unknown user")
+    return {"removed": True, "user": _safe_user(user)}
 
 
 @app.get("/admin/health")
