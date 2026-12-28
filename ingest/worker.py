@@ -1,7 +1,7 @@
 """Sleep Monitor — PostgreSQL ingest worker.
 
-Bridges MQTT and Postgres: subscribes to the broker and persists
-readings/alerts into the database.
+Bridges MQTT and Postgres: subscribes to the namespaced patient topics and
+persists readings/alerts into the database.
 
 Design notes
 ------------
@@ -16,10 +16,10 @@ Design notes
   means the broker queues QoS 1/2 messages while the worker is down.
 * Reads/inserts are idempotent on (session_id, seq), so redelivery and
   restarts are safe.
-* Attribution: the payload's deviceId is resolved to a bound patient via
-  the devices registry ONCE per session (never per reading). Unbound or
-  missing deviceId falls back to PATIENT_UUID so the single-watch demo
-  keeps working unchanged.
+* Attribution: the topic's `patient/<uuid>/...` namespace is authoritative.
+  The payload patientId must match or the message is dropped; the device
+  registry is only cross-checked (mismatched or unbound devices warn while
+  the topic patient still wins).
 """
 
 from __future__ import annotations
@@ -28,26 +28,35 @@ import json
 import logging
 import os
 import queue
+import re
 import signal
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
 from db import (
     connect,
     ensure_registry,
-    ensure_user,
     finalize_session,
     insert_alerts,
     insert_readings,
-    resolve_patient,
+    patient_for_device,
     upsert_session,
+    user_exists,
 )
 from dotenv import load_dotenv
 from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+from api.mqtt_auth import credentials_for_service
 
 load_dotenv(".env.development")
 
@@ -59,26 +68,60 @@ logging.basicConfig(
 log = logging.getLogger("ingest.worker")
 
 # ── Config ────────────────────────────────────────────────────
-MQTT_HOST      = os.getenv("MQTT_HOST", "localhost")
-MQTT_PORT      = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USER      = os.getenv("MQTT_USER", "")
-MQTT_PASSWORD  = os.getenv("MQTT_PASSWORD", "")
-CLIENT_ID      = os.getenv("INGEST_CLIENT_ID", "sleep-ingest-001")
-SESSION_EXPIRY = int(os.getenv("SESSION_EXPIRY", "3600"))
-FLUSH_INTERVAL = float(os.getenv("FLUSH_INTERVAL", "1.0"))
-FLUSH_MAX      = int(os.getenv("FLUSH_MAX", "50"))
+MQTT_HOST        = os.getenv("MQTT_HOST", "localhost")
+MQTT_PORT        = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_USER        = os.getenv("MQTT_USER", "")
+MQTT_PASSWORD    = os.getenv("MQTT_PASSWORD", "")
+MQTT_AUTH_SECRET = os.getenv("MQTT_AUTH_SECRET", "").strip()
+CLIENT_ID        = os.getenv("INGEST_CLIENT_ID", "sleep-ingest-001")
+SESSION_EXPIRY   = int(os.getenv("SESSION_EXPIRY", "3600"))
+FLUSH_INTERVAL   = float(os.getenv("FLUSH_INTERVAL", "1.0"))
+FLUSH_MAX        = int(os.getenv("FLUSH_MAX", "50"))
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql://sleep_user:changeme@localhost:5432/sleep_monitor",
 )
-PATIENT_UUID = os.getenv("PATIENT_UUID", "00000000-0000-0000-0000-000000000002")
-DEVICE_ID    = os.getenv("DEVICE_ID", "sleepband-001")
+DEVICE_ID = os.getenv("DEVICE_ID", "sleepband-001")
 
 # ── State ─────────────────────────────────────────────────────
 q = queue.Queue()
 _stop = threading.Event()
 _seq = 0  # running counter for logging only
+
+
+@dataclass(frozen=True)
+class ParsedTopic:
+    patient_id: str
+    channel: str
+    leaf: str
+
+
+_NAMESPACED_TOPIC_RE = re.compile(r"^patient/([^/]+)/(sleep|session|qos)/(.+)$")
+_RECOMMENDATION_TOPIC_RE = re.compile(r"^patient/([^/]+)/recommendation$")
+
+
+def parse_topic(topic: str) -> ParsedTopic | None:
+    """Parse `patient/<uuid>/<channel>[/<leaf>]`; None when outside the namespace."""
+    match = _NAMESPACED_TOPIC_RE.match(topic)
+    if match:
+        return ParsedTopic(match.group(1).lower(), match.group(2), match.group(3))
+    match = _RECOMMENDATION_TOPIC_RE.match(topic)
+    if match:
+        return ParsedTopic(match.group(1).lower(), "recommendation", "")
+    return None
+
+
+def resolve_mqtt_credentials(
+    user: str, password: str, secret: str
+) -> tuple[str, str] | None:
+    """Explicit MQTT_USER/MQTT_PASSWORD wins; otherwise derive svc-ingest; unset secret → anonymous."""
+    if user:
+        return user, password
+    creds = credentials_for_service("ingest", secret.strip() or None)
+    if creds is None:
+        return None
+    return creds["username"], creds["password"]
 
 
 def to_dt(ms) -> datetime:
@@ -91,67 +134,90 @@ def to_dt(ms) -> datetime:
 # ── MQTT callbacks (network thread — enqueue only) ────────────
 
 def on_connect(client, userdata, connect_flags, reason_code, properties=None):
-    """MQTT connect callback (CallbackAPI v2): refuse-on-failure exits the process; on success subscribe to sleep/# (QoS 2 readings/signals) and session/# (QoS 1)."""
+    """MQTT connect callback (CallbackAPI v2): refuse-on-failure exits the process; on success subscribe to the namespaced sleep (QoS 2) and session (QoS 1) topics."""
     if reason_code.is_failure:
         log.error("Connection refused — %s", reason_code)
         sys.exit(1)
     log.info("Connected to broker %s:%d", MQTT_HOST, MQTT_PORT)
-    client.subscribe("sleep/#", qos=2)
-    client.subscribe("session/#", qos=1)
-    log.info("Subscribed: sleep/# (QoS 2), session/# (QoS 1)")
+    client.subscribe("patient/+/sleep/#", qos=2)
+    client.subscribe("patient/+/session/#", qos=1)
+    log.info("Subscribed: patient/+/sleep/# (QoS 2), patient/+/session/# (QoS 1)")
 
 
 def on_message(client, userdata, msg):
-    """Network-thread callback: parse/validate the payload and enqueue work only. Session topics yield start/end items; sleep/# readings are persisted rows (+ alert rows for Critical/Important tiers); seq-less sleep/background statistics are skipped."""
+    """Network-thread callback: parse the namespaced topic, validate the payload identity and enqueue work only. Session topics yield start/end items; sleep topics are persisted readings (+ alert rows for Critical/Important tiers); seq-less sleep/background statistics are skipped."""
     topic = msg.topic
+    parsed = parse_topic(topic)
+    if parsed is None:
+        log.warning("Unknown/malformed topic %s — dropped", topic)
+        return
+    if parsed.channel not in ("sleep", "session"):
+        return
+    patient_id = parsed.patient_id
+
     try:
         data = json.loads(msg.payload.decode())
     except (ValueError, UnicodeDecodeError):
         log.warning("Non-JSON payload on %s — dropped", topic)
         return
+    if not isinstance(data, dict):
+        log.warning("Non-object JSON payload on %s — dropped", topic)
+        return
+
+    payload_patient = data.get("patientId")
+    if not isinstance(payload_patient, str) or payload_patient.strip().lower() != patient_id:
+        log.warning(
+            "Payload patientId %r contradicts topic patient %s on %s — dropped",
+            payload_patient, patient_id, topic,
+        )
+        return
 
     # ── Session lifecycle ─────────────────────────────────────
-    if topic.startswith("session/"):
+    if parsed.channel == "session":
         sid = data.get("sessionId")
         if not sid:
             return
-        if data.get("event") == "start":
+        if parsed.leaf == "start":
             q.put({
                 "kind":       "session_start",
                 "session_id": sid,
+                "patient_id": patient_id,
                 "started_at": to_dt(data.get("startedAt")),
                 "device_id":  data.get("deviceId", DEVICE_ID),
             })
-        elif data.get("event") == "end":
+        elif parsed.leaf == "end":
             end_item = {
-                "kind":     "session_end",
+                "kind":       "session_end",
                 "session_id": sid,
-                "ended_at": to_dt(data.get("endedAt")),
-                "expected": data.get("totalReadings"),
+                "patient_id": patient_id,
+                "ended_at":   to_dt(data.get("endedAt")),
+                "expected":   data.get("totalReadings"),
             }
             # Only present when the payload carries it — the Last-Will
             # recovery path otherwise resolves via the DEVICE_ID config.
             if data.get("deviceId"):
                 end_item["device_id"] = data["deviceId"]
             q.put(end_item)
+        else:
+            log.warning("Unknown session event on %s — dropped", topic)
         return
 
     # ── sleep/background now carries two message types: Background-tier
     #    readings (out-of-band values, published WITH seq) and periodic
     #    statistics (no seq). Persist the readings; skip the statistics —
     #    session_stats are computed from readings. ───────────────────
-    sid = data.get("sessionId")
-    seq = data.get("seq")
-    if topic == "sleep/background" and seq is None:
+    if parsed.leaf == "background" and data.get("seq") is None:
         return
 
+    sid = data.get("sessionId")
+    seq = data.get("seq")
     if sid is None or seq is None:
         log.warning("Reading without sessionId/seq on %s — dropped", topic)
         return
 
     tier = data.get("tier", "Normal")
     reading = (
-        sid, PATIENT_UUID, int(seq), data.get("publishedAt"),
+        sid, patient_id, int(seq), data.get("publishedAt"),
         data.get("spo2"), data.get("heartRate"), data.get("hrv"), data.get("motion"),
         tier, data.get("qos", 0),
     )
@@ -160,13 +226,12 @@ def on_message(client, userdata, msg):
         "kind":       "reading",
         "row":        reading,
         "session_id": sid,
-        # Attribution is decided by the writer via the registry — the
-        # parse-time PATIENT_UUID placeholder is swapped when bound.
+        "patient_id": patient_id,
         "device_id":  data.get("deviceId", DEVICE_ID),
     }
     if tier in ("Critical", "Important"):
         item["alert_row"] = (
-            sid, PATIENT_UUID, int(seq), tier,
+            sid, patient_id, int(seq), tier,
             data.get("spo2"), data.get("heartRate"), data.get("hrv"),
             data.get("reason", ""), topic, json.dumps(data),
         )
@@ -182,8 +247,9 @@ def build_client() -> mqtt.Client:
         client_id=CLIENT_ID,
         protocol=mqtt.MQTTv5,
     )
-    if MQTT_USER:
-        client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+    creds = resolve_mqtt_credentials(MQTT_USER, MQTT_PASSWORD, MQTT_AUTH_SECRET)
+    if creds:
+        client.username_pw_set(*creds)
 
     client.on_connect = on_connect
     client.on_message = on_message
@@ -218,22 +284,37 @@ def flush(conn, readings, alerts):
         log.info("Flushed %d/%d alerts", n, len(alerts))
 
 
-def resolve_session_patient(conn, session_id: str, device_id: str,
-                            cache: dict, warned: set) -> str:
-    """Resolve a session's patient via the device registry, once per session.
+def resolve_session_patient(conn, session_id: str, topic_patient: str,
+                            device_id: str, cache: dict, warned: set) -> str | None:
+    """Resolve a session's patient from the topic patient, once per session.
 
-    Unbound or missing deviceId falls back to PATIENT_UUID so the
-    single-watch demo keeps working; the warning fires once per device,
-    not per message.
+    Unknown topic patients drop the session (None) so a rogue namespace
+    cannot hit an FK constraint. The registry is cross-checked: a device
+    bound elsewhere warns and keeps the topic patient, and an unbound
+    device warns once per device.
     """
     if session_id in cache:
         return cache[session_id]
-    patient = resolve_patient(conn, device_id, PATIENT_UUID)
-    if patient == PATIENT_UUID and device_id not in warned:
-        warned.add(device_id)
+    patient = topic_patient.strip().lower()
+    if not user_exists(conn, patient):
         log.warning(
-            "Device %s is not bound in the registry — attributing session %s "
-            "to the demo patient %s", device_id, session_id, PATIENT_UUID,
+            "Topic patient %s does not exist in users — dropping session %s",
+            patient, session_id,
+        )
+        cache[session_id] = None
+        return None
+    bound = patient_for_device(conn, device_id)
+    if bound is None:
+        if device_id not in warned:
+            warned.add(device_id)
+            log.warning(
+                "Device %s is not bound in the registry — keeping topic patient %s for session %s",
+                device_id, patient, session_id,
+            )
+    elif bound != patient:
+        log.warning(
+            "Device %s is bound to patient %s but session %s is under topic patient %s — keeping topic patient",
+            device_id, bound, session_id, patient,
         )
     cache[session_id] = patient
     return patient
@@ -252,7 +333,7 @@ def writer_loop(conn):
     readings: list[tuple] = []
     alerts: list[tuple] = []
     seen_sessions: set[str] = set()
-    session_patients: dict[str, str] = {}
+    session_patients: dict[str, str | None] = {}
     warned_unbound: set[str] = set()
     last_flush = time.time()
 
@@ -268,32 +349,35 @@ def writer_loop(conn):
             if kind == "reading":
                 sid = item["session_id"]
                 patient = resolve_session_patient(
-                    conn, sid, item["device_id"], session_patients, warned_unbound,
+                    conn, sid, item["patient_id"], item["device_id"],
+                    session_patients, warned_unbound,
                 )
-                # Guarantee the FK target exists even if we joined mid-session.
-                if sid not in seen_sessions:
-                    upsert_session(
-                        conn, sid, patient,
-                        item["device_id"], to_dt(item["row"][3]),
-                    )
-                    seen_sessions.add(sid)
-                readings.append(_attribute(item["row"], patient))
-                if "alert_row" in item:
-                    alerts.append(_attribute(item["alert_row"], patient))
-                _seq += 1
+                if patient is not None:
+                    # Guarantee the FK target exists even if we joined mid-session.
+                    if sid not in seen_sessions:
+                        upsert_session(
+                            conn, sid, patient,
+                            item["device_id"], to_dt(item["row"][3]),
+                        )
+                        seen_sessions.add(sid)
+                    readings.append(_attribute(item["row"], patient))
+                    if "alert_row" in item:
+                        alerts.append(_attribute(item["alert_row"], patient))
+                    _seq += 1
 
             elif kind == "session_start":
                 flush(conn, readings, alerts); readings.clear(); alerts.clear()
                 patient = resolve_session_patient(
-                    conn, item["session_id"], item["device_id"],
+                    conn, item["session_id"], item["patient_id"], item["device_id"],
                     session_patients, warned_unbound,
                 )
-                upsert_session(
-                    conn, item["session_id"], patient,
-                    item["device_id"], item["started_at"],
-                )
-                seen_sessions.add(item["session_id"])
-                log.info("Session %s started (patient %s)", item["session_id"], patient)
+                if patient is not None:
+                    upsert_session(
+                        conn, item["session_id"], patient,
+                        item["device_id"], item["started_at"],
+                    )
+                    seen_sessions.add(item["session_id"])
+                    log.info("Session %s started (patient %s)", item["session_id"], patient)
 
             elif kind == "session_end":
                 flush(conn, readings, alerts); readings.clear(); alerts.clear()
@@ -301,24 +385,27 @@ def writer_loop(conn):
                 if sid not in seen_sessions:
                     # Last-Will recovery: recreate the session row so the
                     # stats FK has a target; started_at is unknowable, so
-                    # ended_at stands in. Attribution resolves from the
-                    # Will's deviceId (or the DEVICE_ID config).
+                    # ended_at stands in. The topic patient owns attribution;
+                    # deviceId only falls back to config when the payload omits it.
                     device_id = item.get("device_id", DEVICE_ID)
                     patient = resolve_session_patient(
-                        conn, sid, device_id, session_patients, warned_unbound,
+                        conn, sid, item["patient_id"], device_id,
+                        session_patients, warned_unbound,
                     )
-                    upsert_session(conn, sid, patient, device_id, item["ended_at"])
-                    seen_sessions.add(sid)
-                stats = finalize_session(
-                    conn, item["session_id"], item["ended_at"],
-                    declared_total=item.get("expected"),
-                )
-                log.info(
-                    "Session %s ended — received=%d expected=%d missing=%d "
-                    "(critical=%d important=%d)",
-                    item["session_id"], stats["received"], stats["expected"],
-                    stats["missing"], stats["critical"], stats["important"],
-                )
+                    if patient is not None:
+                        upsert_session(conn, sid, patient, device_id, item["ended_at"])
+                        seen_sessions.add(sid)
+                if sid in seen_sessions:
+                    stats = finalize_session(
+                        conn, item["session_id"], item["ended_at"],
+                        declared_total=item.get("expected"),
+                    )
+                    log.info(
+                        "Session %s ended — received=%d expected=%d missing=%d "
+                        "(critical=%d important=%d)",
+                        item["session_id"], stats["received"], stats["expected"],
+                        stats["missing"], stats["critical"], stats["important"],
+                    )
 
         if (readings or alerts) and (
             len(readings) + len(alerts) >= FLUSH_MAX
@@ -335,7 +422,6 @@ def main() -> None:
     """Bootstrap the connection, MQTT client and signal handlers, then run the writer loop until drained and cleaned up."""
     conn = connect(DATABASE_URL)
     ensure_registry(conn)
-    ensure_user(conn, PATIENT_UUID)
 
     client = build_client()
     client.loop_start()

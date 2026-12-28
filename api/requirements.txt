@@ -6,3 +6,4 @@ uvicorn[standard]
 psycopg2-binary
 bcrypt
 python-jose[cryptography]
+cryptography==50.0.2

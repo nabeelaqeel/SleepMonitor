@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import math
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+
 from ai.nightly_adapter import get_recommendation, session_to_nightly_features
 from ai.recommend import recommendation_payload
 

@@ -6,7 +6,7 @@ permissive pattern the ingest worker uses:
 
   * ensure_setup() adds the password_hash, pairing_code and physical-profile
     columns when missing, rebuilds the users role CHECK around the admin
-    role, seeds bcrypt hashes for the three demo users (only when the
+    role, seeds bcrypt hashes for the four demo users (only when the
     stored hash is empty, so restarts never clobber a password changed
     later), fills the demo patient's profile the same way and mints
     pairing codes for the demo doctors.
@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 import secrets
 from contextlib import contextmanager
-from datetime import UTC
+from datetime import UTC, date, datetime
 
 import psycopg2
 
@@ -56,6 +56,16 @@ SEED_USERS = [
         "email": "admin@sleep.com",
         "name": "System Admin",
         "role": "admin",
+        "password": "1234",
+    },
+    {
+        # Second patient for the Garmin Venu 3 replay stream; the register
+        # endpoint's 8-char minimum rules out seeding "1234" through it.
+        # No profile seeded — the doctor detail screen renders '—' placeholders.
+        "user_id": "00000000-0000-0000-0000-000000000004",
+        "email": "patient2@sleep.com",
+        "name": "Patient Two",
+        "role": "patient",
         "password": "1234",
     },
 ]
@@ -112,6 +122,22 @@ def ensure_setup(hash_password) -> None:
                 patient_id   UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
                 display_name VARCHAR(100),
                 created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS garmin_keys (
+                patient_id        UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                api_key_enc       BYTEA NOT NULL,
+                key_last4         VARCHAR(4),
+                expires_on        DATE,
+                status            VARCHAR(16) NOT NULL DEFAULT 'active'
+                                  CHECK (status IN ('active', 'invalid')),
+                updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_fetch_at     TIMESTAMPTZ,
+                last_fetch_night  DATE,
+                last_fetch_status VARCHAR(120)
             )
             """
         )
@@ -391,6 +417,21 @@ def get_doctor_of_patient(patient_id: str) -> dict | None:
     return dict(zip(_USER_COLS, row)) if row else None
 
 
+def unlink_doctor(patient_id: str) -> int:
+    """Remove every doctor link for this patient; returns the deleted row count.
+
+    A patient may be linked to several doctors (and get_doctor_of_patient
+    only shows the newest), so deleting one row would leave stale links
+    behind. No-op on zero rows keeps the endpoint idempotent.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM doctor_patients WHERE patient_id = %s",
+            (patient_id,),
+        )
+        return cur.rowcount
+
+
 _DEVICE_COLS = ("device_id", "patient_id", "display_name", "created_at")
 
 
@@ -454,6 +495,135 @@ def list_devices(patient_id: str) -> list[dict]:
         )
         rows = cur.fetchall()
     return [dict(zip(_DEVICE_COLS, row)) for row in rows]
+
+
+def delete_device(
+    patient_id: str, device_id: str, *, clear_garmin_key: bool = False
+) -> bool:
+    """Delete the caller's device row; optionally clear their Garmin key atomically.
+
+    Returns False when the device is absent or owned by another patient so
+    callers cannot distinguish the two cases.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM devices
+            WHERE device_id = %s AND patient_id = %s
+            RETURNING device_id
+            """,
+            (device_id, patient_id),
+        )
+        if cur.fetchone() is None:
+            return False
+        if clear_garmin_key:
+            cur.execute(
+                "DELETE FROM garmin_keys WHERE patient_id = %s",
+                (patient_id,),
+            )
+    return True
+
+
+def upsert_garmin_key(
+    patient_id: str,
+    api_key_enc: bytes,
+    key_last4: str,
+    expires_on: date | None,
+) -> dict:
+    """Store a patient's encrypted Garmin API key and queue a fetch.
+
+    Re-saving a key flips status back to active and marks last_fetch_status
+    'queued' so the host worker picks up the fresh credentials immediately;
+    the plaintext key never reaches the DB layer.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO garmin_keys
+                (patient_id, api_key_enc, key_last4, expires_on,
+                 status, updated_at, last_fetch_status)
+            VALUES (%s, %s, %s, %s, 'active', NOW(), 'queued')
+            ON CONFLICT (patient_id) DO UPDATE
+            SET api_key_enc = EXCLUDED.api_key_enc,
+                key_last4 = EXCLUDED.key_last4,
+                expires_on = EXCLUDED.expires_on,
+                status = 'active',
+                updated_at = NOW(),
+                last_fetch_status = 'queued'
+            RETURNING key_last4, expires_on, updated_at
+            """,
+            (patient_id, psycopg2.Binary(api_key_enc), key_last4, expires_on),
+        )
+        key_last4_out, expires_on_out, updated_at = cur.fetchone()
+    return {
+        "key_last4": key_last4_out,
+        "expires_on": expires_on_out.isoformat() if expires_on_out else None,
+        "updated_at": updated_at.astimezone(UTC).isoformat(),
+    }
+
+
+def get_garmin_key_status(patient_id: str) -> dict:
+    """Display status for a patient's Garmin key; nulls when no row exists.
+
+    Deliberately never selects api_key_enc — responses only ever carry the
+    last-4 hint and fetch metadata.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT key_last4, expires_on, updated_at,
+                   last_fetch_at, last_fetch_night, last_fetch_status
+            FROM garmin_keys
+            WHERE patient_id = %s
+            """,
+            (patient_id,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return {
+            "configured": False,
+            "key_last4": None,
+            "expires_on": None,
+            "updated_at": None,
+            "last_fetch_at": None,
+            "last_fetch_night": None,
+            "last_fetch_status": None,
+        }
+    (key_last4, expires_on, updated_at,
+     last_fetch_at, last_fetch_night, last_fetch_status) = row
+    return {
+        "configured": True,
+        "key_last4": key_last4,
+        "expires_on": expires_on.isoformat() if expires_on else None,
+        "updated_at": updated_at.astimezone(UTC).isoformat(),
+        "last_fetch_at": (
+            last_fetch_at.astimezone(UTC).isoformat() if last_fetch_at else None
+        ),
+        "last_fetch_night": (
+            last_fetch_night.isoformat() if last_fetch_night else None
+        ),
+        "last_fetch_status": last_fetch_status,
+    }
+
+
+def delete_garmin_key(patient_id: str) -> None:
+    """Delete a patient's Garmin key row; a missing row is a no-op."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM garmin_keys WHERE patient_id = %s",
+            (patient_id,),
+        )
+
+
+def get_garmin_key_encrypted(patient_id: str) -> bytes | None:
+    """Return the Fernet token for the job; None when no key is stored."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT api_key_enc FROM garmin_keys WHERE patient_id = %s",
+            (patient_id,),
+        )
+        row = cur.fetchone()
+    return bytes(row[0]) if row is not None else None
 
 
 # PatientDetailScreen maps over medicalHistory as {id, date, type, note,
@@ -611,6 +781,156 @@ def list_doctor_alerts(doctor_id: str) -> list[dict]:
     ]
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    """UTC ISO-8601 string for TIMESTAMPTZ values; None passes through."""
+    return value.astimezone(UTC).isoformat() if value is not None else None
+
+
+def _epoch_ms(value: datetime | None) -> int | None:
+    """TIMESTAMPTZ → epoch milliseconds; integer math avoids float rounding."""
+    if value is None:
+        return None
+    delta = value.astimezone(UTC) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+
+def _plain_float(value) -> float | None:
+    """Cast DB numeric/float to plain float; None passes through."""
+    return None if value is None else float(value)
+
+
+def _reading_entry(
+    patient_id: str,
+    seq: int,
+    ts: datetime,
+    published_at: datetime | None,
+    tier: str | None,
+    spo2,
+    heart_rate,
+    hrv,
+    motion,
+    mqtt_topic: str | None,
+    reason: str | None,
+) -> dict:
+    """Shape one persisted reading for the patient's latest-session snapshot."""
+    segment = tier.lower() if tier else "background"
+    return {
+        "seq": seq,
+        "ts": _utc_iso(ts),
+        "publishedAt": _epoch_ms(published_at),
+        "tier": tier,
+        "spo2": _plain_float(spo2),
+        "heartRate": _plain_float(heart_rate),
+        "hrv": _plain_float(hrv),
+        "motion": _plain_float(motion),
+        # Alert topic wins when the alert carried one; otherwise the canonical
+        # topic the publisher used for that tier.
+        "topic": mqtt_topic or f"patient/{patient_id}/sleep/{segment}",
+        "reason": reason or "",
+    }
+
+
+def latest_patient_session(patient_id: str) -> dict | None:
+    """Snapshot of the patient's newest reading-bearing session; None if none.
+
+    A session is selectable only when both `sessions.patient_id` and the
+    matching `readings.patient_id` equal the caller, so zero-reading sessions
+    are skipped and cross-patient rows can never select or leak into a body.
+
+    `stats` counts persisted readings only, by tier, and `total` is their
+    sum — background-stats messages are never stored in `readings`, so this
+    intentionally differs from the publisher's live session stats.
+    `readings` holds the newest 500 seqs in `seq ASC` order; `latest` is the
+    highest-seq reading of the session (same shape as a `readings` entry).
+    Timestamps (`ts`, `startedAt`, `endedAt`) are UTC ISO-8601 strings;
+    `publishedAt` is integer epoch milliseconds or None.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.session_id::text, s.device_id, s.started_at, s.ended_at
+            FROM sessions s
+            WHERE s.patient_id = %s::uuid
+              AND EXISTS (
+                  SELECT 1
+                  FROM readings r
+                  WHERE r.session_id = s.session_id
+                    AND r.patient_id = %s::uuid
+              )
+            ORDER BY s.started_at DESC, s.session_id DESC
+            LIMIT 1
+            """,
+            (patient_id, patient_id),
+        )
+        session_row = cur.fetchone()
+        if session_row is None:
+            return None
+        session_id, device_id, started_at, ended_at = session_row
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE tier = 'Critical'),
+                COUNT(*) FILTER (WHERE tier = 'Important'),
+                COUNT(*) FILTER (WHERE tier = 'Normal'),
+                COUNT(*) FILTER (WHERE tier = 'Background')
+            FROM readings
+            WHERE session_id = %s::uuid AND patient_id = %s::uuid
+            """,
+            (session_id, patient_id),
+        )
+        critical, important, normal, background = cur.fetchone()
+        total = critical + important + normal + background
+
+        cur.execute(
+            """
+            SELECT r.seq, r.ts, r.published_at, r.tier,
+                   r.spo2, r.heart_rate, r.hrv, r.motion,
+                   a.mqtt_topic, a.reason
+            FROM readings r
+            LEFT JOIN alerts a
+                   ON a.session_id = r.session_id
+                  AND a.seq = r.seq
+                  AND a.patient_id = r.patient_id
+            WHERE r.session_id = %s::uuid
+              AND r.patient_id = %s::uuid
+            ORDER BY r.seq DESC
+            LIMIT 500
+            """,
+            (session_id, patient_id),
+        )
+        reading_rows = cur.fetchall()
+
+    readings = [
+        _reading_entry(
+            patient_id, seq, ts, published_at, tier,
+            spo2, heart_rate, hrv, motion, mqtt_topic, reason,
+        )
+        for (seq, ts, published_at, tier,
+             spo2, heart_rate, hrv, motion, mqtt_topic, reason)
+        in reversed(reading_rows)
+    ]
+    return {
+        "sessionId": session_id,
+        "deviceId": device_id,
+        "startedAt": _utc_iso(started_at),
+        "endedAt": _utc_iso(ended_at),
+        "totalReadings": total,
+        "stats": {
+            "critical": critical,
+            "important": important,
+            "normal": normal,
+            "background": background,
+            "total": total,
+        },
+        "latest": readings[-1],
+        "readings": readings,
+    }
+
+
 # ── Admin (system-operator) queries ────────────────────────────
 # Every /admin/* endpoint routes through these; like the user-scoped ones
 # above they never return password_hash in a shaped response.
@@ -658,6 +978,28 @@ def update_user_password(user_id: str, password_hash: str) -> dict | None:
             RETURNING {', '.join(_USER_COLS)}
             """,
             (password_hash, user_id),
+        )
+        row = cur.fetchone()
+    return dict(zip(_USER_COLS, row)) if row else None
+
+
+def delete_user(user_id: str) -> dict | None:
+    """Hard-delete an account; dependent rows cascade from the schema.
+
+    Returns the deleted row shaped like update_user_password, or None when
+    unknown. Broker ACLs are regenerated from users + doctor_patients by
+    deploy/sync-mqtt-auth.sh — derived MQTT credentials for the deleted uuid
+    stay valid at the broker until that sync, same operational contract as
+    link/unlink doctor.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"""
+            DELETE FROM users
+            WHERE user_id = %s
+            RETURNING {', '.join(_USER_COLS)}
+            """,
+            (user_id,),
         )
         row = cur.fetchone()
     return dict(zip(_USER_COLS, row)) if row else None

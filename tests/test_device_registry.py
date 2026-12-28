@@ -18,7 +18,6 @@ import json
 import logging
 import sys
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg2
@@ -297,56 +296,98 @@ def test_bound_device_resolves_to_bound_patient(reg_pg):
     )
 
     with ingest_db.connect(reg_pg.dsn) as conn:
-        got = w.resolve_session_patient(conn, "sess-bound", device_id, {}, set())
+        got = w.resolve_session_patient(
+            conn, "sess-bound", patient_id, device_id, {}, set(),
+        )
     assert got == patient_id
 
 
-def test_unbound_device_falls_back_with_single_warning(reg_pg, caplog):
+def test_registry_mismatch_keeps_topic_patient_with_warning(reg_pg, caplog):
+    _, bound_patient, _ = register_and_login(reg_pg, "patient")
+    _, topic_patient, _ = register_and_login(reg_pg, "patient")
+    device_id = reg_pg.unique_device("watch")
+    reg_pg.execute(
+        "INSERT INTO devices (device_id, patient_id) VALUES (%s, %s::uuid)",
+        (device_id, bound_patient),
+    )
+
+    with ingest_db.connect(reg_pg.dsn) as conn, caplog.at_level(
+        logging.WARNING, logger="ingest.worker"
+    ):
+        got = w.resolve_session_patient(
+            conn, "sess-mismatch", topic_patient, device_id, {}, set(),
+        )
+
+    assert got == topic_patient
+    assert bound_patient != topic_patient
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == "ingest.worker"
+    ]
+    assert len(warnings) == 1
+    assert device_id in warnings[0]
+    assert bound_patient in warnings[0] and topic_patient in warnings[0]
+
+
+def test_unbound_device_keeps_topic_patient_with_single_warning(reg_pg, caplog):
+    _, patient_id, _ = register_and_login(reg_pg, "patient")
     device_id = reg_pg.unique_device("ghost")
 
     with ingest_db.connect(reg_pg.dsn) as conn:
         cache: dict = {}
         warned: set = set()
         with caplog.at_level(logging.WARNING, logger="ingest.worker"):
-            first = w.resolve_session_patient(conn, "sess-a", device_id, cache, warned)
-            second = w.resolve_session_patient(conn, "sess-b", device_id, cache, warned)
+            first = w.resolve_session_patient(
+                conn, "sess-a", patient_id, device_id, cache, warned,
+            )
+            second = w.resolve_session_patient(
+                conn, "sess-b", patient_id, device_id, cache, warned,
+            )
 
-    assert first == second == w.PATIENT_UUID
+    assert first == second == patient_id
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1  # once per device, not per message/session
     assert device_id in warnings[0].getMessage()
+    assert patient_id in warnings[0].getMessage()
 
 
 def test_missing_device_id_uses_config_fallback(reg_pg):
-    """No deviceId in the payload → the DEVICE_ID config → unbound → demo patient."""
+    """No deviceId in the payload → the DEVICE_ID config, not a seeded patient fallback."""
+    _, patient_id, _ = register_and_login(reg_pg, "patient")
     payload = {
-        "sessionId": "sess-unit", "seq": 7, "publishedAt": 1_000_000_000_000,
+        "sessionId": "sess-unit", "patientId": patient_id, "seq": 7,
+        "publishedAt": 1_000_000_000_000,
         "spo2": 97.0, "heartRate": 62.0, "hrv": 42.0, "motion": 1.5,
         "tier": "Normal", "qos": 0,
     }
     w.on_message(None, None, SimpleNamespaceMsg(
-        topic="sleep/sleepband-001/vitals",
+        topic=f"patient/{patient_id}/sleep/normal",
         payload=json.dumps(payload).encode(),
     ))
     item = w.q.get_nowait()
     assert item["device_id"] == w.DEVICE_ID
+    assert item["patient_id"] == patient_id
 
     with ingest_db.connect(reg_pg.dsn) as conn:
-        got = w.resolve_session_patient(conn, "sess-m", w.DEVICE_ID, {}, set())
-    assert got == w.PATIENT_UUID
+        got = w.resolve_session_patient(
+            conn, "sess-m", patient_id, w.DEVICE_ID, {}, set(),
+        )
+    assert got == patient_id
 
 
 def test_attribute_swaps_patient_only_when_needed():
-    demo_row = ("sess-x", w.PATIENT_UUID, 7, 1, "Normal", 0)
+    row_patient = str(uuid.uuid4())
+    row = ("sess-x", row_patient, 7, 1, "Normal", 0)
     other = str(uuid.uuid4())
-    assert w._attribute(demo_row, other)[1] == other
-    assert w._attribute(demo_row, other)[0] == "sess-x"
-    assert w._attribute(demo_row, other)[2:] == demo_row[2:]
-    assert w._attribute(demo_row, w.PATIENT_UUID) is demo_row
+    assert w._attribute(row, other)[1] == other
+    assert w._attribute(row, other)[0] == "sess-x"
+    assert w._attribute(row, other)[2:] == row[2:]
+    assert w._attribute(row, row_patient) is row
 
 
 def test_writer_attributes_bound_device_reading(reg_pg):
-    """End-to-end: bound device's reading lands under the BOUND patient."""
+    """End-to-end: bound device's reading lands under the topic patient."""
     _, patient_id, _ = register_and_login(reg_pg, "patient")
     device_id = reg_pg.unique_device("watch")
     reg_pg.execute(
@@ -355,13 +396,14 @@ def test_writer_attributes_bound_device_reading(reg_pg):
     )
     session_id = reg_pg.unique_session("sess")
     payload = {
-        "sessionId": session_id, "deviceId": device_id, "seq": 7,
-        "publishedAt": 1_000_000_000_000,
+        "sessionId": session_id, "patientId": patient_id, "deviceId": device_id,
+        "seq": 7, "publishedAt": 1_000_000_000_000,
         "spo2": 97.0, "heartRate": 62.0, "hrv": 42.0, "motion": 1.5,
         "tier": "Critical", "qos": 2, "reason": "low spo2",
     }
+    topic = f"patient/{patient_id}/sleep/critical"
     w.on_message(None, None, SimpleNamespaceMsg(
-        topic="sleep/x/vitals", payload=json.dumps(payload).encode(),
+        topic=topic, payload=json.dumps(payload).encode(),
     ))
 
     w._stop.set()
@@ -376,29 +418,73 @@ def test_writer_attributes_bound_device_reading(reg_pg):
             "SELECT patient_id::text FROM readings WHERE session_id = %s::uuid AND seq = 7",
             (session_id,),
         )[0][0]
-        alert_patient = reg_pg.query(
-            "SELECT patient_id::text FROM alerts WHERE session_id = %s::uuid AND seq = 7",
+        alert_patient, alert_topic = reg_pg.query(
+            "SELECT patient_id::text, mqtt_topic FROM alerts "
+            "WHERE session_id = %s::uuid AND seq = 7",
             (session_id,),
-        )[0][0]
+        )[0]
         assert (session_patient, reading_patient, alert_patient) == (patient_id,) * 3
         assert session_device == device_id
-        assert session_patient != w.PATIENT_UUID  # registry beat the env fallback
+        assert alert_topic == topic
     finally:
         w._stop.clear()
 
 
-def test_writer_unbound_device_falls_back(reg_pg):
-    """Unknown deviceId keeps the demo patient (existing single-watch behavior)."""
-    device_id = reg_pg.unique_device("ghost")
+def test_writer_registry_mismatch_keeps_topic_patient(reg_pg, caplog):
+    """Device bound to another patient: warning, rows still under topic patient."""
+    _, bound_patient, _ = register_and_login(reg_pg, "patient")
+    _, topic_patient, _ = register_and_login(reg_pg, "patient")
+    device_id = reg_pg.unique_device("watch")
+    reg_pg.execute(
+        "INSERT INTO devices (device_id, patient_id) VALUES (%s, %s::uuid)",
+        (device_id, bound_patient),
+    )
     session_id = reg_pg.unique_session("sess")
     payload = {
-        "sessionId": session_id, "deviceId": device_id, "seq": 3,
-        "publishedAt": 1_000_000_000_000,
+        "sessionId": session_id, "patientId": topic_patient, "deviceId": device_id,
+        "seq": 1, "publishedAt": 1_000_000_000_000,
         "spo2": 96.0, "heartRate": 60.0, "hrv": 40.0, "motion": 0.5,
         "tier": "Normal", "qos": 1,
     }
     w.on_message(None, None, SimpleNamespaceMsg(
-        topic="sleep/x/vitals", payload=json.dumps(payload).encode(),
+        topic=f"patient/{topic_patient}/sleep/normal",
+        payload=json.dumps(payload).encode(),
+    ))
+
+    w._stop.set()
+    try:
+        with caplog.at_level(logging.WARNING, logger="ingest.worker"), \
+                ingest_db.connect(reg_pg.dsn) as conn:
+            w.writer_loop(conn)
+        rows = reg_pg.query(
+            "SELECT patient_id::text FROM readings WHERE session_id = %s::uuid",
+            (session_id,),
+        )
+        assert rows == [(topic_patient,)]
+        messages = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == "ingest.worker"
+        ]
+        assert any(device_id in msg and bound_patient in msg for msg in messages)
+    finally:
+        w._stop.clear()
+
+
+def test_writer_unbound_device_uses_topic_patient(reg_pg):
+    """Unknown deviceId keeps the topic patient (no seeded-patient fallback)."""
+    _, patient_id, _ = register_and_login(reg_pg, "patient")
+    device_id = reg_pg.unique_device("ghost")
+    session_id = reg_pg.unique_session("sess")
+    payload = {
+        "sessionId": session_id, "patientId": patient_id, "deviceId": device_id,
+        "seq": 3, "publishedAt": 1_000_000_000_000,
+        "spo2": 96.0, "heartRate": 60.0, "hrv": 40.0, "motion": 0.5,
+        "tier": "Normal", "qos": 1,
+    }
+    w.on_message(None, None, SimpleNamespaceMsg(
+        topic=f"patient/{patient_id}/sleep/normal",
+        payload=json.dumps(payload).encode(),
     ))
 
     w._stop.set()
@@ -409,14 +495,75 @@ def test_writer_unbound_device_falls_back(reg_pg):
             "SELECT patient_id::text FROM readings WHERE session_id = %s::uuid",
             (session_id,),
         )
-        assert rows == [(w.PATIENT_UUID,)]
+        assert rows == [(patient_id,)]
     finally:
         w._stop.clear()
 
 
-def test_writer_last_will_end_recovers_session(reg_pg):
-    """session/end alone (crashed publisher) still creates the session row
-    for the bound patient, so session_stats has an FK target."""
+def test_writer_drops_unknown_topic_patient(reg_pg, caplog):
+    """A rogue/unknown topic patient is dropped without an FK crash."""
+    unknown_patient = str(uuid.uuid4())
+    device_id = reg_pg.unique_device("ghost")
+    session_id = reg_pg.unique_session("sess")
+    w.on_message(None, None, SimpleNamespaceMsg(
+        topic=f"patient/{unknown_patient}/session/start",
+        payload=json.dumps({
+            "sessionId": session_id, "event": "start",
+            "patientId": unknown_patient, "deviceId": device_id,
+            "startedAt": 1_000_000_000_000,
+        }).encode(),
+    ))
+    w.on_message(None, None, SimpleNamespaceMsg(
+        topic=f"patient/{unknown_patient}/sleep/normal",
+        payload=json.dumps({
+            "sessionId": session_id, "patientId": unknown_patient,
+            "deviceId": device_id, "seq": 1,
+            "publishedAt": 1_000_000_000_000,
+            "spo2": 96.0, "heartRate": 60.0, "hrv": 40.0, "motion": 0.5,
+            "tier": "Normal", "qos": 1,
+        }).encode(),
+    ))
+    w.on_message(None, None, SimpleNamespaceMsg(
+        topic=f"patient/{unknown_patient}/session/end",
+        payload=json.dumps({
+            "sessionId": session_id, "event": "end",
+            "patientId": unknown_patient, "deviceId": device_id,
+            "endedAt": 1_000_000_001_000, "totalReadings": 1,
+        }).encode(),
+    ))
+
+    w._stop.set()
+    try:
+        with caplog.at_level(logging.WARNING, logger="ingest.worker"), \
+                ingest_db.connect(reg_pg.dsn) as conn:
+            w.writer_loop(conn)
+        assert reg_pg.query(
+            "SELECT session_id::text FROM sessions WHERE session_id = %s::uuid",
+            (session_id,),
+        ) == []
+        assert reg_pg.query(
+            "SELECT reading_id FROM readings WHERE session_id = %s::uuid",
+            (session_id,),
+        ) == []
+        assert reg_pg.query(
+            "SELECT session_id::text FROM session_stats WHERE session_id = %s::uuid",
+            (session_id,),
+        ) == []
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+            and r.name == "ingest.worker"
+            and unknown_patient in r.getMessage()
+        ]
+        assert len(warnings) == 1  # cached per session
+    finally:
+        w._stop.clear()
+
+
+def test_writer_last_will_end_recovers_session(reg_pg, caplog):
+    """session/end alone (crashed publisher) creates the session row for the
+    topic patient, so session_stats has an FK target."""
     _, patient_id, _ = register_and_login(reg_pg, "patient")
     device_id = reg_pg.unique_device("watch")
     reg_pg.execute(
@@ -424,27 +571,30 @@ def test_writer_last_will_end_recovers_session(reg_pg):
         (device_id, patient_id),
     )
     session_id = reg_pg.unique_session("sess")
-    w.q.put({
-        "kind": "session_end",
-        "session_id": session_id,
-        "ended_at": datetime.now(UTC),
-        "expected": 0,
-        "device_id": device_id,
-    })
+    w.on_message(None, None, SimpleNamespaceMsg(
+        topic=f"patient/{patient_id}/session/end",
+        payload=json.dumps({
+            "sessionId": session_id, "event": "end", "patientId": patient_id,
+            "deviceId": device_id, "endedAt": 1_000_000_000_000,
+            "totalReadings": 0,
+        }).encode(),
+    ))
 
     w._stop.set()
     try:
-        with ingest_db.connect(reg_pg.dsn) as conn:
+        with caplog.at_level(logging.WARNING, logger="ingest.worker"), \
+                ingest_db.connect(reg_pg.dsn) as conn:
             w.writer_loop(conn)
-        session_patient = reg_pg.query(
-            "SELECT patient_id::text FROM sessions WHERE session_id = %s::uuid",
+        session_patient, session_device = reg_pg.query(
+            "SELECT patient_id::text, device_id FROM sessions WHERE session_id = %s::uuid",
             (session_id,),
-        )[0][0]
+        )[0]
         stats = reg_pg.query(
             "SELECT expected_readings FROM session_stats WHERE session_id = %s::uuid",
             (session_id,),
         )
         assert session_patient == patient_id
+        assert session_device == device_id
         assert stats == [(0,)]
     finally:
         w._stop.clear()

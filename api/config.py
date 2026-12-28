@@ -38,6 +38,14 @@ if len(JWT_SECRET) < 32 or JWT_SECRET.lower() in _JWT_SECRET_PLACEHOLDERS:
         "and write the value to .env.development"
     )
 
+# Shared secret for per-account MQTT credential derivation (api/mqtt_auth.py).
+# Empty keeps the local anonymous dev broker usable without credentials.
+MQTT_AUTH_SECRET = os.getenv("MQTT_AUTH_SECRET", "").strip()
+
+# Fernet key (urlsafe-base64 32 bytes) encrypting per-patient Garmin API
+# keys at rest (garmin_keys.api_key_enc). Empty disables /garmin/* with 503.
+GARMIN_KEY_ENC_KEY = os.getenv("GARMIN_KEY_ENC_KEY", "").strip()
+
 # Demo account seeding can be turned off for anything beyond the demo
 # deployment (set SEED_DEMO_USERS=false); production users should be
 # provisioned separately with a hash from api.security.hash_password.

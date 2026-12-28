@@ -13,7 +13,13 @@ import {
   StyleSheet,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { fetchAdminUsers, createAdminUser, resetAdminUserPassword } from '../../auth/apiAuth';
+import {
+  fetchAdminUsers,
+  createAdminUser,
+  resetAdminUserPassword,
+  deleteAdminUser,
+  getStoredUser,
+} from '../../auth/apiAuth';
 
 // Same validation floor as /auth/register — the server re-validates anyway,
 // but catching the obvious ones client-side saves a round trip.
@@ -93,6 +99,11 @@ export default function AdminUsersScreen() {
   const [resetError, setResetError]     = useState('');
   const [resetting, setResetting]       = useState(false);
 
+  const [currentUserId, setCurrentUserId] = useState(null);
+  const [deleteTarget, setDeleteTarget]   = useState(null);
+  const [deleteError, setDeleteError]     = useState('');
+  const [deleting, setDeleting]           = useState(false);
+
   const loadUsers = useCallback(async ({ showSpinner = false } = {}) => {
     if (showSpinner) setLoading(true);
     setListError('');
@@ -108,6 +119,19 @@ export default function AdminUsersScreen() {
   useEffect(() => {
     loadUsers({ showSpinner: true });
   }, [loadUsers]);
+
+  // Hide delete on the admin's own row — the API refuses self-delete.
+  useEffect(() => {
+    let active = true;
+    getStoredUser()
+      .then(user => {
+        if (active && user) setCurrentUserId(user.id);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function onRefresh() {
     setRefreshing(true);
@@ -176,6 +200,34 @@ export default function AdminUsersScreen() {
     }
   }
 
+  function openDelete(user) {
+    setNotice('');
+    setDeleteTarget(user);
+    setDeleteError('');
+  }
+
+  function closeDelete() {
+    if (deleting) return;
+    setDeleteTarget(null);
+  }
+
+  async function submitDelete() {
+    if (!deleteTarget) return;
+    setDeleteError('');
+    setDeleting(true);
+    try {
+      const user = deleteTarget;
+      await deleteAdminUser(user.id);
+      setDeleteTarget(null);
+      setNotice(`Removed ${user.email}`);
+      await loadUsers();
+    } catch (err) {
+      setDeleteError(err.message || 'Could not delete user');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   function renderUser({ item }) {
     const badge = ROLE_BADGE[item.role] || ROLE_BADGE.patient;
     const displayName = (item.name || '').trim() || item.email.split('@')[0];
@@ -204,6 +256,16 @@ export default function AdminUsersScreen() {
           >
             <MaterialCommunityIcons name="lock-reset" size={18} color="#818cf8" />
           </TouchableOpacity>
+          {item.id !== currentUserId && (
+            <TouchableOpacity
+              style={styles.deleteBtn}
+              onPress={() => openDelete(item)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              activeOpacity={0.7}
+            >
+              <MaterialCommunityIcons name="trash-can-outline" size={18} color="#f87171" />
+            </TouchableOpacity>
+          )}
         </View>
       </View>
     );
@@ -254,7 +316,7 @@ export default function AdminUsersScreen() {
         }
       />
 
-      {!!notice && !createOpen && !resetTarget && (
+      {!!notice && !createOpen && !resetTarget && !deleteTarget && (
         <View style={styles.noticeBar} pointerEvents="none">
           <MaterialCommunityIcons name="check-circle-outline" size={16} color="#4ade80" />
           <Text style={styles.noticeText}>{notice}</Text>
@@ -420,6 +482,62 @@ export default function AdminUsersScreen() {
           </View>
         </KeyboardAvoidingView>
       </Modal>
+
+      {/* Delete-user modal */}
+      <Modal
+        visible={!!deleteTarget}
+        transparent
+        animationType="fade"
+        onRequestClose={closeDelete}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <TouchableOpacity style={styles.backdropTouch} activeOpacity={1} onPress={closeDelete} />
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Delete user</Text>
+              <TouchableOpacity onPress={closeDelete} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                <MaterialCommunityIcons name="close" size={20} color="#9ca3af" />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.modalBody}>
+              Remove {deleteTarget ? deleteTarget.email : ''}? This permanently deletes the account and all its data.
+            </Text>
+
+            {!!deleteError && (
+              <View style={styles.errorWrap}>
+                <MaterialCommunityIcons name="alert-circle-outline" size={14} color="#f87171" />
+                <Text style={styles.errorText}>{deleteError}</Text>
+              </View>
+            )}
+
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={[styles.modalBtn, styles.cancelModalBtn, deleting && styles.btnDisabled]}
+                onPress={closeDelete}
+                disabled={deleting}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.cancelModalText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalBtn, styles.deleteModalBtn, deleting && styles.btnDisabled]}
+                onPress={submitDelete}
+                disabled={deleting}
+                activeOpacity={0.8}
+              >
+                {deleting ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={styles.submitModalText}>Delete</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 }
@@ -486,6 +604,7 @@ const styles = StyleSheet.create({
   roleBadgeText: { fontSize: 10, fontWeight: '600', letterSpacing: 0.3 },
   created:       { fontSize: 10, color: '#555' },
   resetBtn:      { padding: 6 },
+  deleteBtn:     { padding: 6 },
 
   errorWrap:  { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 12 },
   errorText:  { color: '#f87171', fontSize: 13, flex: 1 },
@@ -534,6 +653,7 @@ const styles = StyleSheet.create({
   modalHeader:   { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
   modalTitle:    { fontSize: 17, fontWeight: '700', color: '#fff' },
   modalSubtitle: { fontSize: 12, color: '#9ca3af', marginBottom: 4 },
+  modalBody:     { fontSize: 13, color: '#9ca3af', lineHeight: 19, marginTop: 8 },
 
   fieldLabel: { fontSize: 11, color: '#555', marginTop: 12, marginBottom: 6, letterSpacing: 0.3 },
   input: {
@@ -575,6 +695,7 @@ const styles = StyleSheet.create({
   cancelModalBtn:  { borderWidth: 1, borderColor: '#1a1a2e', backgroundColor: '#0a0a0f' },
   cancelModalText: { color: '#9ca3af', fontSize: 14, fontWeight: '500' },
   submitModalBtn:  { backgroundColor: '#818cf8' },
+  deleteModalBtn:  { backgroundColor: '#dc2626' },
   submitModalText: { color: '#fff', fontSize: 14, fontWeight: '600' },
   btnDisabled:     { opacity: 0.6 },
 });

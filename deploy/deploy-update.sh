@@ -5,9 +5,9 @@
 #   ./deploy/deploy-update.sh                 # git pull → compose up → verify
 #   ./deploy/deploy-update.sh --skip-pull     # no git step (bootstrap uses this)
 #   ./deploy/deploy-update.sh --allow-dirty   # proceed despite uncommitted edits
-#   ./deploy/deploy-update.sh --ai-demo       # also run the AI demo band publisher
-#                                             #   (compose profile ai-demo; sleep-ai-demo
-#                                             #   joins the verified container list)
+#   ./deploy/deploy-update.sh --ai-demo       # deprecated no-op (AI demo now
+#                                             #   runs and is verified by default;
+#                                             #   flag accepted and ignored)
 #   ./deploy/deploy-update.sh --branch <name> # fetch + checkout <name> (branch or
 #                                             #   tag — detached HEAD) instead of
 #                                             #   git pull, then compose up + verify
@@ -49,7 +49,6 @@ DRY="${SM_BOOTSTRAP_DRY:-0}"
 SKIP_PULL=0
 ALLOW_DIRTY=0
 REPAIR_PG=0
-AI_DEMO=0
 BRANCH=""
 FORCE_BRANCH=0
 IMAGE=""
@@ -60,7 +59,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-pull)  SKIP_PULL=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
-    --ai-demo)    AI_DEMO=1 ;;
+    --ai-demo)
+      printf '%s\n' "⚠ --ai-demo is deprecated and ignored — the AI demo service now runs by default" ;;
     --repair-postgres-password) REPAIR_PG=1 ;;
     --force-branch) FORCE_BRANCH=1 ;;
     --force-image) FORCE_IMAGE=1 ;;
@@ -158,10 +158,6 @@ else
     *) die "ACTIVE DATABASE_URL must select TEST (@postgres:5432) or DEMO (?sslmode=require) — see runbook §5" ;;
   esac
 fi
-# --ai-demo: APPEND the demo profile to the mode's profile (never replace —
-# TEST needs local-db alongside it, and dropping an enabled profile makes the
-# next `compose up` REMOVE that profile's containers).
-[ "$AI_DEMO" = 1 ] && PROFILE+=(--profile ai-demo)
 say "── mode: $MODE (profile: ${PROFILE[*]:-none})"
 
 # ── --repair-postgres-password (TEST): point the VOLUME at .env.development ──
@@ -366,9 +362,8 @@ postgres_dsn_coherence() {
 }
 
 # ── verify (matches runbook §6.1's checks) ───────────────────
-EXPECTED=(sleep-broker sleep-api sleep-ingest sleep-publisher sleep-echo)
+EXPECTED=(sleep-broker sleep-api sleep-ingest sleep-publisher sleep-echo sleep-ai-demo)
 [ "$MODE" = TEST ] && EXPECTED+=(sleep-postgres)
-[ "$AI_DEMO" = 1 ] && EXPECTED+=(sleep-ai-demo)
 
 # sleep-postgres must reach EXACTLY "healthy" within 60 s ("unhealthy", or
 # "starting" forever, must NOT satisfy this — §6.2b's rule):
@@ -391,6 +386,53 @@ for name in "${EXPECTED[@]}"; do
 done
 
 # ── broker: proof, not paperwork ─────────────────────────────
+# Derive a service account credential for the broker verification probe.
+# Explicit MQTT_USER/MQTT_PASSWORD wins, otherwise MQTT_AUTH_SECRET derives
+# svc-ingest; with neither set the probe connects anonymously. Prints
+# username and password on separate lines, never echoing the secret.
+mqtt_service_credentials() {
+  local service="${1:-ingest}" user="" password="" secret="" py="" out=""
+  user="${MQTT_USER:-}"
+  if [ -z "$user" ] && [ -f .env.development ]; then
+    user="$(sed -n 's/^MQTT_USER=//p' .env.development | tail -n 1 | tr -d '\r')"
+  fi
+  password="${MQTT_PASSWORD:-}"
+  if [ -z "$password" ] && [ -f .env.development ]; then
+    password="$(sed -n 's/^MQTT_PASSWORD=//p' .env.development | tail -n 1 | tr -d '\r')"
+  fi
+  if [ -n "$user" ]; then
+    printf '%s\n%s\n' "$user" "$password"
+    return 0
+  fi
+  secret="${MQTT_AUTH_SECRET:-}"
+  if [ -z "$secret" ] && [ -f .env.development ]; then
+    secret="$(sed -n 's/^MQTT_AUTH_SECRET=//p' .env.development | tail -n 1 | tr -d '\r')"
+  fi
+  [ -n "$secret" ] || return 0
+  if [ -x "$ROOT/.venv-dev/bin/python" ]; then
+    py="$ROOT/.venv-dev/bin/python"
+  elif command -v python3 >/dev/null 2>&1; then
+    py="$(command -v python3)"
+  else
+    return 1
+  fi
+  out="$(MQTT_AUTH_SECRET="$secret" PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$py" - "$service" <<'PY'
+import os
+import sys
+
+from api.mqtt_auth import credentials_for_service
+
+creds = credentials_for_service(sys.argv[1], os.environ.get("MQTT_AUTH_SECRET", ""))
+if not creds:
+    raise SystemExit(1)
+print(creds["username"])
+print(creds["password"])
+PY
+  )" || return 1
+  printf '%s\n' "$out"
+}
+
 # The §6.1 check this replaces grepped ONE log line once and walked away —
 # it could run before a slow bind flushed the line (declaring a healthy
 # broker broken), and it never knew WHY when the line truly never arrived.
@@ -410,7 +452,7 @@ verify_broker() {
   local ws_port="${3:-9001}"
   local log="" seen=""
   local ws=""
-  local mqpw="" data=""
+  local creds="" sub_user="" sub_pw="" data=""
 
   # (a) both listener lines in the log (broker may lag the "running" check):
   for _ in $(seq 1 10); do
@@ -447,20 +489,33 @@ verify_broker() {
   fi
 
   # (c) live MQTT data inside the broker's netns (no host-port coupling:
-  #     the netns sees the in-container 1883 directly).
-  mqpw="$(sed -n 's/^MQTT_PASSWORD=//p' .env.development)"
+  #     the netns sees the in-container 1883 directly). The probe uses the
+  #     namespaced sleep topics with the same credential precedence as the
+  #     worker: explicit override, then derived svc-ingest, then anonymous.
+  if ! creds="$(mqtt_service_credentials ingest)"; then
+    say "✗ could not derive svc-ingest MQTT credentials — MQTT_AUTH_SECRET missing in .env.development or python unavailable (run ./deploy/bootstrap.sh or deploy/sync-mqtt-auth.sh)"
+    return 1
+  fi
+  sub_user="$(printf '%s\n' "$creds" | sed -n '1p')"
+  sub_pw="$(printf '%s\n' "$creds" | sed -n '2p')"
   # creds travel by stdin as the sub's config file — `-o` is mosquitto
   # 2.1's documented no-argv auth path ("…without the need to show the
   # username and password on the command line"), and the pinned sub has NO
   # --pwfile (verified). docker -i streams the two option lines, so no argv
   # / -e / inspect surface ever holds the value. .env values are line-based,
   # so the fed line is exactly one: whole-line value, taken verbatim.
-  # -R drops retained messages: a retained sleep/recommendation would make a
+  # -R drops retained messages: a retained recommendation would make a
   # silenced sleep-publisher look like live data flow on first (-C 1) read.
-  data="$(printf '%s\n%s\n' "-u sm" "-P $mqpw" \
-          | docker run --rm -i --network "container:$container" "$image" \
-          timeout 6 mosquitto_sub -o /dev/stdin -h localhost -p 1883 -t 'sleep/#' \
-          -R -C 1 -W 5 2>/dev/null || true)"
+  if [ -n "$sub_user" ]; then
+    data="$(printf '%s\n%s\n' "-u $sub_user" "-P $sub_pw" \
+            | docker run --rm -i --network "container:$container" "$image" \
+            timeout 6 mosquitto_sub -o /dev/stdin -h localhost -p 1883 -t 'patient/+/sleep/#' \
+            -R -C 1 -W 5 2>/dev/null || true)"
+  else
+    data="$(docker run --rm --network "container:$container" "$image" \
+            timeout 6 mosquitto_sub -h localhost -p 1883 -t 'patient/+/sleep/#' \
+            -R -C 1 -W 5 2>/dev/null || true)"
+  fi
   if [ -n "$data" ]; then
     say "✓ MQTT data flowing (sample: ${data:0:56}…)"
   else

@@ -1,6 +1,6 @@
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import { DISCLAIMER } from '../config/displayText';
+import { DISCLAIMER, TIER_LONG_LABELS } from '../config/displayText';
 import { pdfBaseName } from './saveToDevice';
 
 // Builds the live-session report as HTML → PDF; callers choose delivery (share
@@ -36,13 +36,14 @@ export async function buildSessionReportPdf({
           <td style="color:${d.spo2 < 90 ? '#dc2626' : d.spo2 < 95 ? '#d97706' : '#16a34a'};font-weight:600">${d.spo2}%</td>
           <td>${d.heartRate} bpm</td>
           <td>${d.hrv}</td>
-          <td style="color:${d.tier === 'Critical' ? '#dc2626' : d.tier === 'Important' ? '#d97706' : '#16a34a'}">${d.tier}</td>
+          <td style="color:${d.tier === 'Critical' ? '#dc2626' : d.tier === 'Important' ? '#d97706' : '#16a34a'}">${TIER_LONG_LABELS[d.tier] || d.tier}</td>
         </tr>`).join('');
 
   // Shown next to the timestamp when the caller passes a patient (doctor copy).
   const patientLine = patientName
     ? ` &nbsp;·&nbsp; ${patientName}${patientId ? ` (${patientId})` : ''}`
     : '';
+  const topicPatient = patientId || '{patient_uuid}';
 
   const html = `
 <!DOCTYPE html>
@@ -87,15 +88,15 @@ export async function buildSessionReportPdf({
 <h2>Session Summary</h2>
 <div class="grid">
   <div class="card">
-    <div class="card-label">Critical Events</div>
+    <div class="card-label">${TIER_LONG_LABELS.Critical} Events</div>
     <div class="card-value color-critical">${sessionStats.critical}</div>
   </div>
   <div class="card">
-    <div class="card-label">Important Events</div>
+    <div class="card-label">${TIER_LONG_LABELS.Important} Events</div>
     <div class="card-value color-important">${sessionStats.important}</div>
   </div>
   <div class="card">
-    <div class="card-label">Normal Readings</div>
+    <div class="card-label">${TIER_LONG_LABELS.Normal} Readings</div>
     <div class="card-value color-normal">${sessionStats.normal}</div>
   </div>
   <div class="card">
@@ -109,36 +110,36 @@ export async function buildSessionReportPdf({
   <div class="card">
     <div class="card-label">Current Tier</div>
     <div class="card-value" style="font-size:16px">
-      <span class="badge badge-${currentData.tier.toLowerCase()}">${currentData.tier}</span>
+      <span class="badge badge-${currentData.tier.toLowerCase()}">${TIER_LONG_LABELS[currentData.tier] || currentData.tier}</span>
     </div>
   </div>
 </div>
 
 <h2>Tier Distribution</h2>
 <div class="bar-row">
-  <div class="bar-label"><span style="color:#dc2626;font-weight:600">Critical</span><span>${sessionStats.critical} readings (${Math.round((sessionStats.critical/total)*100)}%)</span></div>
+  <div class="bar-label"><span style="color:#dc2626;font-weight:600">${TIER_LONG_LABELS.Critical}</span><span>${sessionStats.critical} readings (${Math.round((sessionStats.critical/total)*100)}%)</span></div>
   <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.critical/total)*100),1)}%;background:#dc2626"></div></div>
 </div>
 <div class="bar-row">
-  <div class="bar-label"><span style="color:#d97706;font-weight:600">Important</span><span>${sessionStats.important} readings (${Math.round((sessionStats.important/total)*100)}%)</span></div>
+  <div class="bar-label"><span style="color:#d97706;font-weight:600">${TIER_LONG_LABELS.Important}</span><span>${sessionStats.important} readings (${Math.round((sessionStats.important/total)*100)}%)</span></div>
   <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.important/total)*100),1)}%;background:#d97706"></div></div>
 </div>
 <div class="bar-row">
-  <div class="bar-label"><span style="color:#16a34a;font-weight:600">Normal</span><span>${sessionStats.normal} readings (${Math.round((sessionStats.normal/total)*100)}%)</span></div>
+  <div class="bar-label"><span style="color:#16a34a;font-weight:600">${TIER_LONG_LABELS.Normal}</span><span>${sessionStats.normal} readings (${Math.round((sessionStats.normal/total)*100)}%)</span></div>
   <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.normal/total)*100),1)}%;background:#16a34a"></div></div>
 </div>
 <div class="bar-row">
-  <div class="bar-label"><span style="color:#6b7280;font-weight:600">Background</span><span>${sessionStats.background} readings (${Math.round((sessionStats.background/total)*100)}%)</span></div>
+  <div class="bar-label"><span style="color:#6b7280;font-weight:600">${TIER_LONG_LABELS.Background}</span><span>${sessionStats.background} readings (${Math.round((sessionStats.background/total)*100)}%)</span></div>
   <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.background/total)*100),1)}%;background:#6b7280"></div></div>
 </div>
 
 <h2>QoS Transmission Summary</h2>
 <table>
   <tr><th>Topic</th><th>QoS Level</th><th>Messages</th></tr>
-  <tr><td>sleep/critical</td><td>QoS 2 — Exactly once</td><td>${sessionStats.critical}</td></tr>
-  <tr style="background:#f9f9f9"><td>sleep/important</td><td>QoS 1 — At least once</td><td>${sessionStats.important}</td></tr>
-  <tr><td>sleep/normal</td><td>QoS 0 — Best effort</td><td>${sessionStats.normal}</td></tr>
-  <tr style="background:#f9f9f9"><td>sleep/background</td><td>QoS 0 — Best effort</td><td>${sessionStats.background}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/critical</td><td>QoS 2 — Exactly once</td><td>${sessionStats.critical}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/important</td><td>QoS 1 — At least once</td><td>${sessionStats.important}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/normal</td><td>QoS 0 — Best effort</td><td>${sessionStats.normal}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/background</td><td>QoS 0 — Best effort</td><td>${sessionStats.background}</td></tr>
 </table>
 
 ${sleepTimeline.length > 0 ? `

@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import json
+import logging
 import os
 import shutil
 import stat
@@ -29,6 +30,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+
+from api.mqtt_auth import derive_password
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PUBLISHER_FILE = REPO_ROOT / "publisher" / "publisher.py"
@@ -85,19 +88,66 @@ def _publish_one_of_each(module):
 
 
 def test_every_message_type_carries_identity_triple(monkeypatch):
-    """session/start, session/end, a reading and background stats all bind the same patient/device/session."""
+    """Namespaced session/start, session/end, a reading and background stats all bind the same patient/device/session."""
     module = _load_publisher(
         monkeypatch, PATIENT_ID="patient-042", DEVICE_ID="sleepband-042"
     )
     client = _publish_one_of_each(module)
 
     assert [topic for topic, _payload, _qos in client.published] == [
-        "session/start", "session/end", "sleep/normal", "sleep/background",
+        "patient/patient-042/session/start",
+        "patient/patient-042/session/end",
+        "patient/patient-042/sleep/normal",
+        "patient/patient-042/sleep/background",
     ]
     for topic, payload, _qos in client.published:
         assert payload["patientId"] == "patient-042", topic
         assert payload["deviceId"] == "sleepband-042", topic
         assert payload["sessionId"] == module.SESSION_ID, topic
+    assert client.published[2][1]["topic"] == "patient/patient-042/sleep/normal"
+    assert client.published[3][1]["topic"] == "patient/patient-042/sleep/background"
+
+
+def test_namespaced_topics_and_payload_topic_paths(monkeypatch):
+    """Every reading tier, session event and background stat lives under patient/<id>/ and payload.topic mirrors it."""
+    patient_id = "00000000-0000-0000-0000-000000000042"
+    module = _load_publisher(
+        monkeypatch,
+        PATIENT_ID=patient_id,
+        DEVICE_ID="sleepband-042",
+        MQTT_USER="",
+        MQTT_PASSWORD="",
+        MQTT_AUTH_SECRET="",
+    )
+    assert module.patient_topic(patient_id, "sleep", "critical") == f"patient/{patient_id}/sleep/critical"
+    assert module.patient_topic(patient_id, "sleep", "important") == f"patient/{patient_id}/sleep/important"
+    assert module.patient_topic(patient_id, "sleep", "normal") == f"patient/{patient_id}/sleep/normal"
+    assert module.patient_topic(patient_id, "sleep", "background") == f"patient/{patient_id}/sleep/background"
+    assert module.patient_topic(patient_id, "session", "start") == f"patient/{patient_id}/session/start"
+    assert module.patient_topic(patient_id, "session", "end") == f"patient/{patient_id}/session/end"
+
+    client = FakeClient()
+    module.publish_session_event(client, "start")
+    module.publish_session_event(client, "end", reason="clean shutdown")
+    rows = [
+        pd.Series({"bo": 89.0, "hr": 65.0, "hrv": 40.0, "lm": 0.0}),
+        pd.Series({"bo": 94.9, "hr": 65.0, "hrv": 40.0, "lm": 0.0}),
+        pd.Series({"bo": 97.0, "hr": 65.0, "hrv": 40.0, "lm": 0.0}),
+    ]
+    for idx, row in enumerate(rows):
+        module.publish_reading(client, row, row_idx=idx)
+    module.publish_background_stats(client)
+
+    assert [(topic, qos) for topic, _payload, qos in client.published] == [
+        (f"patient/{patient_id}/session/start", 1),
+        (f"patient/{patient_id}/session/end", 1),
+        (f"patient/{patient_id}/sleep/critical", 2),
+        (f"patient/{patient_id}/sleep/important", 1),
+        (f"patient/{patient_id}/sleep/normal", 0),
+        (f"patient/{patient_id}/sleep/background", 0),
+    ]
+    for topic, payload, _qos in client.published[2:]:
+        assert payload["topic"] == topic
 
 
 def test_reading_payload_identity_matches_module_env(monkeypatch):
@@ -174,7 +224,7 @@ def test_last_will_payload_carries_identity(monkeypatch):
     client = _build_with_stub_mqtt(monkeypatch, module)
 
     topic, payload, qos, retain = client.will
-    assert topic == "session/end"
+    assert topic == "patient/patient-042/session/end"
     parsed = json.loads(payload)
     assert parsed["sessionId"] == module.SESSION_ID
     assert parsed["patientId"] == "patient-042"
@@ -182,6 +232,72 @@ def test_last_will_payload_carries_identity(monkeypatch):
     assert parsed["event"] == "end"
     assert qos == 1
     assert retain is False
+
+
+def test_credentials_explicit_env_override_wins(monkeypatch):
+    """Non-empty MQTT_USER/MQTT_PASSWORD wins over the derived patient credential."""
+    module = _load_publisher(
+        monkeypatch,
+        PATIENT_ID="patient-042",
+        MQTT_USER="ad-hoc-user",
+        MQTT_PASSWORD="ad-hoc-pass",
+        MQTT_AUTH_SECRET="unit-secret",
+    )
+    client = _build_with_stub_mqtt(monkeypatch, module)
+    assert client.credentials == ("ad-hoc-user", "ad-hoc-pass")
+
+
+def test_credentials_derive_patient_account_from_secret(monkeypatch):
+    """With no explicit override, MQTT_AUTH_SECRET derives p-<PATIENT_ID>."""
+    patient_id = "00000000-0000-0000-0000-000000000042"
+    secret = "unit-secret"
+    module = _load_publisher(
+        monkeypatch,
+        PATIENT_ID=patient_id,
+        MQTT_USER="",
+        MQTT_PASSWORD="",
+        MQTT_AUTH_SECRET=secret,
+    )
+    client = _build_with_stub_mqtt(monkeypatch, module)
+    username = f"p-{patient_id}"
+    assert client.credentials == (username, derive_password(secret, username))
+
+
+def test_credentials_anonymous_when_secret_and_override_unset(monkeypatch):
+    """Unset secret + no override connects without credentials (anonymous local broker)."""
+    module = _load_publisher(
+        monkeypatch,
+        PATIENT_ID="patient-042",
+        MQTT_USER="",
+        MQTT_PASSWORD="",
+        MQTT_AUTH_SECRET="",
+    )
+    client = _build_with_stub_mqtt(monkeypatch, module)
+    assert client.credentials is None
+
+
+class _AuthFailureReason:
+    is_failure = True
+    value = 134
+
+    def __str__(self):
+        return "Bad User Name or Password"
+
+
+def test_connect_auth_failure_logs_clear_error_without_secret(monkeypatch, caplog):
+    """A rejected credential exits with a clear auth error that never echoes MQTT_AUTH_SECRET."""
+    module = _load_publisher(
+        monkeypatch,
+        PATIENT_ID="patient-042",
+        MQTT_USER="",
+        MQTT_PASSWORD="",
+        MQTT_AUTH_SECRET="super-secret-value",
+    )
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit):
+        module.on_connect(None, None, None, _AuthFailureReason())
+    assert "credentials" in caplog.text.lower()
+    assert "super-secret-value" not in caplog.text
 
 
 def _stub_interpreter(venv_bin: Path) -> Path:

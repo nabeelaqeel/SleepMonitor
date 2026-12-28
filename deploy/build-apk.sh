@@ -262,7 +262,7 @@ if [ -n "$ENV_FILE" ]; then BAKED_SOURCE="$ENV_FILE"; else BAKED_SOURCE="app/eas
 # validate exactly what app.config.js enforces for EAS builds — a local
 # build has NO EAS_BUILD, so the guard there never fires for us:
 missing=""
-for key in EXPO_PUBLIC_BROKER_IP EXPO_PUBLIC_API_URL EXPO_PUBLIC_MQTT_USER EXPO_PUBLIC_MQTT_PASSWORD EXPO_PUBLIC_ALLOW_PLAIN_HTTP; do
+for key in EXPO_PUBLIC_BROKER_IP EXPO_PUBLIC_API_URL EXPO_PUBLIC_ALLOW_PLAIN_HTTP; do
   [ -n "${BAKED[$key]:-}" ] || { missing="$missing $key"; }
 done
 [ -z "$missing" ] || die "baked env misses:$missing — fill the source (eas.json preview.env or the --env-file) before building"

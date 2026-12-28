@@ -123,7 +123,7 @@ function PatientCard({ patient, snapshot, now, onPress }) {
 }
 
 export default function PatientListScreen({ navigation }) {
-  const { deviceSnapshots } = useSleep();
+  const { deviceSnapshots, syncDoctorPatientIds } = useSleep();
   const now = useNow();
 
   const [patients, setPatients]   = useState([]);
@@ -141,6 +141,7 @@ export default function PatientListScreen({ navigation }) {
     if (silent) setRefreshing(true); else setLoading(true);
     try {
       const roster = await fetchPatients();
+      syncDoctorPatientIds(roster.map(p => p && p.id));
       setPatients(roster.map(mapRosterPatient));
       setError('');
     } catch (err) {
@@ -149,7 +150,7 @@ export default function PatientListScreen({ navigation }) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [syncDoctorPatientIds]);
 
   // The roster is API-owned — always re-fetch when the tab regains focus.
   useFocusEffect(

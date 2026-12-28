@@ -138,7 +138,7 @@ def test_google_known_email_logs_in_ignoring_supplied_role(google_env, stub_veri
     )
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"user", "token"}
+    assert set(body) == {"user", "token", "mqtt"}
     assert body["user"] == {
         "id": "g-user-1",
         "email": "known@sleep.test",

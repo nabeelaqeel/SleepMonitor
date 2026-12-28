@@ -3,7 +3,7 @@
 // liveness signal.
 import { useState, useCallback } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
-import { PATIENT_LIVE_WINDOW_MS } from '../../context/SleepContext';
+import { useSleep, PATIENT_LIVE_WINDOW_MS } from '../../context/SleepContext';
 import { fetchPatients } from '../../auth/apiAuth';
 
 /** GET /patients rows are snake_case; map once so cards and the detail route
@@ -47,15 +47,20 @@ export function pickLiveDevice(patient, deviceSnapshots, now) {
  *  Fetch failures degrade to an empty roster — never blocks the alerts view. */
 export function useRoster() {
   const [patients, setPatients] = useState([]);
+  const { syncDoctorPatientIds } = useSleep();
 
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
       fetchPatients()
-        .then(rows => { if (!cancelled) setPatients(rows.map(mapRosterPatient)); })
+        .then(rows => {
+          if (cancelled) return;
+          syncDoctorPatientIds(rows.map(r => r && r.id));
+          setPatients(rows.map(mapRosterPatient));
+        })
         .catch(() => { /* keep whatever roster we have; alerts still work */ });
       return () => { cancelled = true; };
-    }, [])
+    }, [syncDoctorPatientIds])
   );
 
   return patients;

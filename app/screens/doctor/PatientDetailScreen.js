@@ -10,7 +10,7 @@ import { pickLiveDevice } from './rosterLive';
 import { buildSessionReportPdf, exportSessionReport } from '../../services/exportSessionReport';
 import { buildPatternReportPdf, exportPatternReport } from '../../services/exportPatternReport';
 import { canSaveToDevice, savePdfToDevice, SaveCancelledError } from '../../services/saveToDevice';
-import { tierLongLabel, tierShortLabel, OFFLINE_TIER_LABEL, topicDisplayLabel, EXPORT_SHEET_TEXT } from '../../config/displayText';
+import { tierLongLabel, tierShortLabel, aiBandLabel, OFFLINE_TIER_LABEL, topicDisplayLabel, EXPORT_SHEET_TEXT, DISCLAIMER } from '../../config/displayText';
 
 const TIER_CONFIG = {
   Critical:   { bg: '#3d1010', text: '#f87171', border: '#7f1d1d',
@@ -32,6 +32,25 @@ const OFFLINE_TIER = { bg: '#13131f', border: '#2a2a4a', text: '#9ca3af',
                        dot: '#6b7280', label: OFFLINE_TIER_LABEL };
 
 const RECORD_COLOR = '#9ca3af';   // neutral grey for non-live (record) values
+
+const EMPTY_SESSION_STATS = {
+  critical:   0,
+  important:  0,
+  normal:     0,
+  background: 0,
+  total:      0,
+};
+
+const EMPTY_CURRENT_DATA = {
+  tier:        'Normal',
+  spo2:        0,
+  heartRate:   0,
+  hrv:         0,
+  motion:      0,
+  timestamp:   '--:-- --',
+  lastUpdated: 'Waiting...',
+  reason:      '',
+};
 
 function deriveTier(spo2) {
   if (spo2 < 90) return 'Critical';
@@ -70,7 +89,7 @@ function MedicalHistoryItem({ record }) {
 
 export default function PatientDetailScreen({ route }) {
   const { patient } = route.params;
-  const { deviceSnapshots, sessionStats, currentData, sleepTimeline, aiRecommendations } = useSleep();
+  const { deviceSnapshots, patientStates, aiRecommendations } = useSleep();
   const [busyKey, setBusyKey] = useState(null); // '<report>-<share|save>' | null
   const [exportPickerOpen, setExportPickerOpen] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
@@ -81,10 +100,20 @@ export default function PatientDetailScreen({ route }) {
   const snapshot = pickLiveDevice(patient, deviceSnapshots, now);
   const isLive   = !!snapshot;
 
+  // Live state is scoped to this patient's streaming device — never the global
+  // single-stream values, which another concurrent publisher would overwrite.
+  const liveState = isLive
+    ? (snapshot.patientId && patientStates[snapshot.patientId])
+      || (snapshot.deviceId && patientStates[snapshot.deviceId])
+      || null
+    : null;
+
   // Roster rows can carry null readings — '--' beats "undefined%" on the cards.
   const spo2 = isLive && snapshot.spo2 != null ? Math.round(snapshot.spo2) : patient.lastSpo2;
   const hr   = isLive && snapshot.heartRate != null ? Math.round(snapshot.heartRate) : patient.lastHr;
-  const criticalCount = isLive ? sessionStats.critical : patient.criticalEvents;
+  const criticalCount = isLive
+    ? (liveState?.sessionStats?.critical ?? 0)
+    : patient.criticalEvents;
 
   // Live: payload tier when valid, else derived from live SpO2. Not live: no severity is measured → offline banner.
   const tierKey  = isLive && TIER_CONFIG[snapshot.tier] ? snapshot.tier : deriveTier(spo2);
@@ -102,14 +131,20 @@ export default function PatientDetailScreen({ route }) {
   const bmi       = hasBodyMetrics ? computeBmi(patient.weight, patient.height) : null;
   // Chip shows only the UUID tail; the clipboard below always gets the full value.
   const idShort   = patient.id ? `ID …${patient.id.slice(-4)}` : null;
+  const reportPatientId = patient.id || patient.patientId || null;
 
   // Reuses the patient-side session report; it can only cover this patient if
   // they streamed during this app run, so the row stays disabled otherwise.
   const canExport = !!snapshot;
 
-  // Nightly pattern report needs a sleep/recommendation band for THIS patient (stored per patientId).
-  const recommendation = patient.patientId ? aiRecommendations[patient.patientId] : null;
+  // Nightly pattern band is stored per payload patientId (the account UUID,
+  // which roster rows carry as `id`; `patientId` is kept as a mock fallback).
+  const recommendation = aiRecommendations[patient.id]
+    || (patient.patientId ? aiRecommendations[patient.patientId] : null)
+    || (snapshot?.patientId ? aiRecommendations[snapshot.patientId] : null)
+    || null;
   const patternAvailable = !!recommendation?.band;
+  const patternLimitedData = !!recommendation?.limitedData;
 
   function runExport(key, task) {
     if (busyKey) return; // one export at a time — the shared busyKey would race otherwise
@@ -147,11 +182,11 @@ export default function PatientDetailScreen({ route }) {
   };
 
   const sessionArgs = {
-    sessionStats,
-    currentData,
-    sleepTimeline,
+    sessionStats: liveState?.sessionStats || EMPTY_SESSION_STATS,
+    currentData: liveState?.currentData || EMPTY_CURRENT_DATA,
+    sleepTimeline: liveState?.sleepTimeline || [],
     patientName: patient.name,
-    patientId: patient.patientId,
+    patientId: reportPatientId,
   };
 
   const handleShareSession = () =>
@@ -164,14 +199,14 @@ export default function PatientDetailScreen({ route }) {
     runExport('pattern-share', () => exportPatternReport({
       payload: recommendation,
       patientName: patient.name,
-      patientId: patient.patientId,
+      patientId: reportPatientId,
     }));
 
   const handleSavePattern = () =>
     runExport('pattern-save', saveToDevice(() => buildPatternReportPdf({
       payload: recommendation,
       patientName: patient.name,
-      patientId: patient.patientId,
+      patientId: reportPatientId,
     })));
 
   // Share opens the OS share sheet (all platforms); Save downloads to the granted folder (Android only).
@@ -206,7 +241,9 @@ export default function PatientDetailScreen({ route }) {
       key: 'pattern',
       icon: 'moon-waning-crescent',
       title: EXPORT_SHEET_TEXT.pattern.title,
-      subtitle: EXPORT_SHEET_TEXT.pattern.subtitle,
+      subtitle: patternLimitedData
+        ? EXPORT_SHEET_TEXT.pattern.limitedDataSubtitle
+        : EXPORT_SHEET_TEXT.pattern.subtitle,
       enabled: patternAvailable,
       reason: EXPORT_SHEET_TEXT.pattern.unavailable,
       actions: deliveryActions('pattern', handleSharePattern, handleSavePattern),
@@ -263,6 +300,21 @@ export default function PatientDetailScreen({ route }) {
           <Text style={[styles.tierLabel, { color: tier.text }]}>{tier.label}</Text>
         </View>
       </View>
+
+      {/* Nightly AI assessment — stored payload; caveat when the quality gate was bypassed */}
+      {recommendation?.band && (
+        <View style={styles.assessmentWrap}>
+          <Text style={styles.sectionLabel}>Nightly AI assessment</Text>
+          <View style={styles.assessmentCard}>
+            <Text style={styles.assessmentValue}>{aiBandLabel(recommendation.band)}</Text>
+            {patternLimitedData && (
+              <View style={styles.limitedDataBox}>
+                <Text style={styles.limitedDataText}>{DISCLAIMER.limitedDataNote}</Text>
+              </View>
+            )}
+          </View>
+        </View>
+      )}
 
       {/* Vitals grid */}
       <Text style={styles.sectionLabel}>{isLive ? 'Live readings' : 'Last recorded readings'}</Text>
@@ -494,6 +546,36 @@ const styles = StyleSheet.create({
   tierLabel: {
     fontSize: 13,
     fontWeight: '700',
+  },
+
+  assessmentWrap: {
+    marginBottom: 22,
+  },
+  assessmentCard: {
+    backgroundColor: '#13131f',
+    borderRadius: 12,
+    padding: 14,
+    borderWidth: 0.5,
+    borderColor: '#1e1e30',
+  },
+  assessmentValue: {
+    fontSize: 15,
+    color: '#818cf8',
+    fontWeight: '600',
+  },
+  limitedDataBox: {
+    marginTop: 10,
+    backgroundColor: '#2d1f07',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#78350f',
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  limitedDataText: {
+    fontSize: 11,
+    color: '#fbbf24',
+    lineHeight: 16,
   },
 
   sectionLabel: {

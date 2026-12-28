@@ -17,7 +17,7 @@ import {
   statusCodes,
 } from '@react-native-google-signin/google-signin';
 import { API_URL, GOOGLE_CLIENT_ID, GOOGLE_CONFIGURED } from '../config/appConfig';
-import { secureStoreToken } from './apiAuth';
+import { secureStoreToken, storeMqttCredentials } from './apiAuth';
 
 const GOOGLE_TIMEOUT_MS = 15000;
 
@@ -52,6 +52,7 @@ export async function googleSignIn(idToken, role) {
       throw new Error('Google sign-in returned an unexpected response');
     }
     await secureStoreToken(body.token);
+    await storeMqttCredentials(body.mqtt);
     return { user: body.user };
   } catch (err) {
     if (err && err.name === 'AbortError') {

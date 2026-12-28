@@ -45,9 +45,10 @@ ci.env.development
 .pytest_cache/
 .ruff_cache/
 
-# AWS broker credential file — generated on the server, never committed
-# (mosquitto_passwd -c /config/passwd — see the author-side deployment runbook)
+# AWS broker credential files — generated on the server, never committed
+# (deploy/sync-mqtt-auth.sh writes passwd + acl from DB accounts)
 mosquitto/passwd
+mosquitto/acl
 .deployment-role
 
 # EAS release config — real values are filled locally from eas.example.json
@@ -57,6 +58,9 @@ app/eas.json
 
 # personal working notes — author-local, not for the repo
 notes/
+
+# Garmin worker log directory (deploy/garmin-worker-setup.sh cron redirects)
+logs/
 
 # Python virtualenvs (never track these — .venv/ was committed by accident once)
 .venv/
@@ -79,14 +83,18 @@ app/android
 # local APK saves from deploy/build-apk.sh — artifacts, never for the repo
 app/builds/
 
-# AI module artifacts (kept local, never committed)
-ai/models/rf_phase2.joblib
+# AI module artifacts: the demo model ships so CI-built images can run the AI
+# service; other trained artifacts stay local (never committed).
 ai/models/*.pkl
 ai/models/*.joblib
+!ai/models/rf_phase2.joblib
 
 # Claude Code agent config — local only
 .claude/
 CLAUDE.md
+
+# Obsidian vault config — local only
+.obsidian/
 
 # Graphify — local only
 .opencode/
@@ -95,3 +103,13 @@ graphify-out/
 
 # Graphify ignore rules (local)
 .graphifyignore
+
+# Raw Garmin API/export responses — personal health data, never committed
+# (the normalised fixture under data/garmin/ is handled separately).
+data/garmin/raw/
+data/garmin/patients/
+
+# Real Garmin nights stay local; only the hand-written sample is tracked.
+data/garmin/*.json
+data/garmin/*.csv
+!data/garmin/sample_night.json

@@ -59,15 +59,31 @@ def ensure_registry(conn) -> None:
     conn.commit()
 
 
-def resolve_patient(conn, device_id: str, fallback: str) -> str:
-    """deviceId → the bound patient's UUID; `fallback` when unbound."""
+def patient_for_device(conn, device_id: str) -> str | None:
+    """Return the patient bound to device_id, or None when unbound."""
     with conn.cursor() as cur:
         cur.execute(
             "SELECT patient_id::text FROM devices WHERE device_id = %s",
             (device_id,),
         )
         row = cur.fetchone()
-    return row[0] if row else fallback
+    return row[0] if row else None
+
+
+def resolve_patient(conn, device_id: str, fallback: str | None) -> str | None:
+    """deviceId → the bound patient's UUID; `fallback` when unbound."""
+    bound = patient_for_device(conn, device_id)
+    return bound if bound is not None else fallback
+
+
+def user_exists(conn, patient_uuid: str) -> bool:
+    """True when a users row exists for this UUID — guards FK inserts on rogue topics."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM users WHERE user_id::text = lower(%s) LIMIT 1",
+            (patient_uuid,),
+        )
+        return cur.fetchone() is not None
 
 
 def upsert_session(conn, session_id: str, patient_uuid: str,

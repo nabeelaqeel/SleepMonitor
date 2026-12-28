@@ -10,11 +10,11 @@ CSV once and exit cleanly. --pace/--validate compress the same replay for
 pre-launch validation.
 
 Evidence streams, all captured without killing the run: harness MQTT
-subscriber on sleep/# + session/#, ~30 s broker TCP probes, publisher stdout
-(row/seq continuity, disconnects, tracebacks), stall watchdog. SIGINT/SIGTERM
-unwind into a partial-data report — an interrupted night still produces
-evidence. Clean scenario only (v1): the harness never applies tc/netem and
-refuses to start while a netem qdisc is present on lo.
+subscriber on patient/+/sleep/# + patient/+/session/#, ~30 s broker TCP probes,
+publisher stdout (row/seq continuity, disconnects, tracebacks), stall
+watchdog. SIGINT/SIGTERM unwind into a partial-data report — an interrupted
+night still produces evidence. Clean scenario only (v1): the harness never
+applies tc/netem and refuses to start while a netem qdisc is present on lo.
 """
 
 from __future__ import annotations
@@ -54,8 +54,11 @@ PRECHECK_GAP_S = 3.0
 TEARDOWN_GRACE_S = 20.0
 SETTLE_S = 5.0
 
+SUBSCRIPTIONS = [("patient/+/sleep/#", 1), ("patient/+/session/#", 1)]
+PATIENT_TOPIC_RE = re.compile(
+    r"^patient/(?P<patient_id>[^/]+)/(?P<kind>sleep|session)/(?P<leaf>[^/]+)$")
 ROW_LOG_RE = re.compile(
-    r"Row\s+(\d+)\s+seq=(\d+)\s+→\s+(sleep/\S+)\s+"
+    r"Row\s+(\d+)\s+seq=(\d+)\s+→\s+(patient/\S+)\s+"
     r"spo2=([\d.]+)\s+hr=([\d.]+)\s+\(QoS\s+(\d+)\)")
 MY_SESSION_RE = re.compile(r"session=([0-9a-f-]{36})")
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
@@ -68,6 +71,12 @@ NETEM_SHOW_CMD = ["tc", "qdisc", "show", "dev", "lo"]
 def log(msg):
     """Print a time-prefixed progress line to stdout."""
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def parse_topic(topic: str):
+    """Return (patient_id, kind, leaf) for a namespaced patient topic, else None."""
+    m = PATIENT_TOPIC_RE.match(topic)
+    return (m.group("patient_id"), m.group("kind"), m.group("leaf")) if m else None
 
 
 def sha256_file(path):
@@ -363,9 +372,12 @@ class SoakHarness:
                 int(m.group(1)), int(m.group(2)), m.group(3),
                 float(m.group(4)), float(m.group(5)), int(m.group(6)))
             ts = LOG_TS_RE.match(line)
+            info = parse_topic(topic)
+            patient_id, tier = (info[0], info[2]) if info else (None, None)
             with self._lock:
                 self.published_rows.append(
-                    (ts.group(1) if ts else "", row_idx, seq, topic, qos, spo2, hr))
+                    (ts.group(1) if ts else "", row_idx, seq, patient_id, tier,
+                     topic, qos, spo2, hr))
                 if seq in self.published_seqs:
                     self.record_unsafe("duplicate_published_seq", f"seq {seq} logged twice")
                 else:
@@ -431,7 +443,7 @@ class SoakHarness:
         if reason_code.is_failure:
             self.record("exception", f"harness subscriber connect refused: {reason_code}")
             return
-        client.subscribe([("sleep/#", 1), ("session/#", 1)])
+        client.subscribe(list(SUBSCRIPTIONS))
         # Post-CONNACK: the SUBSCRIBE hits the broker before any later publish of
         # ours, so the child (launched only after this event) cannot race us.
         self.sub_ready.set()
@@ -450,7 +462,12 @@ class SoakHarness:
         except (ValueError, UnicodeDecodeError):
             self.record("exception", f"malformed payload on {msg.topic}")
             return
-        if msg.topic.startswith("session/"):
+        info = parse_topic(msg.topic)
+        if info is None:
+            self.record("exception", f"unexpected topic {msg.topic}")
+            return
+        patient_id, kind, leaf = info
+        if kind == "session":
             self._on_session_payload(msg.topic, payload)
             return
         seq = payload.get("seq")
@@ -471,7 +488,8 @@ class SoakHarness:
             self.acked_seqs.add(key)
             self.duplicate_acked += 1 if duplicate else 0
             self.received_rows.append(
-                (recv_ts, sid, seq, msg.topic, payload.get("qos"), duplicate))
+                (recv_ts, patient_id, sid, seq, msg.topic, leaf,
+                 payload.get("qos"), duplicate))
         if duplicate:
             self.record("duplicate_delivery",
                         f"seq {seq} of session {sid} received again on {msg.topic}")
@@ -479,15 +497,16 @@ class SoakHarness:
     def _on_session_payload(self, topic: str, payload: dict):
         # Foreign publishers' lifecycle events (or ours arriving before the
         # identity line is parsed) must not fail this soak run.
+        event = topic.rsplit("/", 1)[-1]
         sid = payload.get("sessionId")
         own = self.my_session_id is not None and sid == self.my_session_id
         if not own:
-            if topic == "session/start" and self.my_session_id is None:
+            if event == "start" and self.my_session_id is None:
                 # Might be ours: the identity line may not have been parsed yet.
                 with self._lock:
                     self.pending_session_starts.append(payload)
                 self.record("unattributed_session_start",
-                            f"sessionId={sid} — reconciled once the child's "
+                            f"sessionId={sid} on {topic} — reconciled once the child's "
                             "identity line is parsed")
                 return
             if sid and sid not in self.foreign_session_ids:
@@ -495,7 +514,7 @@ class SoakHarness:
             self.record("foreign_session_event",
                         f"{topic} sessionId={sid} (own session: {self.my_session_id})")
             return
-        if topic == "session/start":
+        if event == "start":
             self.session_start = payload
             return
         self.session_end = payload
@@ -715,10 +734,12 @@ class SoakHarness:
         }
 
         write_csv(self.run_dir / "readings_published.csv",
-                  ["publisher_log_ts", "row_idx", "seq", "topic", "qos", "spo2", "hr"],
+                  ["publisher_log_ts", "row_idx", "seq", "patient_id", "tier",
+                   "topic", "qos", "spo2", "hr"],
                   self.published_rows)
         write_csv(self.run_dir / "readings_received.csv",
-                  ["recv_ts", "session_id", "seq", "topic", "qos", "duplicate"],
+                  ["recv_ts", "patient_id", "session_id", "seq", "topic", "tier",
+                   "qos", "duplicate"],
                   self.received_rows)
         with self._lock:
             events = [dict(e) for e in self.events]

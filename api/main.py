@@ -13,15 +13,23 @@ Endpoints:
     GET  /auth/pairing-code   → the doctor's pairing code | 401 | 403
     POST /auth/link-doctor    → patient attaches to a doctor | 401 | 403 | 404 | 422
     GET  /auth/my-doctor      → the caller's linked doctor (or null) | 401
+    DELETE /auth/my-doctor    → patient removes the doctor link | 401 | 403
+    GET  /auth/mqtt-credentials → caller's derived MQTT creds (or null) | 401
     PATCH /auth/me            → rename self (name only) | 401 | 422
     POST /devices/bind        → patient binds a device (registry) | 401 | 403 | 409 | 422
     GET  /devices             → the patient's bound devices | 401 | 403
+    DELETE /devices/{device_id} → patient removes own device (Garmin clears key) | 401 | 403 | 404
     GET  /patients            → the doctor's roster (linked patients + data snapshot) | 401 | 403
     GET  /alerts              → the doctor's alert history | 401 | 403
+    GET  /readings/latest     → the patient's newest session snapshot (last night) | 401 | 403
+    PUT  /garmin/key          → patient saves encrypted Garmin API key (auto-binds Garmin device) | 401 | 403 | 422 | 503
+    GET  /garmin/status       → patient Garmin key/fetch status (no key) | 401 | 403 | 503
+    DELETE /garmin/key        → patient deletes Garmin key (idempotent) | 401 | 403 | 503
     GET  /auth/verify         → Bearer-token claims echo  |  401
     GET  /admin/users         → every account (admin) | 401 | 403
     POST /admin/users         → provision any role (admin) | 401 | 403 | 409 | 422
     POST /admin/users/{id}/reset-password → set a password (admin) | 401 | 403 | 404 | 422
+    DELETE /admin/users/{id}  → remove an account, data cascades (admin) | 400 | 401 | 403 | 404
     GET  /admin/health        → api + db + broker + last-reading (admin) | 401 | 403
     GET  /admin/qos-sessions  → recent QoS delivery stats (admin) | 401 | 403
 
@@ -42,9 +50,11 @@ import os
 import socket
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
+from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
@@ -55,26 +65,34 @@ from api.db import (
     bind_device,
     create_user,
     db_health,
+    delete_device,
+    delete_garmin_key,
+    delete_user,
     ensure_setup,
     find_user_by_pairing_code,
     get_doctor_of_patient,
+    get_garmin_key_status,
     get_or_create_pairing_code,
     get_user_by_email,
     get_user_by_id,
+    latest_patient_session,
     link_doctor,
     list_devices,
     list_doctor_alerts,
     list_doctor_patients,
     list_recent_qos_sessions,
     list_users,
+    unlink_doctor,
     update_user_name,
     update_user_password,
+    upsert_garmin_key,
 )
 from api.google_auth import (
     GoogleTokenError,
     GoogleUnavailableError,
     verify_google_token,
 )
+from api.mqtt_auth import credentials_for_user
 from api.security import (
     create_token,
     decode_token,
@@ -168,6 +186,11 @@ class AdminResetPasswordRequest(BaseModel):
     password: str = Field(min_length=8)
 
 
+class GarminKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+    expires_on: date | None = None
+
+
 def _safe_user(user: dict) -> dict:
     """Exactly the four non-sensitive fields — password_hash never leaves the server."""
     return {
@@ -179,15 +202,20 @@ def _safe_user(user: dict) -> dict:
 
 
 def _session_response(user: dict) -> dict:
-    """The {user, token} body shared by login, register and Google sign-in.
+    """The {user, token, mqtt} body shared by login, register and Google sign-in.
 
     Exactly the four non-sensitive fields — password_hash never leaves the
-    server, and the JWT carries the role straight from the users row.
+    server, and the JWT carries the role straight from the users row. mqtt is
+    the caller's own derived broker credential, or null when MQTT_AUTH_SECRET
+    is unset (anonymous local dev), so the response shape is stable.
     """
     safe_user = _safe_user(user)
     return {
         "user": safe_user,
         "token": create_token(safe_user["id"], safe_user["role"]),
+        "mqtt": credentials_for_user(
+            safe_user["role"], safe_user["id"], config.MQTT_AUTH_SECRET
+        ),
     }
 
 
@@ -232,6 +260,26 @@ def _require_admin(authorization: str) -> dict:
     if claims.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin role required")
     return claims
+
+
+def _garmin_fernet() -> Fernet:
+    """Fernet built from GARMIN_KEY_ENC_KEY; 503 when storage is unconfigured.
+
+    A malformed key is treated the same as unset rather than 500-ing every
+    request; the error log never includes the key value.
+    """
+    key = config.GARMIN_KEY_ENC_KEY
+    if not key:
+        raise HTTPException(
+            status_code=503, detail="Garmin key storage not configured"
+        )
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError):
+        log.error("GARMIN_KEY_ENC_KEY is not a valid Fernet key; /garmin/* disabled")
+        raise HTTPException(
+            status_code=503, detail="Garmin key storage not configured"
+        ) from None
 
 
 def _broker_probe() -> dict:
@@ -399,6 +447,45 @@ def my_doctor(authorization: str = Header(default="")):
     return {"doctor": _doctor_summary(doctor) if doctor else None}
 
 
+@app.delete("/auth/my-doctor")
+def unlink_from_doctor(authorization: str = Header(default="")):
+    """Detach the calling patient from every linked doctor (idempotent).
+
+    Clears all doctor_patients rows for the caller; a repeat delete is a
+    no-op 200. Broker ACLs are regenerated from users + doctor_patients
+    by deploy/sync-mqtt-auth.sh — no automatic broker reload here, same
+    operational contract as link-doctor.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients unlink from a doctor")
+    if get_user_by_id(str(claims["sub"])) is None:
+        # Valid signature but the user row is gone — the token is no longer usable.
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    unlink_doctor(str(claims["sub"]))
+    return {"unlinked": True}
+
+
+@app.get("/auth/mqtt-credentials")
+def mqtt_credentials(authorization: str = Header(default="")):
+    """Derive the caller's broker credential from JWT claims (any role).
+
+    Used by the app on session restore and after secret rotation; returns
+    {"mqtt": null} when MQTT_AUTH_SECRET is unset (anonymous local dev).
+    """
+    claims = require_bearer(authorization)
+    try:
+        creds = credentials_for_user(
+            claims.get("role") or "",
+            str(claims.get("sub") or ""),
+            config.MQTT_AUTH_SECRET,
+        )
+    except ValueError:
+        # Token lacks a usable role/sub — treat like any invalid token.
+        raise HTTPException(status_code=401, detail="Invalid or expired token") from None
+    return {"mqtt": creds}
+
+
 @app.patch("/auth/me")
 def update_my_name(req: UpdateNameRequest, authorization: str = Header(default="")):
     """Rename the caller; id, email and role are immutable through this path.
@@ -440,6 +527,32 @@ def list_my_devices(authorization: str = Header(default="")):
     return {"devices": list_devices(str(claims["sub"]))}
 
 
+_GARMIN_DEVICE_PREFIX = "garmin-"
+_GARMIN_DEVICE_DISPLAY_NAME = "Garmin Connect"
+
+
+def _garmin_device_id(patient_id: str) -> str:
+    """Must match garmin/patient_job.py's DEVICE_ID_PREFIX + full patient UUID."""
+    return f"{_GARMIN_DEVICE_PREFIX}{patient_id}"
+
+
+@app.delete("/devices/{device_id}")
+def remove_my_device(device_id: str, authorization: str = Header(default="")):
+    """Remove the calling patient's own device row (404 otherwise).
+
+    Deleting the derived Garmin device also clears the caller's Garmin key in
+    the same transaction so the nightly job stops.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients remove their devices")
+    patient_id = str(claims["sub"])
+    is_garmin_device = device_id == _garmin_device_id(patient_id)
+    if not delete_device(patient_id, device_id, clear_garmin_key=is_garmin_device):
+        raise HTTPException(status_code=404, detail="Device not found")
+    return {"removed": True, "garmin_key_cleared": is_garmin_device}
+
+
 @app.get("/patients")
 def patients_roster(authorization: str = Header(default="")):
     """The calling doctor's linked patients with their device/data snapshot.
@@ -467,6 +580,74 @@ def alerts_history(authorization: str = Header(default="")):
             detail="Only doctors list their patients' alerts",
         )
     return {"alerts": list_doctor_alerts(str(claims["sub"]))}
+
+
+@app.get("/readings/latest")
+def latest_readings(authorization: str = Header(default="")):
+    """The calling patient's newest reading-bearing session snapshot.
+
+    Powers the last-night view when the patient opens the app after a batch
+    replay. `stats` counts persisted readings only by tier (no background
+    stats messages), so `stats.total` can differ from the publisher's live
+    session stats. Returns {"session": null} when the patient has no readings.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(
+            status_code=403, detail="Only patients view their latest readings"
+        )
+    return {"session": latest_patient_session(str(claims["sub"]))}
+
+
+@app.put("/garmin/key")
+def save_garmin_key(req: GarminKeyRequest, authorization: str = Header(default="")):
+    """Store the calling patient's Garmin API key encrypted at rest.
+
+    The plaintext key exists only inside this request; only key_last4 and the
+    optional expiry are kept for display, and stale fetch status is cleared.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients manage Garmin keys")
+    fernet = _garmin_fernet()
+    patient_id = str(claims["sub"])
+    api_key = req.api_key
+    row = upsert_garmin_key(
+        patient_id,
+        fernet.encrypt(api_key.encode()),
+        api_key[-4:],
+        req.expires_on,
+    )
+    # Auto-register the Garmin device row before the nightly job runs; a row
+    # owned by another patient is left untouched and the key still saves.
+    bind_device(patient_id, _garmin_device_id(patient_id), _GARMIN_DEVICE_DISPLAY_NAME)
+    return {
+        "configured": True,
+        "key_last4": row["key_last4"],
+        "expires_on": row["expires_on"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/garmin/status")
+def garmin_status(authorization: str = Header(default="")):
+    """The calling patient's Garmin key status and last fetch outcome."""
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients view Garmin key status")
+    _garmin_fernet()
+    return get_garmin_key_status(str(claims["sub"]))
+
+
+@app.delete("/garmin/key")
+def remove_garmin_key(authorization: str = Header(default="")):
+    """Delete the calling patient's stored Garmin key (idempotent)."""
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients manage Garmin keys")
+    _garmin_fernet()
+    delete_garmin_key(str(claims["sub"]))
+    return {"configured": False}
 
 
 @app.get("/auth/verify")
@@ -537,6 +718,30 @@ def admin_reset_password(
     if user is None:
         raise HTTPException(status_code=404, detail="Unknown user")
     return {"user": _safe_user(user)}
+
+
+@app.delete("/admin/users/{user_id}")
+def admin_delete_user(user_id: str, authorization: str = Header(default="")):
+    """Remove an account; dependent rows cascade from the schema.
+
+    Self-delete is refused so an admin cannot lock themselves out. Broker
+    ACLs refresh on the next deploy/sync-mqtt-auth.sh run, not live.
+    """
+    claims = _require_admin(authorization)
+    try:
+        target = UUID(user_id)
+    except ValueError:
+        # Malformed path id — psycopg2 would raise on the uuid cast (500);
+        # report it as simply unknown instead.
+        raise HTTPException(status_code=404, detail="Unknown user")
+    if str(target) == str(claims["sub"]):
+        raise HTTPException(
+            status_code=400, detail="Admins cannot delete their own account"
+        )
+    user = delete_user(str(target))
+    if user is None:
+        raise HTTPException(status_code=404, detail="Unknown user")
+    return {"removed": True, "user": _safe_user(user)}
 
 
 @app.get("/admin/health")

@@ -1,8 +1,10 @@
+import { useCallback } from 'react';
 import {
   View, Text, StyleSheet,
   ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import VitalCard from '../components/VitalCard';
 import { useSleep } from '../context/SleepContext';
 import {
@@ -19,7 +21,7 @@ const TIER_CONFIG = {
   Background: { bg: '#1a1a1a', text: '#9ca3af', border: '#374151',
                 label: tierLongLabel('Background'),  dot: '#6b7280' },
 };
-// Code identifiers (band/tier keys, currentData.tier comparisons, sleep/<tier>
+// Code identifiers (band/tier keys, currentData.tier comparisons, patient/<id>/sleep/<tier>
 // topics) stay untouched — user-facing wording lives in config/displayText.js.
 
 // No-data styling: the SleepContext initial state is a placeholder, so before
@@ -32,7 +34,15 @@ const NO_DATA_TIER  = {
 };
 
 export default function HomeScreen() {
-  const { currentData, spo2History, aiRecommendation, networkStats } = useSleep();
+  const {
+    currentData, spo2History, aiRecommendation, networkStats, refreshLatestReading,
+  } = useSleep();
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshLatestReading();
+    }, [refreshLatestReading])
+  );
 
   // MQTT socket state from the connectMQTT status callback (SleepContext);
   // measured delivery/latency diagnostics stay on the admin Network screen.
@@ -166,6 +176,11 @@ export default function HomeScreen() {
               ? DISCLAIMER.inlineNote
               : DISCLAIMER.awaiting}
           </Text>
+          {aiRecommendation?.limitedData && (
+            <View style={styles.limitedDataBox}>
+              <Text style={styles.limitedDataText}>{DISCLAIMER.limitedDataNote}</Text>
+            </View>
+          )}
         </View>
 
         {/* Always-visible footer — research prototype, guidance only */}
@@ -236,6 +251,12 @@ const styles = StyleSheet.create({
     borderWidth: 0.5, borderColor: '#1e1e30',
   },
   assessmentValue: { fontSize: 15, color: '#818cf8', fontWeight: '600' },
+  limitedDataBox: {
+    marginTop: 10, backgroundColor: '#2d1f07',
+    borderRadius: 8, borderWidth: 1, borderColor: '#78350f',
+    paddingVertical: 8, paddingHorizontal: 10,
+  },
+  limitedDataText: { fontSize: 11, color: '#fbbf24', lineHeight: 16 },
   inlineNote:  { fontSize: 10, color: '#555', marginTop: 8, fontStyle: 'italic', lineHeight: 15 },
   sectionLabel:{ fontSize: 11, color: '#555', marginBottom: 10,
                  letterSpacing: 0.5, textTransform: 'uppercase' },

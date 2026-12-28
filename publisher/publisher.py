@@ -27,9 +27,15 @@ import pandas as pd
 from dotenv import load_dotenv
 from tier_rules import classify
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from api.mqtt_auth import credentials_for_user
+
 # Anchor the env file to the repo root (two levels above this file) so the
 # publisher loads the same configuration no matter where it is launched from.
-load_dotenv(Path(__file__).resolve().parents[1] / ".env.development")
+load_dotenv(_REPO_ROOT / ".env.development")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,8 +47,9 @@ log = logging.getLogger("publisher")
 # ── Config ────────────────────────────────────────────────────
 MQTT_HOST        = os.getenv("MQTT_HOST", "mosquitto")
 MQTT_PORT        = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USER        = os.getenv("MQTT_USER", "admin")
-MQTT_PASSWORD    = os.getenv("MQTT_PASSWORD", "changeme")
+MQTT_USER        = os.getenv("MQTT_USER", "")
+MQTT_PASSWORD    = os.getenv("MQTT_PASSWORD", "")
+MQTT_AUTH_SECRET = os.getenv("MQTT_AUTH_SECRET", "")
 CSV_PATH         = os.getenv("CSV_PATH", "data/sleep_data_realistic.csv")
 PUBLISH_INTERVAL = float(os.getenv("PUBLISH_INTERVAL", "1.0"))
 LOOP_CSV         = os.getenv("LOOP_CSV", "true").lower() == "true"
@@ -51,6 +58,28 @@ _DEFAULT_DEVICE_ID  = "sleepband-001"
 PATIENT_ID       = os.getenv("PATIENT_ID", _DEFAULT_PATIENT_ID)
 DEVICE_ID        = os.getenv("DEVICE_ID", _DEFAULT_DEVICE_ID)
 STATS_INTERVAL   = int(os.getenv("STATS_INTERVAL", "10"))  # publish background stats every N rows
+
+
+def patient_topic(patient_id: str, *segments: str) -> str:
+    """Return a topic in one patient's namespace: patient/<patient_id>/<segments...>."""
+    return "/".join(("patient", patient_id, *segments))
+
+
+def resolve_credentials(
+    env_user: str | None,
+    env_password: str | None,
+    auth_secret: str | None,
+    patient_id: str,
+) -> tuple[str, str] | None:
+    """Pick MQTT credentials: explicit env override > derived patient credential > anonymous."""
+    if env_user:
+        return env_user, env_password or ""
+    if auth_secret:
+        creds = credentials_for_user("patient", patient_id, auth_secret)
+        if creds:
+            return creds["username"], creds["password"]
+    return None
+
 
 # ── Session identity ──────────────────────────────────────────
 # The publisher owns the session lifecycle: it mints the ID, emits
@@ -71,7 +100,15 @@ _stats = {"critical": 0, "important": 0, "normal": 0, "background": 0, "total": 
 def on_connect(client, userdata, connect_flags, reason_code, properties=None):
     """Log a successful MQTT v5 broker connection or exit when the broker refuses it."""
     if reason_code.is_failure:
-        log.error("Connection refused — reason code %s", reason_code)
+        code = getattr(reason_code, "value", reason_code)
+        if code in (4, 5, 134, 135):
+            log.error(
+                "Broker rejected MQTT credentials (reason code %s) — check "
+                "MQTT_USER/MQTT_PASSWORD or PATIENT_ID + MQTT_AUTH_SECRET",
+                reason_code,
+            )
+        else:
+            log.error("Connection refused — reason code %s", reason_code)
         sys.exit(1)
     log.info("Connected to broker %s:%d — session %s", MQTT_HOST, MQTT_PORT, SESSION_ID)
 
@@ -85,19 +122,20 @@ def on_disconnect(client, userdata, disconnect_flags, reason_code, properties=No
 # ── MQTT client setup ─────────────────────────────────────────
 
 def build_client() -> mqtt.Client:
-    """Build the MQTT v5 client, set optional credentials and install the session/end Last Will."""
+    """Build the MQTT v5 client, apply resolved credentials and install the session/end Last Will."""
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
         client_id=f"sleep-publisher-{PATIENT_ID}",
         protocol=mqtt.MQTTv5,
     )
-    if MQTT_USER:
-        client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+    credentials = resolve_credentials(MQTT_USER, MQTT_PASSWORD, MQTT_AUTH_SECRET, PATIENT_ID)
+    if credentials:
+        client.username_pw_set(*credentials)
 
     # Last Will: if the publisher dies without a clean session/end,
     # the broker publishes this so the worker can still close the session.
     client.will_set(
-        "session/end",
+        patient_topic(PATIENT_ID, "session", "end"),
         json.dumps({
             "sessionId": SESSION_ID,
             "event":     "end",
@@ -171,8 +209,8 @@ def now_ms() -> int:
 
 
 def publish_session_event(client: mqtt.Client, event: str, reason: str | None = None) -> None:
-    """Publish session/start or session/end (with totalReadings) for the ingest worker's session lifecycle."""
-    topic   = f"session/{event}"
+    """Publish patient/<id>/session/start or .../end (with totalReadings) for the ingest session lifecycle."""
+    topic   = patient_topic(PATIENT_ID, "session", event)
     payload = {
         "sessionId": SESSION_ID,
         "event":     event,
@@ -195,7 +233,7 @@ def publish_session_event(client: mqtt.Client, event: str, reason: str | None = 
 
 
 def publish_reading(client: mqtt.Client, row: pd.Series, row_idx: int) -> None:
-    """Classify one dataset row and publish it to sleep/<tier> at the tier's QoS."""
+    """Classify one dataset row and publish it to patient/<id>/sleep/<tier> at the tier's QoS."""
     global _seq
 
     # sleep_data.csv uses 'bo' for processed SpO2 and 'hr' for heart rate
@@ -212,7 +250,7 @@ def publish_reading(client: mqtt.Client, row: pd.Series, row_idx: int) -> None:
 
     seq     = _seq
     _seq   += 1
-    topic   = f"sleep/{tier_key}"
+    topic   = patient_topic(PATIENT_ID, "sleep", tier_key)
     payload = json.dumps({
         "sessionId":   SESSION_ID,
         "patientId":   PATIENT_ID,
@@ -237,8 +275,8 @@ def publish_reading(client: mqtt.Client, row: pd.Series, row_idx: int) -> None:
 
 
 def publish_background_stats(client: mqtt.Client) -> None:
-    """Periodically publish zeroed vitals with the running per-tier stats on sleep/background."""
-    topic   = "sleep/background"
+    """Periodically publish zeroed vitals with the running per-tier stats on patient/<id>/sleep/background."""
+    topic   = patient_topic(PATIENT_ID, "sleep", "background")
     payload = json.dumps({
         "sessionId": SESSION_ID,
         "patientId": PATIENT_ID,

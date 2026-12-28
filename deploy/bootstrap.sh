@@ -4,24 +4,24 @@
 #
 # Replaces the hand-typed DEPLOYMENT.md §2.7–§2.10 (one command instead):
 #   • .env.development rendered from an embedded template + generated secrets
-#   • mosquitto/passwd built BEFORE the locked broker's first start (§2.9)
+#   • mosquitto/passwd + acl synced from DB before the locked broker starts (§2.9)
 #   • 2 GiB swap, only on hosts that need it (t3.micro, §2.8)
 #   • start + verify through ./deploy/deploy-update.sh --skip-pull
-#   • prints the app-side values (app/.env.development + mosquitto_sub tap)
+#   • prints the app-side values (app/.env.development)
 #
 # Idempotent and credential-safe: an existing .env.development is NEVER
 # overwritten (pass --force to deliberately regenerate ALL secrets — the
-# mosquitto/passwd file is rebuilt to match, and the running broker restarted).
+# broker auth files are rebuilt to match, and the running broker restarted).
 #
 #   ./deploy/bootstrap.sh                      # TEST mode (local postgres)
 #   ./deploy/bootstrap.sh --demo               # RDS mode: prompts endpoint +
 #                                               #   password, applies the schema,
 #                                               #   flips DATABASE_URL (runbook §2.5/§2.6)
-#   ./deploy/bootstrap.sh --force              # regenerate .env.development + passwd
-#   ./deploy/bootstrap.sh --rotate-mqtt-password
-#   ./deploy/bootstrap.sh --no-start           # generate + passwd only
-#   ./deploy/bootstrap.sh --ai-demo            # also start the AI demo band
-#                                              #   publisher (compose profile ai-demo)
+#   ./deploy/bootstrap.sh --force              # regenerate .env.development + broker auth
+#   ./deploy/bootstrap.sh --rotate-mqtt-password  # rotate MQTT_AUTH_SECRET + re-sync
+#   ./deploy/bootstrap.sh --no-start           # generate + broker auth only
+#   ./deploy/bootstrap.sh --ai-demo            # deprecated no-op (AI demo now
+#                                              #   always starts with the stack)
 #   ./deploy/bootstrap.sh --dry-run            # print every action, write nothing
 #   ./deploy/bootstrap.sh --ip 54.10.20.30     # override the printed broker IP
 #
@@ -33,14 +33,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DRY=0 FORCE=0 ROTATE=0 DEMO=0 NO_START=0 AI_DEMO=0 IP_OVERRIDE=""
+DRY=0 FORCE=0 ROTATE=0 DEMO=0 NO_START=0 IP_OVERRIDE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --force)FORCE=1 ;;
     --rotate-mqtt-password) ROTATE=1 ;;
     --demo) DEMO=1 ;;
     --no-start) NO_START=1 ;;
-    --ai-demo) AI_DEMO=1 ;;
+    --ai-demo)
+      printf '%s\n' "⚠ --ai-demo is deprecated and ignored — the AI demo service now runs by default" ;;
     --dry-run) DRY=1 ;;
     --ip) IP_OVERRIDE="${2:?--ip needs a value}"; shift ;;
     -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
@@ -53,7 +54,6 @@ say()  { printf '%s\n' "$*"; }
 ok()   { printf '✔ %s\n' "$*"; }
 warn() { printf '⚠ %s\n' "$*"; }
 die()  { printf '\n✗ %s\n' "$*" >&2; exit 1; }
-run()  { if [ "$DRY" = 1 ]; then say "[dry-run] $*"; else "$@"; fi; }
 
 # ── 0. sanity (mirrors runbook §2.1–§2.4 preconditions) ─────
 command -v openssl >/dev/null || die "openssl missing — sudo apt-get install -y openssl"
@@ -62,6 +62,7 @@ docker compose version >/dev/null 2>&1 || die "docker compose plugin missing —
 docker ps >/dev/null 2>&1 || die "docker unusable for this user — repeat runbook §2.2 (usermod -aG docker) and RE-SSH, or run with sudo"
 [ -f docker-compose.aws.yml ] || die "docker-compose.aws.yml missing — not inside a full clone"
 [ -f mosquitto/mosquitto.conf ] || die "mosquitto/mosquitto.conf missing — not inside a full clone"
+[ -x deploy/sync-mqtt-auth.sh ] || die "deploy/sync-mqtt-auth.sh missing/not executable — not inside a full clone"
 
 # port holders: our own broker container is fine; a SYSTEM mosquitto would make
 # compose fail later — say so now (README's one-time setup step 0):
@@ -73,45 +74,62 @@ if [ -z "$own_broker" ] && command -v ss >/dev/null 2>&1 && \
 fi
 
 # ── 1. .env.development: keep or generate (AWS §2.7) ─────────
-MQPW=""
+AUTH_SECRET=""
+GARMIN_ENC_KEY=""
 if [ -f .env.development ] && [ "$FORCE" != 1 ]; then
   say "── .env.development exists — keeping it (--force regenerates ALL secrets)"
-  MQPW="$(grep '^MQTT_PASSWORD=' .env.development | cut -d= -f2- || true)"
-  [ -n "$MQPW" ] || die "existing .env.development has no MQTT_PASSWORD — regenerate with --force"
-  # --ai-demo on a kept env: append-only addition of the demo publisher's
-  # MISSING keys (the same pair ships in the template for fresh bootstraps).
-  # Idempotent — a second --ai-demo run appends nothing. Key-scoped on
-  # purpose: appending the whole pair whenever only PATIENT_ID was missing
-  # would clobber an already-configured AI_DEMO_INTERVAL (e.g. a faster
-  # 15 s demo beat) with the 60 s default.
-  if [ "$AI_DEMO" = 1 ]; then
-    need_patient=1;  grep -q '^AI_DEMO_PATIENT_ID=' .env.development && need_patient=0
-    need_interval=1; grep -q '^AI_DEMO_INTERVAL='   .env.development && need_interval=0
-    need_list=""
-    [ "$need_patient" = 1 ]  && need_list="AI_DEMO_PATIENT_ID"
-    [ "$need_interval" = 1 ] && need_list="${need_list:+$need_list / }AI_DEMO_INTERVAL"
+  AUTH_SECRET="$(grep '^MQTT_AUTH_SECRET=' .env.development | cut -d= -f2- || true)"
+  GARMIN_ENC_KEY="$(grep '^GARMIN_KEY_ENC_KEY=' .env.development | cut -d= -f2- || true)"
+  if [ -z "$AUTH_SECRET" ]; then
+    AUTH_SECRET="$(openssl rand -hex 32)"
     if [ "$DRY" = 1 ]; then
-      if [ -n "$need_list" ]; then
-        say "[dry-run] would append $need_list to .env.development"
+      say "[dry-run] .env.development has no MQTT_AUTH_SECRET — would set a generated secret"
+    else
+      if grep -q '^MQTT_AUTH_SECRET=' .env.development; then
+        sed -i "s|^MQTT_AUTH_SECRET=.*|MQTT_AUTH_SECRET=$AUTH_SECRET|" .env.development
+      else
+        printf '\n# Per-account MQTT broker credential secret (added by bootstrap).\nMQTT_AUTH_SECRET=%s\n' "$AUTH_SECRET" >> .env.development
       fi
-    elif [ -n "$need_list" ]; then
-      {
-        printf '\n# AI demo band publisher (compose profile ai-demo) — bootstrap --ai-demo added.\n'
-        if [ "$need_patient" = 1 ]; then
-          printf "# Must equal the app login's UUID (the seeded patient@sleep.com account).\n"
-          printf 'AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002\n'
-        fi
-        if [ "$need_interval" = 1 ]; then
-          printf 'AI_DEMO_INTERVAL=60\n'
-        fi
-      } >> .env.development
-      ok "$need_list appended to .env.development"
+      ok "MQTT_AUTH_SECRET generated in existing .env.development"
+    fi
+  fi
+  if [ -z "$GARMIN_ENC_KEY" ]; then
+    GARMIN_ENC_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\r\n')"
+    if [ "$DRY" = 1 ]; then
+      say "[dry-run] .env.development has no GARMIN_KEY_ENC_KEY — would set a generated key"
+    else
+      if grep -q '^GARMIN_KEY_ENC_KEY=' .env.development; then
+        sed -i "s|^GARMIN_KEY_ENC_KEY=.*|GARMIN_KEY_ENC_KEY=$GARMIN_ENC_KEY|" .env.development
+      else
+        printf '\n# Fernet key encrypting per-patient Garmin API keys (added by bootstrap).\nGARMIN_KEY_ENC_KEY=%s\n' "$GARMIN_ENC_KEY" >> .env.development
+      fi
+      ok "GARMIN_KEY_ENC_KEY generated in existing .env.development"
+    fi
+  fi
+  # Legacy shared-broker MQTT_USER/MQTT_PASSWORD lines would override the
+  # derived per-account credentials in compose containers and deploy-update.sh's
+  # broker probe — comment them out. Values are never printed.
+  legacy_mqtt=()
+  for key in MQTT_USER MQTT_PASSWORD; do
+    if grep -qE "^${key}=.+" .env.development; then
+      legacy_mqtt+=("$key")
+    fi
+  done
+  if [ "${#legacy_mqtt[@]}" -gt 0 ]; then
+    if [ "$DRY" = 1 ]; then
+      say "[dry-run] .env.development has legacy ${legacy_mqtt[*]} override(s) — would comment them out so derived per-account credentials are used"
+    else
+      for key in "${legacy_mqtt[@]}"; do
+        sed -i -E "s|^(${key}=.+)$|# [legacy shared-broker override disabled by bootstrap] \1|" .env.development
+      done
+      ok "legacy ${legacy_mqtt[*]} commented out in .env.development (values hidden — derived per-account credentials now used)"
     fi
   fi
 else
   DB_PW="$(openssl rand -hex 12)"
   JWT_SECRET="$(openssl rand -hex 32)"
-  MQPW="$(openssl rand -hex 12)"
+  AUTH_SECRET="$(openssl rand -hex 32)"
+  GARMIN_ENC_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\r\n')"
   if [ "$DRY" = 1 ]; then
     say "[dry-run] would write .env.development from the embedded template with generated secrets"
   else
@@ -129,8 +147,8 @@ else
 #     NEVER localhost). Runs from the --profile local-db container.
 #   DEMO: AWS RDS over TLS — created per session (runbook §2.5), flipped by
 #     ./deploy/bootstrap.sh --demo or by hand in §5.
-# Secrets were generated at bootstrap time; rotate the broker one via
-# ./deploy/bootstrap.sh --rotate-mqtt-password (rebuilds mosquitto/passwd).
+# Secrets were generated at bootstrap time; rotate MQTT_AUTH_SECRET via
+# ./deploy/bootstrap.sh --rotate-mqtt-password (re-syncs passwd + acl).
 # =============================================================
 
 COMPOSE_PROJECT_NAME=sleep-monitor
@@ -154,9 +172,12 @@ SEED_DEMO_USERS=true
 # containers; NEVER localhost inside a container (runbook §2.7)
 MQTT_HOST=broker
 MQTT_PORT=1883
-# broker is LOCKED (allow_anonymous false) — parity with the AWS deployment
-MQTT_USER=sm
-MQTT_PASSWORD=<FILL_MQTT_PASSWORD>
+# broker is LOCKED (allow_anonymous false) — per-account broker credentials
+# derive from MQTT_AUTH_SECRET (deploy/sync-mqtt-auth.sh writes passwd + acl)
+MQTT_AUTH_SECRET=<FILL_MQTT_AUTH_SECRET>
+# Optional ad-hoc MQTT_USER/MQTT_PASSWORD overrides (normally unset).
+# Fernet key encrypting per-patient Garmin API keys (urlsafe-base64 32 bytes)
+GARMIN_KEY_ENC_KEY=<FILL_GARMIN_KEY_ENC_KEY>
 
 INGEST_CLIENT_ID=sleep-ingest-001
 SESSION_EXPIRY=3600
@@ -167,9 +188,11 @@ PATIENT_ID=patient-001
 PATIENT_UUID=00000000-0000-0000-0000-000000000002
 DEVICE_ID=sleepband-001
 
-# AI demo band publisher (compose profile ai-demo — ./deploy/deploy-update.sh
-# --ai-demo starts it). AI_DEMO_PATIENT_ID must equal the app login's UUID —
-# PATIENT_UUID above, the seeded patient@sleep.com account.
+# AI demo band publisher (always on in the AWS stack) — the demo patient below
+# receives the rotating synthetic band; every other role='patient' account gets
+# a recommendation from its latest stored sleep session, each AI_DEMO_INTERVAL
+# seconds.
+# Must equal the app login's UUID (the seeded patient@sleep.com account).
 AI_DEMO_PATIENT_ID=00000000-0000-0000-0000-000000000002
 AI_DEMO_INTERVAL=60
 
@@ -180,7 +203,8 @@ SM_ENV
     sed -i \
       -e "s/<FILL_LOCAL_PASSWORD>/$DB_PW/g" \
       -e "s/<FILL_JWT_SECRET>/$JWT_SECRET/g" \
-      -e "s/<FILL_MQTT_PASSWORD>/$MQPW/g" \
+      -e "s/<FILL_MQTT_AUTH_SECRET>/$AUTH_SECRET/g" \
+      -e "s/<FILL_GARMIN_KEY_ENC_KEY>/$GARMIN_ENC_KEY/g" \
       .env.development
     # commented DEMO line may carry markers (§2.5 flip later); ACTIVE lines may not:
     leftover="$(grep -c '^[^#]*<FILL' .env.development || true)"
@@ -194,12 +218,17 @@ SM_ENV
   fi
 fi
 
-# ── 2. broker MQTT password rotation (only when asked) ───────
+# ── 2. broker MQTT secret rotation (only when asked) ─────────
 if [ "$ROTATE" = 1 ]; then
-  old="$MQPW"; new="$(openssl rand -hex 12)"
-  run sed -i "s|^MQTT_PASSWORD=$old$|MQTT_PASSWORD=$new|" .env.development
-  MQPW="$new"
-  ok "MQTT_PASSWORD rotated in .env.development (new value took effect above)"
+  if [ "$DRY" = 1 ]; then
+    say "[dry-run] would rotate MQTT_AUTH_SECRET in .env.development (new value hidden)"
+  else
+    [ -n "$AUTH_SECRET" ] || die "no MQTT_AUTH_SECRET available to rotate"
+    new_auth="$(openssl rand -hex 32)"
+    sed -i "s|^MQTT_AUTH_SECRET=.*|MQTT_AUTH_SECRET=$new_auth|" .env.development
+    AUTH_SECRET="$new_auth"
+    ok "MQTT_AUTH_SECRET rotated in .env.development (new value hidden)"
+  fi
 fi
 
 # ── 3. --demo: fill + flip DATABASE_URL to RDS (AWS §2.5/§2.6) ──
@@ -244,29 +273,42 @@ if [ "$DEMO" = 1 ]; then
   fi
 fi
 
-# ── 4. mosquitto/passwd BEFORE the locked broker starts (§2.9) ──
-if [ -f mosquitto/passwd ] && [ "$FORCE" != 1 ] && [ "$ROTATE" != 1 ]; then
-  say "── mosquitto/passwd exists — keeping it (assumed to match MQTT_PASSWORD; --rotate-mqtt-password rebuilds)"
+# ── 4. mosquitto passwd + acl BEFORE the locked broker starts (§2.9) ──
+SYNCED=0
+if [ -f mosquitto/passwd ] && [ -f mosquitto/acl ] && [ "$FORCE" != 1 ] && [ "$ROTATE" != 1 ]; then
+  say "── mosquitto/passwd + acl exist — keeping them (account/link changes: run deploy/sync-mqtt-auth.sh)"
 else
-  [ -n "$MQPW" ] || die "no MQTT_PASSWORD available to write into mosquitto/passwd"
+  [ -n "$AUTH_SECRET" ] || die "no MQTT_AUTH_SECRET available for broker auth sync"
+  SYNCED=1
   if [ "$DRY" = 1 ]; then
-    say "[dry-run] docker run --rm -v mosquitto eclipse-mosquitto:2.1.2-alpine mosquitto_passwd -c -b /mosquitto/config/passwd sm <hidden>"
-    say "[dry-run] chown 1883:1883 + chmod 600 mosquitto/passwd (via a throwaway container, so no sudo)"
+    say "[dry-run] deploy/sync-mqtt-auth.sh --no-reload (writes mosquitto/passwd + acl from DB users + doctor_patients)"
   else
-    # same pinned broker build as compose (passwd must stay in lockstep with
-    # the image that will read it — see the pin rationale in docker-compose.aws.yml):
-    docker run --rm -v "$PWD/mosquitto:/mosquitto/config" eclipse-mosquitto:2.1.2-alpine \
-      mosquitto_passwd -c -b /mosquitto/config/passwd sm "$MQPW" >/dev/null
-    # broker drops to its internal non-root user (uid 1883) and 2.1+ warns on
-    # other ownership — validated recipe, done via container so it works on
-    # the laptop (no sudoer requirement) AND the server (§2.9):
-    docker run --rm -v "$PWD/mosquitto:/mosquitto/config" eclipse-mosquitto:2.1.2-alpine \
-      sh -c 'chown 1883:1883 /mosquitto/config/passwd && chmod 600 /mosquitto/config/passwd'
-  fi
-  if [ "$DRY" = 1 ]; then
-    say "[dry-run] mosquitto/passwd would be built via a throwaway container (owner=1883 mode=600)"
-  else
-    ok "mosquitto/passwd built (sm/<a real MQPW>; owner=1883 mode=600)"
+    # TEST-mode Postgres may not be up on a fresh bootstrap; sync reads the
+    # seeded users/links from it, so start just the DB service and wait.
+    active_db_url="$(grep '^DATABASE_URL=' .env.development | head -n 1 || true)"
+    case "$active_db_url" in
+      *@postgres:5432/*)
+        say "── starting local-db Postgres for broker auth sync"
+        docker compose -f docker-compose.aws.yml --env-file .env.development \
+          --profile local-db up -d postgres >/dev/null
+        pg_user="$(sed -n 's/^POSTGRES_USER=//p' .env.development | tail -n 1)"
+        pg_db="$(sed -n 's/^POSTGRES_DB=//p' .env.development | tail -n 1)"
+        pg_user="${pg_user:-sleep_user}"
+        pg_db="${pg_db:-sleep_monitor}"
+        ready=0
+        for _ in $(seq 1 60); do
+          if docker exec sleep-postgres psql -w -U "$pg_user" -d "$pg_db" \
+              -Atc "SELECT 1 FROM users LIMIT 1" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 1
+        done
+        [ "$ready" = 1 ] || die "sleep-postgres not ready after 60s — cannot sync broker auth"
+        ;;
+    esac
+    ./deploy/sync-mqtt-auth.sh --no-reload
+    ok "mosquitto/passwd + acl synced from DB (owner=1883 mode=600)"
   fi
 fi
 
@@ -291,29 +333,24 @@ else
   fi
 fi
 
-# ── 6. broker restart when rotation/force touched live creds ──
-if [ "$ROTATE" = 1 ] || [ "$FORCE" = 1 ]; then
+# ── 6. broker restart when sync/rotation/force touched live creds ──
+if [ "$ROTATE" = 1 ] || [ "$FORCE" = 1 ] || [ "$SYNCED" = 1 ]; then
   if [ "$DRY" = 1 ]; then
-    say "[dry-run] docker compose restart broker (a running broker keeps reading the OLD passwd file until restarted)"
-  elif docker ps -q --filter name='^sleep-broker$' | grep -q .; then
+    say "[dry-run] restart sleep-broker if running (picks up regenerated mosquitto/passwd + acl)"
+  elif [ -n "$(docker ps -q --filter name='^sleep-broker$')" ]; then
     docker compose -f docker-compose.aws.yml --env-file .env.development restart broker >/dev/null
-    ok "sleep-broker restarted (picked up its new password)"
+    ok "sleep-broker restarted (picked up synced broker auth)"
   fi
 fi
 
 # ── 7. start + verify (single implementation lives in deploy-update.sh) ──
-UP_FLAGS=()
-[ "$AI_DEMO" = 1 ] && UP_FLAGS+=(--ai-demo)
-# "${UP_FLAGS[@]}" on an EMPTY array errors under set -u on Bash 4.3 and
-# older — the `[@]+"…[@]"` guard expands to nothing when empty and to the
-# quoted list when non-empty, so both prints and both exec paths stay safe.
 if [ "$NO_START" = 1 ]; then
-  say "── start skipped (--no-start): ./deploy/deploy-update.sh --skip-pull${UP_FLAGS:+ --ai-demo} whenever you want it"
+  say "── start skipped (--no-start): ./deploy/deploy-update.sh --skip-pull whenever you want it"
 elif [ "$DRY" = 1 ]; then
-  say "[dry-run] SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull${UP_FLAGS:+ --ai-demo} (compose up + verify)"
-  SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull ${UP_FLAGS[@]+"${UP_FLAGS[@]}"}
+  say "[dry-run] SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull (compose up + verify)"
+  SM_BOOTSTRAP_DRY=1 ./deploy/deploy-update.sh --skip-pull
 else
-  ./deploy/deploy-update.sh --skip-pull ${UP_FLAGS[@]+"${UP_FLAGS[@]}"}
+  ./deploy/deploy-update.sh --skip-pull
 fi
 
 # ── 8. handoff: the values the *phone* side needs ─────────────
@@ -326,18 +363,14 @@ fi
 [ -n "${IP:-}" ] || IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 [ -n "${IP:-}" ] || IP="<could not detect — pass --ip>"
 
-MASK="[generated]"
-hint_pw="${MASK}"; [ "$DRY" = 1 ] || hint_pw="$MQPW"
 say ""
 say "═══════════════ APP-SIDE VALUES (paste into app/.env.development) ═══════════════"
 say "EXPO_PUBLIC_BROKER_IP=$IP"
 say "EXPO_PUBLIC_API_URL=http://$IP:8000"
-say "EXPO_PUBLIC_MQTT_USER=${MQTT_USER:-sm}"
-say "EXPO_PUBLIC_MQTT_PASSWORD=$hint_pw"
 say "EXPO_PUBLIC_ALLOW_PLAIN_HTTP=true"
 say ""
-say "Verify from any other machine:"
-say "  mosquitto_sub -h $IP -p 1883 -t 'sleep/#' -u sm -P '$hint_pw'"
+say "App MQTT credentials are issued per account at login (docs/AUTH_API.md)."
+say "Broker auth (mosquitto/passwd + acl) is synced from the DB by deploy/sync-mqtt-auth.sh."
 say ""
 say "Next: laptop → 'cd app && npx expo start' (README). APK → DEPLOYMENT.md §4 (EAS)."
 say "═════════════════════════════════════════════════════════════════════════════"
