@@ -240,10 +240,10 @@ export default function PatientDetailScreen({ route }) {
     {
       key: 'session',
       icon: 'clipboard-pulse-outline',
-      title: EXPORT_SHEET_TEXT.session.title,
-      subtitle: EXPORT_SHEET_TEXT.session.subtitle,
+      title: EXPORT_SHEET_TEXT.liveSession.title,
+      subtitle: EXPORT_SHEET_TEXT.liveSession.subtitle,
       enabled: canExport,
-      reason: EXPORT_SHEET_TEXT.session.unavailable,
+      reason: EXPORT_SHEET_TEXT.liveSession.unavailable,
       actions: deliveryActions('session', handleShareSession, handleSaveSession),
     },
     {

@@ -174,6 +174,11 @@ export const EXPORT_SHEET_TEXT = {
     subtitle:    'Today’s measured sleep data — tier counts, vitals, sessions and every stored reading',
     unavailable: 'No day data yet',
   },
+  liveSession: {
+    title:       'Live session report',
+    subtitle:    'What’s streaming now — tier counts, delivery reliability, timeline',
+    unavailable: 'No session recorded yet',
+  },
   pattern: {
     title:       'Sleep pattern report (nightly)',
     subtitle:    'Guidance tier, model score, findings & disclaimers',
