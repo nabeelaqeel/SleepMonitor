@@ -670,7 +670,8 @@ controls and the exact JSON bodies: `connectiq/collector/README.md`.
    re-enters pairing (`PAIRREVOKE`, new code). **On-device check
    (2026-12-31):** `DELETE /devices/ciq-0bd32fed…` returned
    `{"removed":true,"garmin_key_cleared":false}`; the watch's next
-   `POST /ciq/session` got `401` twice, it cleared its storage and showed a
+   session-start `POST /ciq/session` got `401` (`SESSPOST event=start code=401
+   ms=948` in the final device log), it cleared its storage and showed a
    new code; after app confirm it claimed (`202…200`) and uploaded
    `seq=1` at 15:21:18 UTC under the new device
    `ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9` (same watch, `connect_iq`

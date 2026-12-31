@@ -236,7 +236,8 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   classified server-side by `publisher/tier_rules.py`), attached as a
   `connect_iq` source on the existing unified watch alongside
   `garmin_connect:garmin-…0004`; `DELETE /devices/ciq-…` then returned the
-  watch's next session POSTs `401` twice, it cleared `ciq_*` and re-paired
+  watch's next session-start POST `401` (`SESSPOST event=start code=401
+  ms=948`), it cleared `ciq_*` and re-paired
   (`PAIRREVOKE` → new code → claim `202…200` → `seq=1` at 15:21:18 UTC under
   `ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9`). The run surfaced and fixed a
   Monkey C bug (`25cd35f`): `==` on Strings is reference equality, so the

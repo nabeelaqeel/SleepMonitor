@@ -868,8 +868,11 @@ dual-stream demo path.
 ## 10. On-device acceptance results (2026-12-31) — A4 passed
 
 Redacted evidence from the Venu 3 run against staging on 2026-12-31
-(~15:11–15:22 UTC). Raw device-log copy kept local-only (not committed —
-contains biometrics): `/tmp/opencode/sleepcollector-device-log-2319.txt`.
+(~15:11–15:22 UTC). Raw device-log copies kept local-only (not committed —
+contain biometrics): `/tmp/opencode/sleepcollector-device-log-2319.txt`
+(first pairing + upload) and the final copy
+`/tmp/opencode/sleepcollector-device-log-final-2328.txt` (adds the
+revoke → re-pair sequence).
 Transport framing is unchanged: the watch never speaks MQTT, the
 watch→phone→HTTPS leg is **outside the MQTT QoS evaluation**, rows are
 `event = unlabeled` (no live apnea claim, no QoS guarantee on the watch leg),
@@ -901,15 +904,43 @@ to the existing unified watch `5c2ec0d1-bde0-4d2b-827a-12dabd4feb14` alongside
 (`Important` / QoS 1, SpO2 93, HR ~66–73, HRV 40–82), 3 Important alerts
 persisted; tier/QoS classified server-side by `publisher/tier_rules.py`.
 
-**Revoke → re-pair.** `DELETE /devices/ciq-0bd32fed…` →
-`{"removed":true,"garmin_key_cleared":false}`; the watch's next
-`POST /ciq/session` got `401` twice (revoked token rejected), it cleared its
-`ciq_*` storage and showed a new code (`POST /ciq/pair/request → 200`). After
-the app confirm: `POST /ciq/pair/claim → 202…200`, `POST /ciq/session → 200`,
-and reading `seq=1` at 15:21:18 UTC under the new device
-`ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9` (same watch, `connect_iq` source
-re-attached). Confirms the `DELETE` revocation path and automatic re-pair on
-`401`.
+**Revoke → re-pair (confirmed device-side in the final log).**
+`DELETE /devices/ciq-0bd32fed…` →
+`{"removed":true,"garmin_key_cleared":false}`; the final device log
+(`/tmp/opencode/sleepcollector-device-log-final-2328.txt`) shows:
+
+```
+SESSSTART
+SESSPOST event=start code=401 ms=948
+PAIRREVOKE
+(pairing screen / new code)
+PAIRREQ exp=600
+PAIRCLM code=202   (×2)
+PAIRCLM code=200
+PAIRED
+SESSSTART
+SESSPOST event=start code=200 ms=1345
+ROW/POST seq=1..7 code=200          (×7)
+SESSEND sent=7
+SESSPOST event=end code=-104 ms=1
+SESSIONEND sent=7 pending=1
+```
+
+The watch's next `POST /ciq/session` got `401` (revoked token rejected), it
+cleared its `ciq_*` storage and showed a new code (`PAIRREQ exp=600`); after
+the app confirm it claimed (`202` ×2 → `200`), logged `PAIRED`, started a new
+session (`SESSPOST event=start code=200 ms=1345`) and uploaded 7 rows under
+the new device `ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9` (reading `seq=1` at
+15:21:18 UTC; same watch, `connect_iq` source re-attached). Confirms the
+`DELETE` revocation path and automatic re-pair on `401` device-side.
+
+The run exited while the watch was plugged to USB, so the session end was not
+flushed: `SESSPOST event=end code=-104 ms=1`, `SESSIONEND sent=7 pending=1`,
+and staging session `9a0cb506-f052-5ee6-b016-ea9859bb6882` has 7 readings with
+`ended_at` NULL — the documented early-exit caveat (`docs/DEMO_SETUP.md` §7.5
+step 6), not a pairing/upload failure. The first-pairing log ended
+`SESSEND sent=7`; the earlier pre-pairing log's `sent=0` was the same
+`==`-on-Strings `_sent` bug fixed in `25cd35f`.
 
 **Bug found and fixed (`25cd35f`).** In Monkey C, `==` on Strings is reference
 equality, so the state machine's string comparisons
