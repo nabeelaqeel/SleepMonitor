@@ -227,7 +227,7 @@ The patient screens' day view reads persisted `readings` — the day-scope
 source of truth — through `GET /readings/day` (contract in
 `docs/AUTH_API.md`) and keeps the result in the `daySummary` context value
 (`app/context/SleepContext.js:251,821-822`); non-patient roles receive
-`INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-19`).
+`INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-17`).
 
 | Field | Meaning |
 |---|---|

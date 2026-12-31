@@ -146,9 +146,10 @@ function is exposed through context (`app/context/SleepContext.js:820`).
   live data on the own-account UUID, so the snapshot's `sessionId` cannot
   cross patients.
 - Because the seed writes the same `patientStates[account]` entry, **Alerts**
-  (`eventLog`, `sessionStats`) and **Report** (`sessionStats`, `currentData`,
-  `sleepTimeline`) render the last batch night immediately on reopen — before
-  any MQTT message arrives.
+  (`eventLog`, `sessionStats`) renders the last batch night immediately on
+  reopen — before any MQTT message arrives. **Report** is day-scoped and reads
+  `daySummary` (`GET /readings/day`), not this session seed
+  (`app/screens/ReportScreen.js:17`; "Day-scoped summary" above).
 - The persisted snapshot's `stats` count persisted `readings` only (background
   stats messages are not stored), so `sessionStats.total` after a seed can be
   lower than the publisher's live `stats.total`; the live message overwrites it
@@ -160,7 +161,7 @@ The patient screens show a **day** view backed by persisted `readings` through
 `GET /readings/day` (`docs/AUTH_API.md`), independent of the live session's
 lifetime. `SleepProvider` keeps it in `daySummary` and exports
 `refreshDaySummary()` (`app/context/SleepContext.js:251,821-822`); non-patient
-roles receive `INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-19`). The
+roles receive `INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-17`). The
 pure helpers live in `app/context/daySummary.js`: `DAY_READINGS_LIMIT = 2000`
 (`:1`), `localDayWindow` (`:24-33`), `mergeDaySnapshot` (`:40-67`) and
 `applyLiveReading` (`:80-123`); `fetchDaySummary(fromIso, toIso)`
@@ -389,9 +390,9 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Key UI:** Header with live counts, then the shared `EventLog` component. Empty state distinguishes "no data yet" from "no matches for filter". Only Critical and Important events appear (context filters Normal/Background at ingestion).
 
 ### ReportScreen
-- **Reads:** `daySummary` (the day-scoped snapshot from `GET /readings/day`), `currentData`, `aiRecommendation`, `patientId`, `refreshDaySummary` (`app/screens/ReportScreen.js:17`); `useFocusEffect` calls `refreshDaySummary()` on every focus (`:21-26`). The session-scoped `sessionStats`/`sleepTimeline` are no longer read here — Home/Alerts still use the persisted seed.
+- **Reads:** `daySummary` (the day-scoped snapshot from `GET /readings/day`), `currentData`, `aiRecommendation`, `patientId`, `refreshDaySummary` (`app/screens/ReportScreen.js:17`); `useFocusEffect` calls `refreshDaySummary()` on every focus (`:21-25`). The session-scoped `sessionStats`/`sleepTimeline` are no longer read here — Home/Alerts still use the persisted seed.
 - **Key UI:** title `EXPORT_SHEET_TEXT.session.title` (**Sleep report**) with subtitle `Today · N readings`; summary cards from `daySummary.stats`; per-tier bar rows (TierBar) and stacked proportional bar from `daySummary.stats` (`total` defaults to 1 to avoid division by zero); HR Min/Avg/Max from `daySummary.vitals.heartRate`; SpO2/HR timelines from `daySummary.readings` downsampled to ≤180 rows (`downsample`, `:311`); the Current SpO2 / HR / tier cards still come from `currentData` with the `Waiting...` placeholder rule (`:29`).
-- **Export:** "Export PDF" opens `components/ReportExportSheet`; the day row (sheet key `session`, `EXPORT_SHEET_TEXT.session` copy) and the unchanged nightly pattern row each carry Share + Save. Share delegates to `exportSleepReport` / `exportPatternReport` (`expo-print` HTML → PDF → OS share sheet); Save (Android) builds the same PDF and downloads it via `services/saveToDevice` (SAF folder grant persisted in `AsyncStorage`). The day row passes `scopeLabel: 'Today'`, the local `HH:MM → HH:MM` window label and the full `daySummary` snapshot (`app/screens/ReportScreen.js:97-116`) to the single builder `buildSleepReportPdf` / `exportSleepReport` (`app/services/exportSessionReport.js:76-270`; `SLEEP_REPORT_TEXT`, `app/config/displayText.js:191-199`): Summary cards **Critical Events / Moderate Events / Low Priority Readings / Background** and tier distribution via `TIER_LONG_LABELS` (`displayText.js:20-25`), sessions table, QoS topic table (raw `sleep/important`, `sleep/normal` topics) followed by the sleep-only note (`:247`), the **Measured readings** table with the truncation note when `truncated` (`:172-179`), and the `DISCLAIMER` footer.
+- **Export:** "Export PDF" opens `components/ReportExportSheet`; the day row (sheet key `session`, `EXPORT_SHEET_TEXT.session` copy) and the unchanged nightly pattern row each carry Share + Save. Share delegates to `exportSleepReport` / `exportPatternReport` (`expo-print` HTML → PDF → OS share sheet); Save (Android) builds the same PDF and downloads it via `services/saveToDevice` (SAF folder grant persisted in `AsyncStorage`). The day row passes `scopeLabel: 'Today'`, the local `HH:MM → HH:MM` window label and the full `daySummary` snapshot (`app/screens/ReportScreen.js:97-110`) to the single builder `buildSleepReportPdf` / `exportSleepReport` (`app/services/exportSessionReport.js:76-270`; `SLEEP_REPORT_TEXT`, `app/config/displayText.js:191-199`): Summary cards **Critical Events / Moderate Events / Low Priority Readings / Background** and tier distribution via `TIER_LONG_LABELS` (`displayText.js:20-25`), sessions table, QoS topic table (raw `sleep/important`, `sleep/normal` topics) followed by the sleep-only note (`:247`), the **Measured readings** table with the truncation note when `truncated` (`:172-179`), and the `DISCLAIMER` footer.
 
 ### NetworkScreen
 - **Reads:** `networkStats`, `sessionStats`, `latencyStats`
