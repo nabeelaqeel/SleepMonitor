@@ -8,7 +8,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import VitalCard from '../components/VitalCard';
 import { useSleep } from '../context/SleepContext';
 import {
-  tierLongLabel, aiBandLabel, DISCLAIMER,
+  tierLongLabel, tierShortLabel, aiBandLabel, DISCLAIMER, DAY_TEXT,
 } from '../config/displayText';
 
 const TIER_CONFIG = {
@@ -33,15 +33,24 @@ const NO_DATA_TIER  = {
   label: '—', dot: NO_DATA_COLOR,
 };
 
+const DAY_TIER_KEYS = ['Critical', 'Important', 'Normal', 'Background'];
+const DAY_VITALS = [
+  { key: 'spo2',      label: DAY_TEXT.spo2Label },
+  { key: 'heartRate', label: DAY_TEXT.hrLabel },
+  { key: 'hrv',       label: DAY_TEXT.hrvLabel },
+];
+
 export default function HomeScreen() {
   const {
-    currentData, spo2History, aiRecommendation, networkStats, refreshLatestReading,
+    currentData, spo2History, aiRecommendation, networkStats,
+    daySummary, refreshDaySummary, refreshLatestReading,
   } = useSleep();
 
   useFocusEffect(
     useCallback(() => {
       refreshLatestReading();
-    }, [refreshLatestReading])
+      refreshDaySummary();
+    }, [refreshLatestReading, refreshDaySummary])
   );
 
   // MQTT socket state from the connectMQTT status callback (SleepContext);
@@ -64,6 +73,8 @@ export default function HomeScreen() {
                   : currentData.hrv < 20 ? '#fbbf24' : '#4ade80';
   const sparkMin  = noData ? null : Math.min(...spo2History);
   const sparkMax  = noData ? null : Math.max(...spo2History);
+  const dayStats  = daySummary.stats;
+  const dayEmpty  = dayStats.total === 0;
 
   return (
     <SafeAreaView style={styles.container}>
@@ -112,6 +123,49 @@ export default function HomeScreen() {
         {currentData.reason !== '' && (
           <Text style={styles.reasonText}>{currentData.reason}</Text>
         )}
+
+        {/* Today strip — day-scoped tier counts and vitals (GET /readings/day + live bumps) */}
+        <Text style={styles.sectionLabel}>{DAY_TEXT.title}</Text>
+        <View style={styles.dayCard}>
+          {dayEmpty ? (
+            <Text style={[styles.dayEmptyText, { color: NO_DATA_COLOR }]}>
+              {DAY_TEXT.empty}
+            </Text>
+          ) : (
+            <>
+              <Text style={styles.dayTotal}>
+                {`${dayStats.total} ${DAY_TEXT.readingsUnit}`}
+              </Text>
+              <View style={styles.dayTierRow}>
+                {DAY_TIER_KEYS.map((tierKey) => (
+                  <View
+                    key={tierKey}
+                    style={[styles.dayTierChip, { borderColor: TIER_CONFIG[tierKey].border }]}
+                  >
+                    <Text style={[styles.dayTierCount, { color: TIER_CONFIG[tierKey].text }]}>
+                      {dayStats[tierKey.toLowerCase()]}
+                    </Text>
+                    <Text style={styles.dayTierLabel}>{tierShortLabel(tierKey)}</Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+          <View style={styles.dayVitals}>
+            {DAY_VITALS.map(({ key, label }) => {
+              const metric = daySummary.vitals[key];
+              const hasValue = !dayEmpty && metric != null && metric.min != null;
+              return (
+                <View key={key} style={styles.dayVitalRow}>
+                  <Text style={styles.dayVitalLabel}>{label}</Text>
+                  <Text style={[styles.dayVitalValue, !hasValue && { color: NO_DATA_COLOR }]}>
+                    {hasValue ? rangeText(metric) : DAY_TEXT.emptyValue}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        </View>
 
         {/* Vitals grid */}
         <Text style={styles.sectionLabel}>Current readings</Text>
@@ -193,6 +247,12 @@ export default function HomeScreen() {
   );
 }
 
+function rangeText(metric) {
+  return [metric.min, metric.avg, metric.max]
+    .map((value) => (value == null ? DAY_TEXT.emptyValue : value))
+    .join(DAY_TEXT.rangeSeparator);
+}
+
 function SparkLine({ data }) {
   const max   = Math.max(...data);
   const min   = Math.min(...data);
@@ -245,6 +305,29 @@ const styles = StyleSheet.create({
   tierLabel:   { fontSize: 13, fontWeight: '700', flex: 1 },
   tierTime:    { fontSize: 12, opacity: 0.7 },
   reasonText:  { fontSize: 11, color: '#555', marginBottom: 16, fontStyle: 'italic' },
+  dayCard: {
+    backgroundColor: '#13131f', borderRadius: 12,
+    padding: 14, marginBottom: 22,
+    borderWidth: 0.5, borderColor: '#1e1e30',
+  },
+  dayEmptyText: { fontSize: 12 },
+  dayTotal: { fontSize: 12, color: '#9ca3af', fontWeight: '600', marginBottom: 8 },
+  dayTierRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  dayTierChip: {
+    flexDirection: 'row', alignItems: 'center', gap: 4,
+    borderRadius: 8, borderWidth: 0.5,
+    paddingVertical: 2, paddingHorizontal: 6,
+  },
+  dayTierCount: { fontSize: 12, fontWeight: '700' },
+  dayTierLabel: { fontSize: 10, color: '#9ca3af' },
+  dayVitals: {
+    marginTop: 10, paddingTop: 10,
+    borderTopWidth: 0.5, borderTopColor: '#1e1e30',
+    gap: 6,
+  },
+  dayVitalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  dayVitalLabel: { fontSize: 11, color: '#9ca3af' },
+  dayVitalValue: { fontSize: 11, color: '#fff' },
   assessmentCard: {
     backgroundColor: '#13131f', borderRadius: 12,
     padding: 14, marginBottom: 12,

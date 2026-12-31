@@ -93,6 +93,18 @@ export const QOS_LEVEL_TEXT = {
   },
 };
 
+// Day-scoped Home strip (GET /readings/day); per-tier labels reuse tierShortLabel.
+export const DAY_TEXT = {
+  title: 'Today',
+  empty: 'No readings yet today',
+  readingsUnit: 'readings',
+  spo2Label: 'SpO2',
+  hrLabel: 'Heart rate',
+  hrvLabel: 'HRV',
+  rangeSeparator: ' / ',
+  emptyValue: '—',
+};
+
 export const DISCLAIMER = {
   footer:
     '⚠️ Research prototype — not a medical device. Guidance only; consult a clinician for medical concerns.',
