@@ -24,9 +24,9 @@ class CollectorView extends WatchUi.View {
     private const MAX_PENDING = 120;
     private const NO_RR_HINT_MS = 30000;
 
-    private const MODE_COLLECTING = "COLLECTING";
-    private const MODE_PAIR_REQUEST = "PAIR_REQUEST";
-    private const MODE_PAIR_WAIT = "PAIR_WAIT";
+    private const MODE_COLLECTING = 0;
+    private const MODE_PAIR_REQUEST = 1;
+    private const MODE_PAIR_WAIT = 2;
     private const PAIR_TICK_MS = 1000;
     private const PAIR_REQUEST_RETRY_MS = 30000;
     private const PAIR_POLL_MS = 5000;
@@ -75,7 +75,7 @@ class CollectorView extends WatchUi.View {
     private var _lastMotion as Float = 0.0;
 
     private var _state as String = "READY";
-    private var _mode as String = MODE_COLLECTING;
+    private var _mode as Number = MODE_COLLECTING;
 
     private var _token as String = "";
     private var _deviceId as String = "";
@@ -351,7 +351,7 @@ class CollectorView extends WatchUi.View {
         if (_pending.size() >= MAX_PENDING) {
             var dropped = _pending[0] as Dictionary;
             var droppedKind = dropped[:kind] as String;
-            if (droppedKind == "sess") {
+            if (droppedKind.equals("sess")) {
                 System.println(Lang.format("DROP sess=$1$", [dropped[:event] as String]));
             } else {
                 System.println(Lang.format("DROP seq=$1$", [dropped[:seq] as Number]));
@@ -388,7 +388,7 @@ class CollectorView extends WatchUi.View {
             "deviceId" => deviceId,
             "event" => event
         } as Dictionary;
-        if (event == "end") {
+        if (event.equals("end")) {
             params["totalReadings"] = totalReadings;
         }
         if (token.length() > 0) {
@@ -448,7 +448,7 @@ class CollectorView extends WatchUi.View {
             var ms = now - _inFlightStartMs;
             _hasCode = true;
             _lastCode = -1;
-            if (kind == "sess") {
+            if (kind.equals("sess")) {
                 System.println(Lang.format("SESSPOST event=$1$ code=$2$ ms=$3$", [ev, -1, ms]));
             } else {
                 System.println(Lang.format("POST seq=$1$ code=$2$ ms=$3$", [seq, -1, ms]));
@@ -468,19 +468,19 @@ class CollectorView extends WatchUi.View {
         _inFlight = false;
         _hasCode = true;
         _lastCode = responseCode;
-        if (kind == "pair_req") {
+        if (kind.equals("pair_req")) {
             _onPairRequestResponse(responseCode, data, now);
             WatchUi.requestUpdate();
             return;
         }
-        if (kind == "pair_claim") {
+        if (kind.equals("pair_claim")) {
             _onPairClaimResponse(responseCode, data, now);
             WatchUi.requestUpdate();
             return;
         }
         var seq = _inFlightSeq;
         var ev = _inFlightEvent;
-        if (kind == "sess") {
+        if (kind.equals("sess")) {
             System.println(Lang.format("SESSPOST event=$1$ code=$2$ ms=$3$", [ev, responseCode, ms]));
         } else {
             System.println(Lang.format("POST seq=$1$ code=$2$ ms=$3$", [seq, responseCode, ms]));
@@ -494,7 +494,7 @@ class CollectorView extends WatchUi.View {
             if (_pending.size() > 0) {
                 _pending.remove(_pending[0]);
             }
-            if (kind == "row") {
+            if (kind.equals("row")) {
                 _sent += 1;
             }
             _backoffMs = RETRY_MS;
@@ -578,7 +578,10 @@ class CollectorView extends WatchUi.View {
 
     private function _cleanBase(raw as String) as String {
         var s = raw;
-        while (s.length() > 0 && s.substring(s.length() - 1, s.length()) == "/") {
+        while (
+            s.length() > 0
+            && (s.substring(s.length() - 1, s.length()) as String).equals("/")
+        ) {
             s = s.substring(0, s.length() - 1) as String;
         }
         return s;
@@ -843,7 +846,10 @@ class CollectorView extends WatchUi.View {
             var token = _dictString(dict, "token");
             var endpoint = _dictString(dict, "endpoint");
             var sessionEndpoint = _dictString(dict, "sessionEndpoint");
-            if (status == "claimed" && deviceId.length() > 0 && token.length() > 0) {
+            if (
+                status.equals("claimed") && deviceId.length() > 0
+                && token.length() > 0
+            ) {
                 if (endpoint.length() == 0) {
                     endpoint = _apiBase + "/ciq/reading";
                 }
