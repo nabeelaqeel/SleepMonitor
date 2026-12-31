@@ -1594,6 +1594,131 @@ def latest_patient_session(patient_id: str) -> dict | None:
     }
 
 
+DAY_READINGS_LIMIT = 2000
+DAY_WINDOW_MAX_SPAN = timedelta(hours=48)
+
+
+def patient_day_summary(patient_id: str, start: datetime, end: datetime) -> dict:
+    """One patient's readings and aggregates for the half-open [start, end) window.
+
+    Every query scopes both readings and their sessions to the caller so a
+    cross-patient or unlinked row never counts or leaks. `stats`/`vitals`
+    cover all in-window rows while `readings` is capped at the earliest
+    DAY_READINGS_LIMIT rows; `truncated` flags the short page.
+    """
+    limit = DAY_READINGS_LIMIT
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE r.tier = 'Critical'),
+                COUNT(*) FILTER (WHERE r.tier = 'Important'),
+                COUNT(*) FILTER (WHERE r.tier = 'Normal'),
+                COUNT(*) FILTER (WHERE r.tier = 'Background'),
+                MIN(r.spo2), AVG(r.spo2), MAX(r.spo2),
+                MIN(r.heart_rate), AVG(r.heart_rate), MAX(r.heart_rate),
+                MIN(r.hrv), AVG(r.hrv), MAX(r.hrv)
+            FROM readings r
+            JOIN sessions s
+              ON s.session_id = r.session_id
+             AND s.patient_id = %s::uuid
+            WHERE r.patient_id = %s::uuid
+              AND r.ts >= %s AND r.ts < %s
+            """,
+            (patient_id, patient_id, start, end),
+        )
+        (
+            critical, important, normal, background,
+            spo2_min, spo2_avg, spo2_max,
+            hr_min, hr_avg, hr_max,
+            hrv_min, hrv_avg, hrv_max,
+        ) = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT r.session_id::text, s.started_at, s.ended_at, COUNT(*)
+            FROM readings r
+            JOIN sessions s
+              ON s.session_id = r.session_id
+             AND s.patient_id = %s::uuid
+            WHERE r.patient_id = %s::uuid
+              AND r.ts >= %s AND r.ts < %s
+            GROUP BY r.session_id, s.started_at, s.ended_at
+            ORDER BY s.started_at ASC, r.session_id ASC
+            """,
+            (patient_id, patient_id, start, end),
+        )
+        session_rows = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT r.seq, r.session_id::text, r.ts, r.published_at, r.tier,
+                   r.spo2, r.heart_rate, r.hrv, r.motion
+            FROM readings r
+            JOIN sessions s
+              ON s.session_id = r.session_id
+             AND s.patient_id = %s::uuid
+            WHERE r.patient_id = %s::uuid
+              AND r.ts >= %s AND r.ts < %s
+            ORDER BY r.ts ASC, r.seq ASC
+            LIMIT %s
+            """,
+            (patient_id, patient_id, start, end, limit),
+        )
+        reading_rows = cur.fetchall()
+
+    def metric(low, avg, high) -> dict:
+        return {
+            "min": _plain_float(low),
+            "avg": round(float(avg), 1) if avg is not None else None,
+            "max": _plain_float(high),
+        }
+
+    total = critical + important + normal + background
+    readings = [
+        {
+            "seq": seq,
+            "sessionId": session_id,
+            "ts": _utc_iso(ts),
+            "publishedAt": _epoch_ms(published_at),
+            "tier": tier,
+            "spo2": _plain_float(spo2),
+            "heartRate": _plain_float(heart_rate),
+            "hrv": _plain_float(hrv),
+            "motion": _plain_float(motion),
+        }
+        for (seq, session_id, ts, published_at, tier,
+             spo2, heart_rate, hrv, motion) in reading_rows
+    ]
+    return {
+        "window": {"from": _utc_iso(start), "to": _utc_iso(end)},
+        "stats": {
+            "critical": critical,
+            "important": important,
+            "normal": normal,
+            "background": background,
+            "total": total,
+        },
+        "vitals": {
+            "spo2": metric(spo2_min, spo2_avg, spo2_max),
+            "heartRate": metric(hr_min, hr_avg, hr_max),
+            "hrv": metric(hrv_min, hrv_avg, hrv_max),
+        },
+        "sessions": [
+            {
+                "sessionId": session_id,
+                "startedAt": _utc_iso(started_at),
+                "endedAt": _utc_iso(ended_at),
+                "readings": count,
+            }
+            for (session_id, started_at, ended_at, count) in session_rows
+        ],
+        "readings": readings,
+        "truncated": total > len(readings),
+        "totalReadings": total,
+    }
+
+
 # ── Admin (system-operator) queries ────────────────────────────
 # Every /admin/* endpoint routes through these; like the user-scoped ones
 # above they never return password_hash in a shaped response.

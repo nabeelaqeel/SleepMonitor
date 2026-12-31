@@ -55,18 +55,19 @@ import os
 import socket
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from cryptography.fernet import Fernet
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
 
 from api import config
 from api.ciq import router as ciq_router
 from api.db import (
+    DAY_WINDOW_MAX_SPAN,
     DEMO_SEEDING_ENABLED,
     bind_device,
     create_user,
@@ -90,6 +91,7 @@ from api.db import (
     list_recent_qos_sessions,
     list_users,
     list_watches,
+    patient_day_summary,
     unlink_doctor,
     update_user_name,
     update_user_password,
@@ -612,6 +614,37 @@ def latest_readings(authorization: str = Header(default="")):
             status_code=403, detail="Only patients view their latest readings"
         )
     return {"session": latest_patient_session(str(claims["sub"]))}
+
+
+@app.get("/readings/day")
+def readings_day(
+    from_: Annotated[datetime, Query(alias="from")],
+    to: Annotated[datetime, Query(alias="to")],
+    authorization: str = Header(default=""),
+):
+    """The calling patient's readings and aggregates in a bounded window.
+
+    The half-open [from, to) window keeps adjacent days from double-counting
+    a boundary reading; `readings` is capped while stats cover the full window.
+    """
+    claims = require_bearer(authorization)
+    if claims.get("role") != "patient":
+        raise HTTPException(
+            status_code=403, detail="Only patients view their day readings"
+        )
+    for value in (from_, to):
+        if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+            raise HTTPException(
+                status_code=422,
+                detail="from and to must be timezone-aware ISO-8601",
+            )
+    q_from = from_.astimezone(UTC)
+    q_to = to.astimezone(UTC)
+    if q_from >= q_to:
+        raise HTTPException(status_code=422, detail="from must be earlier than to")
+    if q_to - q_from > DAY_WINDOW_MAX_SPAN:
+        raise HTTPException(status_code=422, detail="window must be 48 hours or less")
+    return patient_day_summary(str(claims["sub"]), q_from, q_to)
 
 
 @app.put("/garmin/key")

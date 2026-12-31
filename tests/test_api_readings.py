@@ -343,3 +343,175 @@ def test_readings_cap_keeps_newest_500_ascending_with_full_stats(pg):
         "critical": 0, "important": 0, "normal": 501, "background": 0,
         "total": 501,
     }
+
+
+DAY_FROM = "2026-12-31T16:00:00Z"
+DAY_TO = "2027-01-01T15:00:00Z"
+DAY_READING_KEYS = {
+    "seq", "sessionId", "ts", "publishedAt", "tier", "spo2", "heartRate",
+    "hrv", "motion",
+}
+
+
+def get_day(headers: dict, from_iso: str, to_iso: str):
+    return client.get(
+        "/readings/day",
+        params={"from": from_iso, "to": to_iso},
+        headers=headers,
+    )
+
+
+def test_day_requires_bearer_and_forbids_other_roles(pg):
+    for headers in ({}, {"Authorization": "Bearer not-a-jwt"}):
+        r = get_day(headers, DAY_FROM, DAY_TO)
+        assert r.status_code == 401
+
+    doctor_headers, _ = register_and_login(pg, "doctor")
+    r = get_day(doctor_headers, DAY_FROM, DAY_TO)
+    assert r.status_code == 403
+    assert "patients" in r.json()["detail"].lower()
+
+    r = get_day(_auth(admin_token(pg)), DAY_FROM, DAY_TO)
+    assert r.status_code == 403
+    assert "patients" in r.json()["detail"].lower()
+
+
+def test_day_empty_window(pg):
+    headers, _ = register_and_login(pg, "patient")
+    r = get_day(headers, DAY_FROM, DAY_TO)
+    assert r.status_code == 200
+    body = r.json()
+    assert set(body) == {
+        "window", "stats", "vitals", "sessions", "readings", "truncated",
+        "totalReadings",
+    }
+    window_from = datetime.fromisoformat(body["window"]["from"])
+    window_to = datetime.fromisoformat(body["window"]["to"])
+    assert window_from == datetime(2026, 12, 31, 16, 0, tzinfo=UTC)
+    assert window_from.utcoffset() == timedelta(0)
+    assert window_to == datetime(2027, 1, 1, 15, 0, tzinfo=UTC)
+    assert window_to.utcoffset() == timedelta(0)
+    assert body["stats"] == {
+        "critical": 0, "important": 0, "normal": 0, "background": 0,
+        "total": 0,
+    }
+    for metric in body["vitals"].values():
+        assert metric == {"min": None, "avg": None, "max": None}
+    assert body["sessions"] == []
+    assert body["readings"] == []
+    assert body["truncated"] is False
+    assert body["totalReadings"] == 0
+
+
+def test_day_window_counts_vitals_sessions_order_and_isolation(pg):
+    headers_a, patient_a = register_and_login(pg, "patient")
+    _, patient_b = register_and_login(pg, "patient")
+    window_from = datetime(2026, 12, 31, 16, 0, tzinfo=UTC)
+    window_to = datetime(2027, 1, 1, 15, 0, tzinfo=UTC)
+
+    s1_start = datetime(2026, 12, 31, 17, 0, tzinfo=UTC)
+    s2_start = datetime(2026, 12, 31, 20, 0, tzinfo=UTC)
+    s1 = add_session(pg, patient_a, s1_start)
+    s2 = add_session(pg, patient_a, s2_start)
+
+    add_reading(pg, s1, patient_a, 1,
+                datetime(2026, 12, 31, 17, 0, 1, tzinfo=UTC),
+                tier="Normal", spo2=97.5, heart_rate=63.0, hrv=42.0)
+    add_reading(pg, s1, patient_a, 2,
+                datetime(2026, 12, 31, 17, 0, 2, tzinfo=UTC),
+                tier="Important", spo2=90.0, heart_rate=110.0, hrv=30.0)
+    add_reading(pg, s2, patient_a, 3,
+                datetime(2026, 12, 31, 20, 0, 1, tzinfo=UTC),
+                tier="Background", spo2=98.0, heart_rate=60.0, hrv=45.0)
+    add_reading(pg, s2, patient_a, 4,
+                datetime(2026, 12, 31, 20, 0, 2, tzinfo=UTC),
+                tier="Critical", spo2=84.0, heart_rate=127.0, hrv=23.0)
+
+    # Out-of-window boundary rows and another patient's in-window row must
+    # never count or appear.
+    early_session = add_session(pg, patient_a, window_from - timedelta(hours=2))
+    add_reading(pg, early_session, patient_a, 90,
+                datetime(2026, 12, 31, 15, 59, 59, tzinfo=UTC),
+                tier="Critical", spo2=80.0, heart_rate=130.0, hrv=20.0)
+    add_reading(pg, s2, patient_a, 91, window_to,
+                tier="Critical", spo2=81.0, heart_rate=129.0, hrv=21.0)
+    b_session = add_session(pg, patient_b, window_from)
+    add_reading(pg, b_session, patient_b, 92, window_from + timedelta(hours=1),
+                tier="Critical", spo2=82.0, heart_rate=128.0, hrv=22.0)
+
+    r = get_day(headers_a, DAY_FROM, DAY_TO)
+    assert r.status_code == 200
+    body = r.json()
+
+    assert body["stats"] == {
+        "critical": 1, "important": 1, "normal": 1, "background": 1,
+        "total": 4,
+    }
+    assert body["vitals"]["spo2"] == {"min": 84.0, "avg": 92.4, "max": 98.0}
+    assert body["vitals"]["heartRate"] == {
+        "min": 60.0, "avg": 90.0, "max": 127.0,
+    }
+    assert body["vitals"]["hrv"] == {"min": 23.0, "avg": 35.0, "max": 45.0}
+
+    sessions = body["sessions"]
+    assert [entry["sessionId"] for entry in sessions] == [s1, s2]
+    assert [entry["readings"] for entry in sessions] == [2, 2]
+    assert [datetime.fromisoformat(entry["startedAt"]) for entry in sessions] == [
+        s1_start, s2_start,
+    ]
+    assert all(entry["endedAt"] is None for entry in sessions)
+
+    readings = body["readings"]
+    assert [entry["seq"] for entry in readings] == [1, 2, 3, 4]
+    assert all(set(entry) == DAY_READING_KEYS for entry in readings)
+    assert [entry["sessionId"] for entry in readings] == [s1, s1, s2, s2]
+    assert [datetime.fromisoformat(entry["ts"]) for entry in readings] == [
+        datetime(2026, 12, 31, 17, 0, 1, tzinfo=UTC),
+        datetime(2026, 12, 31, 17, 0, 2, tzinfo=UTC),
+        datetime(2026, 12, 31, 20, 0, 1, tzinfo=UTC),
+        datetime(2026, 12, 31, 20, 0, 2, tzinfo=UTC),
+    ]
+    assert body["truncated"] is False
+    assert body["totalReadings"] == 4
+
+
+def test_day_truncation_keeps_full_stats(pg, monkeypatch):
+    headers, patient_id = register_and_login(pg, "patient")
+    session_id = add_session(
+        pg, patient_id, datetime(2026, 12, 31, 17, 0, tzinfo=UTC)
+    )
+    add_reading(pg, session_id, patient_id, 1,
+                datetime(2026, 12, 31, 17, 0, 1, tzinfo=UTC),
+                tier="Normal", spo2=97.0)
+    add_reading(pg, session_id, patient_id, 2,
+                datetime(2026, 12, 31, 17, 0, 2, tzinfo=UTC),
+                tier="Normal", spo2=96.0)
+    add_reading(pg, session_id, patient_id, 3,
+                datetime(2026, 12, 31, 17, 0, 3, tzinfo=UTC),
+                tier="Critical", spo2=84.0)
+
+    monkeypatch.setattr("api.db.DAY_READINGS_LIMIT", 2)
+    r = get_day(headers, DAY_FROM, DAY_TO)
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["readings"]) == 2
+    assert [entry["seq"] for entry in body["readings"]] == [1, 2]
+    assert body["truncated"] is True
+    assert body["totalReadings"] == 3
+    assert body["stats"] == {
+        "critical": 1, "important": 0, "normal": 2, "background": 0,
+        "total": 3,
+    }
+
+
+def test_day_window_validation_422(pg):
+    headers, _ = register_and_login(pg, "patient")
+    cases = [
+        ("2026-12-31T16:00:00Z", "2026-12-31T16:00:00Z"),
+        ("2027-01-01T15:00:00Z", "2026-12-31T16:00:00Z"),
+        ("2026-12-31T16:00:00Z", "2027-01-02T16:00:01Z"),
+        ("2026-12-31T16:00:00", "2027-01-01T15:00:00Z"),
+    ]
+    for from_iso, to_iso in cases:
+        r = get_day(headers, from_iso, to_iso)
+        assert r.status_code == 422, (from_iso, to_iso)
