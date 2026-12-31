@@ -145,7 +145,8 @@ export default function ReportScreen() {
       icon: 'clipboard-pulse-outline',
       title: EXPORT_SHEET_TEXT.session.title,
       subtitle: EXPORT_SHEET_TEXT.session.subtitle,
-      enabled: true,
+      enabled: dayStats.total > 0,
+      reason: EXPORT_SHEET_TEXT.session.unavailable,
       actions: deliveryActions('session', handleShareSession, handleSaveSession),
     },
     {
@@ -307,7 +308,7 @@ export default function ReportScreen() {
   );
 }
 
-// Keeps charts light on a full day — every step-th row, never more than max.
+// Full-day series is too heavy to render bar-by-bar.
 function downsample(rows, max = 180) {
   if (!Array.isArray(rows) || rows.length <= max) return Array.isArray(rows) ? rows : [];
   const step = Math.ceil(rows.length / max);

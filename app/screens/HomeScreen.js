@@ -33,7 +33,7 @@ const NO_DATA_TIER  = {
   label: '—', dot: NO_DATA_COLOR,
 };
 
-const DAY_TIER_KEYS = ['Critical', 'Important', 'Normal', 'Background'];
+const DAY_TIER_KEYS = Object.keys(TIER_CONFIG);
 const DAY_VITALS = [
   { key: 'spo2',      label: DAY_TEXT.spo2Label, unit: DAY_TEXT.spo2Unit },
   { key: 'heartRate', label: DAY_TEXT.hrLabel,   unit: DAY_TEXT.hrUnit },
@@ -124,7 +124,6 @@ export default function HomeScreen() {
           <Text style={styles.reasonText}>{currentData.reason}</Text>
         )}
 
-        {/* Today strip — day-scoped tier counts and vitals (GET /readings/day + live bumps) */}
         <Text style={styles.sectionLabel}>{DAY_TEXT.title}</Text>
         <View style={styles.dayCard}>
           {dayEmpty ? (

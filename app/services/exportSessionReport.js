@@ -85,6 +85,7 @@ export async function buildSleepReportPdf({
   currentData,
   patientName,
   patientId,
+  measuredOnly = true,
 }) {
   const T = SLEEP_REPORT_TEXT;
   const now = new Date().toLocaleString();
@@ -161,17 +162,21 @@ export async function buildSleepReportPdf({
 
   const readingRowsHtml = rows.map((row, i) => `
   <tr style="background:${i % 2 === 0 ? '#f9f9f9' : '#fff'}">
-    <td>${rowDisplayTime(row)}</td>
+    <td>${escapeHtml(rowDisplayTime(row))}</td>
     <td style="color:${spo2Color(row.spo2)};font-weight:600">${cellText(row.spo2, '%')}</td>
     <td>${cellText(row.heartRate, ' bpm')}</td>
     <td>${cellText(row.hrv)}</td>
-    <td style="color:${tierColor(row.tier)}">${TIER_LONG_LABELS[row.tier] || row.tier || '--'}</td>
+    <td style="color:${tierColor(row.tier)}">${escapeHtml(TIER_LONG_LABELS[row.tier] || row.tier || '--')}</td>
   </tr>`).join('');
+
+  const truncationNote = truncated
+    ? (measuredOnly ? T.truncationNote : T.liveTruncationNote)(rows.length, reportedTotal || effectiveTotal)
+    : '';
 
   const readingsHtml = `
 <h2>${T.readingsHeading}</h2>
 ${rows.length > 0
-  ? `${truncated ? `<p class="note">${T.truncationNote(rows.length, reportedTotal || effectiveTotal)}</p>` : ''}
+  ? `${truncated ? `<p class="note">${truncationNote}</p>` : ''}
 <table>
   <tr><th>Time</th><th>SpO2</th><th>Heart Rate</th><th>HRV</th><th>Tier</th></tr>
   ${readingRowsHtml}
@@ -226,7 +231,7 @@ ${metricCardsHtml}
   <div class="card">
     <div class="card-label">Current Tier</div>
     <div class="card-value" style="font-size:16px">
-      <span class="badge ${currentTierBadge}">${currentTierLabel}</span>
+      <span class="badge ${currentTierBadge}">${escapeHtml(currentTierLabel)}</span>
     </div>
   </div>
 </div>
@@ -244,7 +249,7 @@ ${sessionTableHtml}
   <tr><td>patient/${topicPatient}/sleep/normal</td><td>QoS 0 — Best effort</td><td>${count('normal')}</td></tr>
   <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/background</td><td>QoS 0 — Best effort</td><td>${count('background')}</td></tr>
 </table>
-<p class="note">${T.sleepOnlyNote}</p>
+<p class="note">${measuredOnly ? T.sleepOnlyNote : T.liveStatsNote}</p>
 
 ${readingsHtml}
 

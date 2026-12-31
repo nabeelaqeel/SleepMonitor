@@ -26,7 +26,7 @@ export function canSaveToDevice() {
 }
 
 // Extension-free base name — SAF derives ".pdf" from the mimeType, and dots
-// confuse the DocumentsProvider. e.g. SleepMonitor-SessionReport-2026-11-08_15-32
+// confuse the DocumentsProvider. e.g. SleepMonitor-SleepReport-2026-11-08_15-32
 export function pdfBaseName(kind, when = new Date()) {
   const pad = n => String(n).padStart(2, '0');
   const stamp = `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}`

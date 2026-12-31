@@ -187,12 +187,14 @@ export const EXPORT_SHEET_TEXT = {
   },
 };
 
-// Sleep report PDF copy (measured day data; periodic statistics are not stored).
+// Sleep report PDF copy (patient day report + doctor live-session copy).
 export const SLEEP_REPORT_TEXT = {
   title:          'Sleep Report',
   emptyReadings:  'No measured readings in this window.',
   sleepOnlyNote:  'Sleep (measured) data only — periodic statistics messages are excluded because they are not stored.',
+  liveStatsNote:  'Counts are the publisher’s live session statistics and include periodic statistics messages.',
   truncationNote: (shown, total) => `Showing the first ${shown} of ${total} measured readings.`,
+  liveTruncationNote: (shown, total) => `Showing the last ${shown} of ${total} session readings.`,
   sessionsHeading: 'Sessions contributing',
   readingsHeading: 'Measured readings',
   qosHeading:     'QoS transmission summary',

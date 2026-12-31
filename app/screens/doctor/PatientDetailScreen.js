@@ -185,17 +185,20 @@ export default function PatientDetailScreen({ route }) {
     }
   };
 
+  const liveReadings = liveState?.sleepTimeline || [];
+  const liveTotal = liveState?.sessionStats?.total ?? 0;
   const sessionArgs = {
     scopeLabel: 'Live session',
     windowLabel: '',
     stats: liveState?.sessionStats || EMPTY_SESSION_STATS,
     sessions: [],
-    readings: liveState?.sleepTimeline || [],
-    truncated: false,
-    totalReadings: liveState?.sessionStats?.total ?? 0,
+    readings: liveReadings,
+    truncated: liveReadings.length < liveTotal,
+    totalReadings: liveTotal,
     currentData: liveState?.currentData || EMPTY_CURRENT_DATA,
     patientName: patient.name,
     patientId: reportPatientId,
+    measuredOnly: false,
   };
 
   const handleShareSession = () =>
