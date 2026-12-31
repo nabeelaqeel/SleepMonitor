@@ -35,9 +35,9 @@ const NO_DATA_TIER  = {
 
 const DAY_TIER_KEYS = ['Critical', 'Important', 'Normal', 'Background'];
 const DAY_VITALS = [
-  { key: 'spo2',      label: DAY_TEXT.spo2Label },
-  { key: 'heartRate', label: DAY_TEXT.hrLabel },
-  { key: 'hrv',       label: DAY_TEXT.hrvLabel },
+  { key: 'spo2',      label: DAY_TEXT.spo2Label, unit: DAY_TEXT.spo2Unit },
+  { key: 'heartRate', label: DAY_TEXT.hrLabel,   unit: DAY_TEXT.hrUnit },
+  { key: 'hrv',       label: DAY_TEXT.hrvLabel,  unit: DAY_TEXT.hrvUnit },
 ];
 
 export default function HomeScreen() {
@@ -152,14 +152,14 @@ export default function HomeScreen() {
             </>
           )}
           <View style={styles.dayVitals}>
-            {DAY_VITALS.map(({ key, label }) => {
+            {DAY_VITALS.map(({ key, label, unit }) => {
               const metric = daySummary.vitals[key];
               const hasValue = !dayEmpty && metric != null && metric.min != null;
               return (
                 <View key={key} style={styles.dayVitalRow}>
                   <Text style={styles.dayVitalLabel}>{label}</Text>
                   <Text style={[styles.dayVitalValue, !hasValue && { color: NO_DATA_COLOR }]}>
-                    {hasValue ? rangeText(metric) : DAY_TEXT.emptyValue}
+                    {hasValue ? `${rangeText(metric)} ${unit}` : DAY_TEXT.emptyValue}
                   </Text>
                 </View>
               );

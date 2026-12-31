@@ -7,7 +7,7 @@ import ReportExportSheet from '../../components/ReportExportSheet';
 import { useSleep } from '../../context/SleepContext';
 import { useNow } from '../../hooks/useNow';
 import { pickLiveDevice } from './rosterLive';
-import { buildSessionReportPdf, exportSessionReport } from '../../services/exportSessionReport';
+import { buildSleepReportPdf, exportSleepReport } from '../../services/exportSessionReport';
 import { buildPatternReportPdf, exportPatternReport } from '../../services/exportPatternReport';
 import { canSaveToDevice, savePdfToDevice, SaveCancelledError } from '../../services/saveToDevice';
 import { tierLongLabel, tierShortLabel, aiBandLabel, OFFLINE_TIER_LABEL, topicDisplayLabel, EXPORT_SHEET_TEXT, DISCLAIMER } from '../../config/displayText';
@@ -186,18 +186,23 @@ export default function PatientDetailScreen({ route }) {
   };
 
   const sessionArgs = {
-    sessionStats: liveState?.sessionStats || EMPTY_SESSION_STATS,
+    scopeLabel: 'Live session',
+    windowLabel: '',
+    stats: liveState?.sessionStats || EMPTY_SESSION_STATS,
+    sessions: [],
+    readings: liveState?.sleepTimeline || [],
+    truncated: false,
+    totalReadings: liveState?.sessionStats?.total ?? 0,
     currentData: liveState?.currentData || EMPTY_CURRENT_DATA,
-    sleepTimeline: liveState?.sleepTimeline || [],
     patientName: patient.name,
     patientId: reportPatientId,
   };
 
   const handleShareSession = () =>
-    runExport('session-share', () => exportSessionReport(sessionArgs));
+    runExport('session-share', () => exportSleepReport(sessionArgs));
 
   const handleSaveSession = () =>
-    runExport('session-save', saveToDevice(() => buildSessionReportPdf(sessionArgs)));
+    runExport('session-save', saveToDevice(() => buildSleepReportPdf(sessionArgs)));
 
   const handleSharePattern = () =>
     runExport('pattern-share', () => exportPatternReport({

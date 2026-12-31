@@ -101,6 +101,9 @@ export const DAY_TEXT = {
   spo2Label: 'SpO2',
   hrLabel: 'Heart rate',
   hrvLabel: 'HRV',
+  spo2Unit: '%',
+  hrUnit: 'bpm',
+  hrvUnit: 'ms',
   rangeSeparator: ' / ',
   emptyValue: '—',
 };
@@ -167,9 +170,9 @@ export const EXPORT_SHEET_TEXT = {
   },
   saveToast: 'Report saved to your device',
   session: {
-    title:       'Live session report',
-    subtitle:    'What’s streaming now — tier counts, delivery reliability, timeline',
-    unavailable: 'No session recorded yet',
+    title:       'Sleep report',
+    subtitle:    'Today’s measured sleep data — tier counts, vitals, sessions and every stored reading',
+    unavailable: 'No day data yet',
   },
   pattern: {
     title:       'Sleep pattern report (nightly)',
@@ -177,6 +180,17 @@ export const EXPORT_SHEET_TEXT = {
     limitedDataSubtitle: 'Limited data — sparse night; lower-confidence guidance tier',
     unavailable: 'Nightly analysis hasn’t run yet',
   },
+};
+
+// Sleep report PDF copy (measured day data; periodic statistics are not stored).
+export const SLEEP_REPORT_TEXT = {
+  title:          'Sleep Report',
+  emptyReadings:  'No measured readings in this window.',
+  sleepOnlyNote:  'Sleep (measured) data only — periodic statistics messages are excluded because they are not stored.',
+  truncationNote: (shown, total) => `Showing the first ${shown} of ${total} measured readings.`,
+  sessionsHeading: 'Sessions contributing',
+  readingsHeading: 'Measured readings',
+  qosHeading:     'QoS transmission summary',
 };
 
 // Every string the nightly PDF shows; the finding templates receive numbers from the trained-model payload.

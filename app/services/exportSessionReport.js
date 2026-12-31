@@ -1,49 +1,182 @@
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import { DISCLAIMER, TIER_LONG_LABELS } from '../config/displayText';
+import { DISCLAIMER, SLEEP_REPORT_TEXT, TIER_LONG_LABELS } from '../config/displayText';
 import { pdfBaseName } from './saveToDevice';
 
-// Builds the live-session report as HTML → PDF; callers choose delivery (share
-// or silent download via saveToDevice). The doctor's copy names the patient via
-// the optional patientName / patientId.
-export async function buildSessionReportPdf({
-  sessionStats,
+// Single builder for the patient day report and the doctor's live-session copy;
+// callers choose delivery (share or silent download via saveToDevice). The
+// doctor's copy names the patient and carries no `vitals` — they are derived
+// from `readings` so both paths render the same min/avg/max cards.
+
+const TIERS = [
+  { key: 'critical',   label: TIER_LONG_LABELS.Critical,   color: '#dc2626', cardClass: 'color-critical',   unit: 'Events' },
+  { key: 'important',  label: TIER_LONG_LABELS.Important,  color: '#d97706', cardClass: 'color-important',  unit: 'Events' },
+  { key: 'normal',     label: TIER_LONG_LABELS.Normal,     color: '#16a34a', cardClass: 'color-normal',     unit: 'Readings' },
+  { key: 'background', label: TIER_LONG_LABELS.Background, color: '#6b7280', cardClass: 'color-gray',       unit: 'Readings' },
+];
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+// Accepts an ISO string (server rows) or epoch-ms (doctor live rows).
+function formatTime(ts) {
+  if (ts === null || ts === undefined) return '--:-- --';
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime())
+    ? '--:-- --'
+    : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function rowDisplayTime(row) {
+  return row.time ?? formatTime(row.ts);
+}
+
+// Doctor path passes no vitals — derive { min, avg, max } from finite reading values.
+function vitalsFromReadings(readings, key) {
+  const values = readings
+    .map(row => row?.[key])
+    .filter(value => typeof value === 'number' && Number.isFinite(value));
+  if (values.length === 0) return { min: null, avg: null, max: null };
+  const sum = values.reduce((a, b) => a + b, 0);
+  return {
+    min: values.reduce((a, b) => (b < a ? b : a)),
+    avg: Math.round((sum / values.length) * 10) / 10,
+    max: values.reduce((a, b) => (b > a ? b : a)),
+  };
+}
+
+function rangeText(metric, unit) {
+  const m = metric || {};
+  const parts = [m.min, m.avg, m.max]
+    .map(value => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '--'));
+  return parts.every(part => part === '--') ? '--' : `${parts.join(' / ')} ${unit}`;
+}
+
+function cellText(value, unit = '') {
+  return typeof value === 'number' && Number.isFinite(value) ? `${value}${unit}` : '--';
+}
+
+function spo2Color(spo2) {
+  if (typeof spo2 !== 'number' || !Number.isFinite(spo2)) return '#6b7280';
+  return spo2 < 90 ? '#dc2626' : spo2 < 95 ? '#d97706' : '#16a34a';
+}
+
+function tierColor(tier) {
+  if (tier === 'Critical') return '#dc2626';
+  if (tier === 'Important') return '#d97706';
+  if (tier === 'Normal') return '#16a34a';
+  return '#6b7280';
+}
+
+export async function buildSleepReportPdf({
+  scopeLabel,
+  windowLabel,
+  stats,
+  vitals,
+  sessions,
+  readings,
+  truncated,
+  totalReadings,
   currentData,
-  sleepTimeline,
   patientName,
   patientId,
 }) {
+  const T = SLEEP_REPORT_TEXT;
   const now = new Date().toLocaleString();
-  const total = sessionStats.total || 1;
-
-  const hrValues = sleepTimeline.map(d => d.heartRate);
-  const hrMin = hrValues.length ? Math.min(...hrValues) : '--';
-  const hrMax = hrValues.length ? Math.max(...hrValues) : '--';
-  const hrAvg = hrValues.length
-    ? Math.round(hrValues.reduce((a, b) => a + b, 0) / hrValues.length)
-    : '--';
-
-  const spo2Values = sleepTimeline.map(d => d.spo2);
-  const spo2Min = spo2Values.length ? Math.min(...spo2Values) : '--';
-  const spo2Max = spo2Values.length ? Math.max(...spo2Values) : '--';
-  const spo2Avg = spo2Values.length
-    ? (spo2Values.reduce((a, b) => a + b, 0) / spo2Values.length).toFixed(1)
-    : '--';
-
-  const timelineRows = sleepTimeline.map((d, i) => `
-        <tr style="background:${i % 2 === 0 ? '#f9f9f9' : '#fff'}">
-          <td>${d.time}</td>
-          <td style="color:${d.spo2 < 90 ? '#dc2626' : d.spo2 < 95 ? '#d97706' : '#16a34a'};font-weight:600">${d.spo2}%</td>
-          <td>${d.heartRate} bpm</td>
-          <td>${d.hrv}</td>
-          <td style="color:${d.tier === 'Critical' ? '#dc2626' : d.tier === 'Important' ? '#d97706' : '#16a34a'}">${TIER_LONG_LABELS[d.tier] || d.tier}</td>
-        </tr>`).join('');
+  const s = stats || {};
+  const count = key => (Number.isFinite(s[key]) ? s[key] : 0);
+  const reportedTotal = Number.isFinite(totalReadings) ? totalReadings : 0;
+  const effectiveTotal = Number.isFinite(s.total) ? s.total : reportedTotal;
+  const total = effectiveTotal || 1; // 0-row windows must not divide by zero
+  const rows = Array.isArray(readings) ? readings : [];
+  const sessionRows = Array.isArray(sessions) ? sessions : [];
+  const metrics = vitals || {
+    spo2:      vitalsFromReadings(rows, 'spo2'),
+    heartRate: vitalsFromReadings(rows, 'heartRate'),
+    hrv:       vitalsFromReadings(rows, 'hrv'),
+  };
 
   // Shown next to the timestamp when the caller passes a patient (doctor copy).
   const patientLine = patientName
-    ? ` &nbsp;·&nbsp; ${patientName}${patientId ? ` (${patientId})` : ''}`
+    ? ` &nbsp;·&nbsp; ${escapeHtml(patientName)}${patientId ? ` (${escapeHtml(patientId)})` : ''}`
     : '';
-  const topicPatient = patientId || '{patient_uuid}';
+  const topicPatient = escapeHtml(patientId || '{patient_uuid}');
+  const scope = escapeHtml(scopeLabel || '');
+  const windowPart = windowLabel ? ` · ${escapeHtml(windowLabel)}` : '';
+
+  const tierCardsHtml = TIERS.map(tier => `
+  <div class="card">
+    <div class="card-label">${tier.label} ${tier.unit}</div>
+    <div class="card-value ${tier.cardClass}">${count(tier.key)}</div>
+  </div>`).join('');
+
+  const metricCardsHtml = `
+  <div class="card">
+    <div class="card-label">SpO2 Min / Avg / Max</div>
+    <div class="card-value color-indigo" style="font-size:16px">${rangeText(metrics.spo2, '%')}</div>
+  </div>
+  <div class="card">
+    <div class="card-label">Heart Rate Min / Avg / Max</div>
+    <div class="card-value color-indigo" style="font-size:16px">${rangeText(metrics.heartRate, 'bpm')}</div>
+  </div>
+  <div class="card">
+    <div class="card-label">HRV Min / Avg / Max</div>
+    <div class="card-value color-indigo" style="font-size:16px">${rangeText(metrics.hrv, 'ms')}</div>
+  </div>`;
+
+  const currentTier = currentData?.tier || '';
+  const currentTierLabel = TIER_LONG_LABELS[currentTier] || currentTier || '--';
+  const currentTierBadge = currentTier === 'Critical' ? 'badge-critical'
+    : currentTier === 'Important' ? 'badge-important'
+    : currentTier === 'Normal' ? 'badge-normal'
+    : 'badge-muted';
+
+  const tierBarsHtml = TIERS.map(tier => {
+    const value = count(tier.key);
+    const pct = Math.round((value / total) * 100);
+    return `
+<div class="bar-row">
+  <div class="bar-label"><span style="color:${tier.color};font-weight:600">${tier.label}</span><span>${value} readings (${pct}%)</span></div>
+  <div class="bar-track"><div class="bar-fill" style="width:${Math.max(pct, 1)}%;background:${tier.color}"></div></div>
+</div>`;
+  }).join('');
+
+  const sessionTableHtml = sessionRows.length > 0 ? `
+<h2>${T.sessionsHeading}</h2>
+<table>
+  <tr><th>Session</th><th>Started</th><th>Ended</th><th>Readings</th></tr>
+  ${sessionRows.map((session, i) => `
+  <tr${i % 2 === 1 ? ' style="background:#f9f9f9"' : ''}>
+    <td>${escapeHtml(session.sessionId || '--')}</td>
+    <td>${session.startedAt ? formatTime(session.startedAt) : '--'}</td>
+    <td>${session.endedAt ? formatTime(session.endedAt) : '--'}</td>
+    <td>${Number.isFinite(session.readings) ? session.readings : 0}</td>
+  </tr>`).join('')}
+</table>` : '';
+
+  const readingRowsHtml = rows.map((row, i) => `
+  <tr style="background:${i % 2 === 0 ? '#f9f9f9' : '#fff'}">
+    <td>${rowDisplayTime(row)}</td>
+    <td style="color:${spo2Color(row.spo2)};font-weight:600">${cellText(row.spo2, '%')}</td>
+    <td>${cellText(row.heartRate, ' bpm')}</td>
+    <td>${cellText(row.hrv)}</td>
+    <td style="color:${tierColor(row.tier)}">${TIER_LONG_LABELS[row.tier] || row.tier || '--'}</td>
+  </tr>`).join('');
+
+  const readingsHtml = `
+<h2>${T.readingsHeading}</h2>
+${rows.length > 0
+  ? `${truncated ? `<p class="note">${T.truncationNote(rows.length, reportedTotal || effectiveTotal)}</p>` : ''}
+<table>
+  <tr><th>Time</th><th>SpO2</th><th>Heart Rate</th><th>HRV</th><th>Tier</th></tr>
+  ${readingRowsHtml}
+</table>`
+  : `<p class="note">${T.emptyReadings}</p>`}`;
 
   const html = `
 <!DOCTYPE html>
@@ -59,6 +192,7 @@ export async function buildSessionReportPdf({
   .badge-critical { background: #fee2e2; color: #dc2626; }
   .badge-important { background: #fef3c7; color: #d97706; }
   .badge-normal { background: #dcfce7; color: #16a34a; }
+  .badge-muted { background: #f3f4f6; color: #6b7280; }
   h2 { font-size: 13px; color: #666; text-transform: uppercase; letter-spacing: 0.5px; margin: 24px 0 10px; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
   .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px; }
@@ -76,94 +210,58 @@ export async function buildSessionReportPdf({
   table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
   th { background: #f3f4f6; padding: 8px 10px; text-align: left; font-size: 11px; color: #555; text-transform: uppercase; letter-spacing: 0.3px; }
   td { padding: 8px 10px; border-bottom: 1px solid #f3f4f6; }
+  .note { font-size: 11px; color: #666; margin-top: 6px; }
   .footer { margin-top: 40px; font-size: 11px; color: #aaa; text-align: center; }
-  .divider { height: 1px; background: #f3f4f6; margin: 28px 0; }
 </style>
 </head>
 <body>
 
-<h1>Sleep Session Report</h1>
-<p class="subtitle">Generated: ${now} &nbsp;·&nbsp; ${sessionStats.total} total readings${patientLine}</p>
+<h1>${T.title}</h1>
+<p class="subtitle">Generated: ${now} · ${scope}${windowPart} · ${effectiveTotal} total readings${patientLine}</p>
 
-<h2>Session Summary</h2>
+<h2>Summary</h2>
 <div class="grid">
-  <div class="card">
-    <div class="card-label">${TIER_LONG_LABELS.Critical} Events</div>
-    <div class="card-value color-critical">${sessionStats.critical}</div>
-  </div>
-  <div class="card">
-    <div class="card-label">${TIER_LONG_LABELS.Important} Events</div>
-    <div class="card-value color-important">${sessionStats.important}</div>
-  </div>
-  <div class="card">
-    <div class="card-label">${TIER_LONG_LABELS.Normal} Readings</div>
-    <div class="card-value color-normal">${sessionStats.normal}</div>
-  </div>
-  <div class="card">
-    <div class="card-label">SpO2 Min / Avg / Max</div>
-    <div class="card-value color-indigo" style="font-size:16px">${spo2Min}% / ${spo2Avg}% / ${spo2Max}%</div>
-  </div>
-  <div class="card">
-    <div class="card-label">Heart Rate Min / Avg / Max</div>
-    <div class="card-value color-indigo" style="font-size:16px">${hrMin} / ${hrAvg} / ${hrMax} bpm</div>
-  </div>
+${tierCardsHtml}
+${metricCardsHtml}
   <div class="card">
     <div class="card-label">Current Tier</div>
     <div class="card-value" style="font-size:16px">
-      <span class="badge badge-${currentData.tier.toLowerCase()}">${TIER_LONG_LABELS[currentData.tier] || currentData.tier}</span>
+      <span class="badge ${currentTierBadge}">${currentTierLabel}</span>
     </div>
   </div>
 </div>
 
 <h2>Tier Distribution</h2>
-<div class="bar-row">
-  <div class="bar-label"><span style="color:#dc2626;font-weight:600">${TIER_LONG_LABELS.Critical}</span><span>${sessionStats.critical} readings (${Math.round((sessionStats.critical/total)*100)}%)</span></div>
-  <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.critical/total)*100),1)}%;background:#dc2626"></div></div>
-</div>
-<div class="bar-row">
-  <div class="bar-label"><span style="color:#d97706;font-weight:600">${TIER_LONG_LABELS.Important}</span><span>${sessionStats.important} readings (${Math.round((sessionStats.important/total)*100)}%)</span></div>
-  <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.important/total)*100),1)}%;background:#d97706"></div></div>
-</div>
-<div class="bar-row">
-  <div class="bar-label"><span style="color:#16a34a;font-weight:600">${TIER_LONG_LABELS.Normal}</span><span>${sessionStats.normal} readings (${Math.round((sessionStats.normal/total)*100)}%)</span></div>
-  <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.normal/total)*100),1)}%;background:#16a34a"></div></div>
-</div>
-<div class="bar-row">
-  <div class="bar-label"><span style="color:#6b7280;font-weight:600">${TIER_LONG_LABELS.Background}</span><span>${sessionStats.background} readings (${Math.round((sessionStats.background/total)*100)}%)</span></div>
-  <div class="bar-track"><div class="bar-fill" style="width:${Math.max(Math.round((sessionStats.background/total)*100),1)}%;background:#6b7280"></div></div>
-</div>
+${tierBarsHtml}
 
-<h2>QoS Transmission Summary</h2>
+${sessionTableHtml}
+
+<h2>${T.qosHeading}</h2>
 <table>
   <tr><th>Topic</th><th>QoS Level</th><th>Messages</th></tr>
-  <tr><td>patient/${topicPatient}/sleep/critical</td><td>QoS 2 — Exactly once</td><td>${sessionStats.critical}</td></tr>
-  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/important</td><td>QoS 1 — At least once</td><td>${sessionStats.important}</td></tr>
-  <tr><td>patient/${topicPatient}/sleep/normal</td><td>QoS 0 — Best effort</td><td>${sessionStats.normal}</td></tr>
-  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/background</td><td>QoS 0 — Best effort</td><td>${sessionStats.background}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/critical</td><td>QoS 2 — Exactly once</td><td>${count('critical')}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/important</td><td>QoS 1 — At least once</td><td>${count('important')}</td></tr>
+  <tr><td>patient/${topicPatient}/sleep/normal</td><td>QoS 0 — Best effort</td><td>${count('normal')}</td></tr>
+  <tr style="background:#f9f9f9"><td>patient/${topicPatient}/sleep/background</td><td>QoS 0 — Best effort</td><td>${count('background')}</td></tr>
 </table>
+<p class="note">${T.sleepOnlyNote}</p>
 
-${sleepTimeline.length > 0 ? `
-<div class="divider"></div>
-<h2>Reading Timeline (last ${sleepTimeline.length} entries)</h2>
-<table>
-  <tr><th>Time</th><th>SpO2</th><th>Heart Rate</th><th>HRV</th><th>Tier</th></tr>
-  ${timelineRows}
-</table>` : ''}
+${readingsHtml}
 
 <div class="footer">${DISCLAIMER.footer}<br/>Sleep Monitor · Auto-generated report</div>
 </body>
 </html>`;
 
   const { uri } = await Print.printToFileAsync({ html, base64: false });
-  return { uri, name: pdfBaseName('SessionReport') };
+  return { uri, name: pdfBaseName('SleepReport') };
 }
 
-export async function exportSessionReport(args) {
-  const { uri } = await buildSessionReportPdf(args);
-  await shareSessionReport(uri);
+export async function exportSleepReport(args) {
+  const { uri } = await buildSleepReportPdf(args);
+  await shareSleepReport(uri);
 }
 
-export async function shareSessionReport(uri) {
+export async function shareSleepReport(uri) {
   await Sharing.shareAsync(uri, {
     mimeType: 'application/pdf',
     dialogTitle: 'Share Sleep Report',

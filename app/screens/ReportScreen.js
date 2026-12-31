@@ -4,57 +4,65 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import { useSleep } from '../context/SleepContext';
-import { buildSessionReportPdf, exportSessionReport } from '../services/exportSessionReport';
+import { buildSleepReportPdf, exportSleepReport } from '../services/exportSessionReport';
 import { buildPatternReportPdf, exportPatternReport } from '../services/exportPatternReport';
 import { canSaveToDevice, savePdfToDevice, SaveCancelledError } from '../services/saveToDevice';
 import ReportExportSheet from '../components/ReportExportSheet';
-import { tierShortLabel, EXPORT_SHEET_TEXT, DISCLAIMER } from '../config/displayText';
+import { tierShortLabel, EXPORT_SHEET_TEXT, DISCLAIMER, DAY_TEXT } from '../config/displayText';
 
 export default function ReportScreen() {
-  const { sessionStats, currentData, sleepTimeline, aiRecommendation, patientId } = useSleep();
+  const { currentData, aiRecommendation, patientId, daySummary, refreshDaySummary } = useSleep();
   const [exportPickerOpen, setExportPickerOpen] = useState(false);
   const [busyKey, setBusyKey] = useState(null); // '<report>-<share|save>' | null
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshDaySummary();
+    }, [refreshDaySummary])
+  );
 
   // Same empty-state rule as HomeScreen: before the first own-patient reading
   // the "current" cards must not show the SleepContext placeholder as real.
   const noData = currentData.lastUpdated === 'Waiting...';
 
-  const total = sessionStats.total || 1;
+  const dayStats = daySummary.stats;
+  const total = dayStats.total || 1;
 
-  const hrValues = sleepTimeline.map(d => d.heartRate);
-  const hrMin = hrValues.length ? Math.min(...hrValues) : '--';
-  const hrMax = hrValues.length ? Math.max(...hrValues) : '--';
-  const hrAvg = hrValues.length
-    ? Math.round(hrValues.reduce((a, b) => a + b, 0) / hrValues.length)
-    : '--';
+  const hrVitals = daySummary.vitals?.heartRate || {};
+  const hrMin = hrVitals.min ?? '--';
+  const hrAvg = hrVitals.avg ?? '--';
+  const hrMax = hrVitals.max ?? '--';
 
-  // Legend names from the centralized labels; the underlying sessionStats keys stay as-is.
+  const chartReadings = downsample(daySummary.readings, 180);
+
+  // Legend names from the centralized labels; the underlying stats keys stay as-is.
   const tiers = [
     {
       name:    tierShortLabel('Critical'),
       color:   '#ef4444',
-      count:   sessionStats.critical,
-      pct:     Math.round((sessionStats.critical / total) * 100),
+      count:   dayStats.critical,
+      pct:     Math.round((dayStats.critical / total) * 100),
     },
     {
       name:    tierShortLabel('Important'),
       color:   '#f59e0b',
-      count:   sessionStats.important,
-      pct:     Math.round((sessionStats.important / total) * 100),
+      count:   dayStats.important,
+      pct:     Math.round((dayStats.important / total) * 100),
     },
     {
       name:    tierShortLabel('Normal'),
       color:   '#22c55e',
-      count:   sessionStats.normal,
-      pct:     Math.round((sessionStats.normal / total) * 100),
+      count:   dayStats.normal,
+      pct:     Math.round((dayStats.normal / total) * 100),
     },
     {
       name:    tierShortLabel('Background'),
       color:   '#6b7280',
-      count:   sessionStats.background,
-      pct:     Math.round((sessionStats.background / total) * 100),
+      count:   dayStats.background,
+      pct:     Math.round((dayStats.background / total) * 100),
     },
   ];
 
@@ -86,20 +94,26 @@ export default function ReportScreen() {
 
   // The PDF builders read currentData directly — pass zeros/'—' instead of
   // the SleepContext placeholder when no own reading has arrived yet.
-  const sessionArgs = {
-    sessionStats,
+  const dayArgs = {
+    scopeLabel: DAY_TEXT.title,
+    windowLabel: dayWindowLabel(daySummary.window),
+    stats: dayStats,
+    vitals: daySummary.vitals,
+    sessions: daySummary.sessions,
+    readings: daySummary.readings,
+    truncated: daySummary.truncated,
+    totalReadings: daySummary.totalReadings,
     currentData: noData
       ? { ...currentData, tier: '—', spo2: 0, heartRate: 0 }
       : currentData,
-    sleepTimeline,
     patientId,
   };
 
   const handleShareSession = () =>
-    runExport('session-share', () => exportSessionReport(sessionArgs));
+    runExport('session-share', () => exportSleepReport(dayArgs));
 
   const handleSaveSession = () =>
-    runExport('session-save', saveToDevice(() => buildSessionReportPdf(sessionArgs)));
+    runExport('session-save', saveToDevice(() => buildSleepReportPdf(dayArgs)));
 
   const handleSharePattern = () =>
     runExport('pattern-share', () => exportPatternReport({ payload: aiRecommendation }));
@@ -155,9 +169,9 @@ export default function ReportScreen() {
       >
         <View style={styles.titleRow}>
           <View>
-            <Text style={styles.title}>Session report</Text>
+            <Text style={styles.title}>{EXPORT_SHEET_TEXT.session.title}</Text>
             <Text style={styles.subtitle}>
-              Live session · {sessionStats.total} readings processed
+              {`${DAY_TEXT.title} · ${dayStats.total} ${DAY_TEXT.readingsUnit}`}
             </Text>
           </View>
           <TouchableOpacity
@@ -187,12 +201,12 @@ export default function ReportScreen() {
         <View style={styles.grid}>
           <SummaryCard
             label={`${tierShortLabel('Critical')} events`}
-            value={sessionStats.critical}
+            value={dayStats.critical}
             color="#f87171"
           />
           <SummaryCard
             label={`${tierShortLabel('Important')} events`}
-            value={sessionStats.important}
+            value={dayStats.important}
             color="#fbbf24"
           />
           <SummaryCard
@@ -207,7 +221,7 @@ export default function ReportScreen() {
           />
           <SummaryCard
             label="Total readings"
-            value={sessionStats.total}
+            value={dayStats.total}
             color="#818cf8"
           />
           <SummaryCard
@@ -226,7 +240,7 @@ export default function ReportScreen() {
         </View>
 
         {/* Stacked bar */}
-        <Text style={styles.sectionLabel}>Session overview</Text>
+        <Text style={styles.sectionLabel}>{DAY_TEXT.title}</Text>
         <View style={styles.stackedCard}>
           <View style={styles.stackedBar}>
             {tiers.map(tier => (
@@ -250,18 +264,18 @@ export default function ReportScreen() {
           </View>
         </View>
 
-        {/* SpO2 over session */}
-        <Text style={styles.sectionLabel}>SpO2 over session</Text>
+        {/* SpO2 today */}
+        <Text style={styles.sectionLabel}>{DAY_TEXT.spo2Label}</Text>
         <View style={styles.timelineCard}>
           <TimelineChart
-            data={sleepTimeline}
+            data={chartReadings}
             valueKey="spo2"
             colorFn={v => v < 90 ? '#ef4444' : v < 95 ? '#f59e0b' : '#4ade80'}
           />
         </View>
 
-        {/* Heart rate over session */}
-        <Text style={styles.sectionLabel}>Heart rate over session</Text>
+        {/* Heart rate today */}
+        <Text style={styles.sectionLabel}>{DAY_TEXT.hrLabel}</Text>
         <View style={styles.timelineCard}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-around', marginBottom: 12 }}>
             <Text style={{ fontSize: 12, color: '#555' }}>
@@ -275,7 +289,7 @@ export default function ReportScreen() {
             </Text>
           </View>
           <TimelineChart
-            data={sleepTimeline}
+            data={chartReadings}
             valueKey="heartRate"
             barColor="#818cf8"
           />
@@ -291,6 +305,29 @@ export default function ReportScreen() {
       />
     </SafeAreaView>
   );
+}
+
+// Keeps charts light on a full day — every step-th row, never more than max.
+function downsample(rows, max = 180) {
+  if (!Array.isArray(rows) || rows.length <= max) return Array.isArray(rows) ? rows : [];
+  const step = Math.ceil(rows.length / max);
+  const out = [];
+  for (let i = 0; i < rows.length; i += step) out.push(rows[i]);
+  return out;
+}
+
+function clockHm(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? null
+    : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function dayWindowLabel(window) {
+  const from = clockHm(window?.from);
+  const to = clockHm(window?.to);
+  return from && to ? `${from} → ${to}` : '';
 }
 
 function SummaryCard({ label, value, color }) {
@@ -320,7 +357,11 @@ function TierBar({ tier }) {
 }
 
 function TimelineChart({ data, valueKey, colorFn, barColor, height = 80 }) {
-  if (!data || data.length === 0) {
+  const rows = Array.isArray(data) ? data : [];
+  const values = rows
+    .map(d => d[valueKey])
+    .filter(v => typeof v === 'number' && Number.isFinite(v));
+  if (values.length === 0) {
     return (
       <View style={{ height: 80, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ fontSize: 12, color: '#555', fontStyle: 'italic' }}>
@@ -329,18 +370,18 @@ function TimelineChart({ data, valueKey, colorFn, barColor, height = 80 }) {
       </View>
     );
   }
-  const values = data.map(d => d[valueKey]);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const min = values.reduce((a, b) => (b < a ? b : a));
+  const max = values.reduce((a, b) => (b > a ? b : a));
   const range = max - min || 1;
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false}>
       <View>
         <View style={{ flexDirection: 'row', alignItems: 'flex-end', height }}>
-          {data.map((entry, i) => {
+          {rows.map((entry, i) => {
             const val = entry[valueKey];
-            const barH = ((val - min) / range) * 100;
-            const color = colorFn ? colorFn(val) : barColor;
+            const numeric = typeof val === 'number' && Number.isFinite(val);
+            const barH = numeric ? ((val - min) / range) * 100 : 0;
+            const color = numeric ? (colorFn ? colorFn(val) : barColor) : '#333';
             return (
               <View key={i} style={{ width: 6, marginRight: 2, height: '100%', justifyContent: 'flex-end' }}>
                 <View style={{ height: `${Math.max(barH, 8)}%`, backgroundColor: color, borderRadius: 2 }} />
@@ -349,11 +390,11 @@ function TimelineChart({ data, valueKey, colorFn, barColor, height = 80 }) {
           })}
         </View>
         <View style={{ flexDirection: 'row', marginTop: 4 }}>
-          {data.map((entry, i) => (
+          {rows.map((entry, i) => (
             <View key={i} style={{ width: 6, marginRight: 2 }}>
               {i % 15 === 0 && (
                 <Text style={{ fontSize: 8, color: '#555', width: 36, marginLeft: -15 }} numberOfLines={1}>
-                  {entry.time}
+                  {entry.time ?? clockHm(entry.ts) ?? '--:-- --'}
                 </Text>
               )}
             </View>
