@@ -1,0 +1,225 @@
+# Design: day-scoped patient view + day "Sleep report"
+
+Status: **proposed** (2027-01-01) — direction agreed with the owner; scope
+check, task breakdown and delegation belong to `fyp-manager`. Scope: `api/`
+(one new patient-only endpoint), `app/` (context state, Home/Report screens,
+PDF builder, display strings, auth client) and docs. No schema change,
+`ingest/` unchanged, and none of the locked decisions touched
+(`publisher/tier_rules.py`, `benchmark/README.md`, `mosquitto/mosquitto.conf`
+all stay as-is).
+
+## Intent
+
+Today the patient app scopes everything to one publisher session: the live
+cards, the on-screen counters and the exported "Session report" all reset or
+go stale the moment the publisher ends its session. The owner wants:
+
+1. the patient screens to show a **day-scoped view** that keeps updating and
+   survives a session ending;
+2. the on-screen counts to be **day counts**;
+3. the exported report to carry **as much measured data as possible**, with an
+   explicit statement that it is sleep (measured) data.
+
+This note records the agreed design. It is not an implementation plan.
+
+## Current-state findings (file:line evidence)
+
+| Area | Finding |
+|---|---|
+| Live session counters | `app/context/SleepContext.js:528-536` overwrites `sessionStats` from each payload's `stats`. That counter is the publisher's per-process `_stats` (`publisher/publisher.py:95`, incremented at `:248-249`), reset on launch and ended at `session/end` (`publisher/publisher.py:211-232`, `totalReadings: _stats["total"]`). Payload stats include periodic statistics messages in `background`/`total`; persisted `readings` do not. |
+| Publisher timing | `now_iso()` (`publisher/publisher.py:201-203`) stamps the payload `timestamp` with wall-clock send time (`HH:MM AM/PM`). Replay loop `publisher/publisher.py:345-365`; `PUBLISH_INTERVAL` `:54`, `LOOP_CSV` `:55`, `STATS_INTERVAL` `:60`. With `LOOP_CSV=true` the 526-row night replays every ~26 s at demo `PUBLISH_INTERVAL=0.05`, so a clock-hour windows filter would be empty at an afternoon demo. |
+| Persistence | Only seq-bearing messages are stored: `ingest/worker.py:209` returns early for `sleep/background` without `seq` (periodic statistics). `readings` table + indexes `postgres/init/01_schema.sql:103-121` (`idx_readings_patient_ts (patient_id, ts DESC)`). `published_at` is `TIMESTAMPTZ`, surfaced as epoch-ms `publishedAt` by `_reading_entry` (`api/db.py:1468-1497`). |
+| Existing patient endpoint | `GET /readings/latest` (`api/main.py:600-615`) returns the newest reading-bearing session for the patient (`401` on bad bearer, `403` for non-patient roles). `latest_patient_session` (`api/db.py:1499-1594`) scopes `sessions` **and** `readings` by the caller's `patient_id` — the guard this design mirrors. |
+| Dataset | `data/sleep_data_realistic.csv`: 526 rows; Normal 278 / Important 191 / Critical 57 / Background 0. |
+| Current report | `app/screens/ReportScreen.js:89-102,128-148` builds a session-scoped PDF from `sessionStats`/`sleepTimeline`; `app/services/exportSessionReport.js` renders "Sleep Session Report", timeline capped at 120 entries in memory (`app/context/SleepContext.js:503`) and, after restore, `readings.slice(-120)` of the 500 the API returns (`app/context/SleepContext.js:174`; `api/db.py:1564`). |
+| Doctor report | `app/screens/doctor/PatientDetailScreen.js:188-200` builds its session report from live `patientStates` via the same `exportSessionReport` builder. |
+| Wording | `app/config/displayText.js:20-25` `TIER_LONG_LABELS` (Important → "Moderate", Normal → "Low Priority"); `:149-168` `EXPORT_SHEET_TEXT` session/pattern sheet labels. |
+| Verification | `app/package.json` has no test script — app verification is syntax checks plus the manual checklist in `docs/DEVICE_TESTING.md`. |
+
+The graph was consulted first (`graphify-out/GRAPH_REPORT.md` snapshot
+2027-01-01) and confirms no day-scoped endpoint, context value or "Sleep
+report" exists yet.
+
+## Decisions
+
+**D1 — Scope is the calendar day, device local time.** The app computes local
+midnight → now, converts both to UTC ISO-8601 instants, and sends them as
+`from` / `to`. The response echoes them as `window.from` / `window.to`.
+
+- *Rejected:* a 22:00–08:00 clock-hour night window. Payload `timestamp` is
+  wall-clock at send time (`publisher/publisher.py:201-203`) and `LOOP_CSV`
+  replays the whole night every ~26 s at demo pace, so an afternoon demo would
+  filter to nothing. A day window always works and still reads as "Today".
+
+**D2 — Source of truth is persisted `readings` in Postgres, via one new
+patient-scoped endpoint.** `GET /readings/day?from=<ISO>&to=<ISO>` — patient
+only, same bearer/role guard pattern as `GET /readings/latest`
+(`api/main.py:600-615`; raises 401/403 the same way). Every query is scoped by
+the caller's `patient_id` on both `sessions` and `readings`, mirroring
+`latest_patient_session` (`api/db.py:1499-1513`).
+
+- `stats` and `vitals` are computed over **all** measured readings in the
+  window, not over the (possibly truncated) `readings` list.
+  `stats.background` counts measured rows whose tier is `Background`; seq-less
+  periodic statistics messages are never stored (`ingest/worker.py:209`) and
+  are therefore outside the totals.
+- `readings` holds measured rows in the window, ordered `ts ASC, seq ASC`,
+  capped by module constant `DAY_READINGS_LIMIT = 2000`; `truncated` is true
+  when more rows exist and `totalReadings` carries the untruncated count. The
+  owner left the cap open; 2,000 with a truncation note is the lead's call.
+- `vitals` averages rounded to 1 decimal; each of min/avg/max is `null` when
+  there are no rows for that metric.
+- `sessions` lists the sessions that contributed readings in the window
+  (scoped to the caller), each with its window reading count.
+- Existing `GET /readings/latest` is untouched — it still powers the
+  last-session restore (`SleepContext.js:286-313`).
+- *Rejected:* client-only counting in AsyncStorage. It would forget data on
+  reinstall/new device, could not survive a session ending on the server side,
+  and would duplicate the persisted truth the ingest worker already writes.
+
+**D3 — Live updates.** `SleepContext` keeps live MQTT for the current-reading
+cards (`currentData`, `spo2History`) exactly as today. The day state is a new
+context value (`daySummary`) fetched on mount, screen focus and app-active,
+and refreshed on an interval (~10 s) while the patient app is connected.
+Between fetches, each own-patient measured MQTT reading (seq-bearing) bumps
+local day counters/statistics so the screen updates immediately.
+
+- *Double-count rule:* a local increment applies only to readings received
+  **after** the in-flight fetch was issued, and every fetch **replaces** the
+  counters wholesale with server truth.
+- *Midnight rollover:* a local-date change observed on any message or refresh
+  resets day state and triggers a refetch.
+- The provider exposes `refreshDaySummary()` alongside
+  `refreshLatestReading()`.
+- *Rejected:* last-session-only retention (what `/readings/latest` gives
+  today). It drops the morning session as soon as a new session starts and
+  cannot show a full day's totals.
+
+**D4 — Session-scoped QoS accounting does not change.** Per-tier delivery
+accounting (`networkStats`, `networkStatsBySession`, `recordDelivery` at
+`SleepContext.js:327-407`) stays session-scoped: delivery % is only meaningful
+against a session's `seq` baseline and is the FYP's evaluation evidence. It is
+not folded into the day view.
+
+**D5 — Report.** Replace the current session-scoped "Session report" export
+(`ReportScreen.js:128-148`, `exportSessionReport.js`) with one day-scoped
+**"Sleep report"**: day window, sessions that contributed, measured-reading
+tier totals and distribution, SpO2/HR/HRV min/avg/max, the QoS topic mapping
+table scaled to the day's measured counts, the full table of measured readings
+from `GET /readings/day` (with a truncation note when `truncated`), and the
+standard `DISCLAIMER` footer. It is sleep-only by construction and states that
+periodic statistics messages are excluded and why. There is **no toggle** for
+including them: those messages are not persisted, so an "include everything"
+variant cannot be produced from the day store; that is the lead's call. The AI
+"Sleep pattern report (nightly)" export is unchanged.
+
+**D6 — Doctor side is out of scope for the day view.**
+`PatientDetailScreen.js:188-200` keeps its session-scoped report (label it
+"Live session") but feeds the same rebuilt report builder, so there is one
+builder. A day-scoped doctor view needs a doctor-authorised per-patient
+summary endpoint — a later follow-up, listed below.
+
+**D7 — User-facing wording lives in `app/config/displayText.js`** (repo
+convention); renames stay consistent with `TIER_LONG_LABELS`
+(`displayText.js:20-25`, Important → "Moderate", Normal → "Low Priority" in
+reports).
+
+## Endpoint contract — `GET /readings/day`
+
+Query: `from` and `to`, UTC ISO-8601 instants (the caller's local-midnight and
+now). Patient bearer only; 401 invalid/missing bearer, 403 non-patient role.
+
+Response shape:
+
+```json
+{
+  "window":  {"from": "2026-12-31T16:00:00Z", "to": "2027-01-01T07:30:00Z"},
+  "stats":   {"critical": 0, "important": 0, "normal": 0, "background": 0, "total": 0},
+  "vitals":  {"spo2": {"min": null, "avg": null, "max": null},
+              "heartRate": {"min": null, "avg": null, "max": null},
+              "hrv": {"min": null, "avg": null, "max": null}},
+  "sessions": [{"sessionId": "...", "startedAt": "...", "endedAt": null, "readings": 0}],
+  "readings": [{"seq": 0, "sessionId": "...", "ts": "...", "publishedAt": null,
+                "tier": "Normal", "spo2": 0.0, "heartRate": 0.0, "hrv": 0.0,
+                "motion": 0.0}],
+  "truncated": false,
+  "totalReadings": 0
+}
+```
+
+- Values shown are placeholders only; the echoed `window` must be UTC ISO-8601
+  instants, `ts`/`startedAt`/`endedAt` UTC ISO strings, `publishedAt` epoch-ms
+  or `null` (same conventions as `latest_patient_session`,
+  `api/db.py:1499-1512`).
+- `stats`/`vitals` cover all measured rows in the window; `readings` is the
+  `ts ASC, seq ASC` capped list (`DAY_READINGS_LIMIT = 2000`); `truncated`
+  and `totalReadings` describe the untruncated set.
+
+## App state and flow
+
+1. On mount / focus / app-active, the patient provider computes device-local
+   midnight → now and calls `GET /readings/day` through `apiAuth`.
+2. The result becomes `daySummary` in context and is rendered by the patient
+   screens (day counts, day vitals, day window).
+3. While connected, a ~10 s interval refetches. Each fetch replaces counters
+   wholesale with server truth.
+4. Incoming own-patient, seq-bearing MQTT readings (received after the in-flight
+   fetch was issued) increment local day counters so the UI moves immediately;
+   stats-only background messages (no `seq`) never increment day totals.
+5. A local-date change on any message or refresh resets day state and
+   refetches.
+6. Live MQTT cards (`currentData`, `spo2History`), the latest-session restore
+   (`refreshLatestReading`), and all session-scoped delivery accounting
+   (`recordDelivery`, `networkStats*`) are unchanged.
+
+## Report — "Sleep report"
+
+Rebuilt builder (single source for patient "Sleep report" and doctor "Live
+session" copy) renders, in order:
+
+1. Day window (`window.from` → `window.to`) and generation time;
+2. Sessions that contributed (id, start/end, reading count);
+3. Measured-reading tier totals + distribution (using `TIER_LONG_LABELS`);
+4. SpO2 / HR / HRV min / avg / max from `vitals`;
+5. QoS topic mapping table scaled to the day's measured counts (raw topic
+   strings retained, as in `exportSessionReport.js:139-142`);
+6. Full measured-reading table from `readings`, with a truncation note when
+   `truncated` is true (`totalReadings` in the heading);
+7. A sleep-only statement: periodic statistics messages are excluded because
+   they are not persisted (`ingest/worker.py:209`), plus `DISCLAIMER.footer`.
+
+No "include periodic statistics" toggle. The AI "Sleep pattern report
+(nightly)" sheet row and builder are unchanged.
+
+## Explicitly out of scope
+
+- **Doctor day view.** Session-scoped only for now; a day-scoped doctor view
+  needs a doctor-authorised per-patient summary endpoint (follow-up).
+- **"Include everything" report variant.** Cannot be built from the day store.
+- **External wearables / vendor APIs**, physical ESP32 or firmware (scope
+  gate); the sensor remains `data/generate_data.py` + `publisher/publisher.py`.
+- **Locked decisions.** No change to `publisher/tier_rules.py`,
+  `benchmark/README.md`, or `mosquitto/mosquitto.conf`; no schema change.
+
+## Likely files touched
+
+`api/main.py`, `api/db.py`, `tests/test_api_readings.py`,
+`app/context/SleepContext.js`, `app/auth/apiAuth.js`,
+`app/screens/HomeScreen.js`, `app/screens/ReportScreen.js`,
+`app/services/exportSessionReport.js`, `app/config/displayText.js`,
+`docs/AUTH_API.md`, `docs/DATA_MODEL.md`, `docs/ARCHITECTURE.md`,
+`docs/DEVICE_TESTING.md` (new manual checklist rows; no app test runner).
+Doctor `PatientDetailScreen.js` touched only to call the rebuilt builder.
+
+## Open questions
+
+1. Should the ~10 s day refresh keep polling when the MQTT broker is
+   disconnected but the API is reachable (i.e. is "connected" broker-state or
+   app-active)? Recommended: poll whenever the patient app is active — the
+   day view is API-backed, not MQTT-backed.
+2. Server-side validation of `from` / `to`: reject `from >= to` (422) and cap
+   the window span (e.g. > 24 h rejected) or accept arbitrary ranges?
+   Recommended: reject `from >= to` and cap at a sane maximum so a malformed
+   client cannot force an unbounded scan.
+3. Ordering of `sessions` in the response (chronological `startedAt ASC` vs
+   newest-first). Either is fine for the report; pick one in the plan.
