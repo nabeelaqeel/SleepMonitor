@@ -271,3 +271,35 @@ Not yet verified on the physical watch:
   `content-length: 0`; do not reintroduce `:body` here. Confirm the bridge
   receives non-empty JSON rows on device.
 - SpO2 history `.data` unit/scale on-device (expected percent, e.g. 96.0).
+
+## 7. Provisioning (token via SET — no rebuild)
+
+The normal collector PRG is token-free: `endpoint`, `sessionEndpoint`,
+`deviceId` and `token` are read from app properties at launch
+(`Properties.getValue`), so nothing deployment-specific is baked into the
+binary and the same `SleepCollector.prg` works for any patient/endpoint. (No
+separate E2E PRG with compiled-in URL/token is needed — changing values never
+requires a Monkey C rebuild or re-sideload.)
+
+The watch stores app properties in
+`GARMIN/Apps/SETTINGS/SleepCollector.SET`. `deploy/ciq-provision.py` logs in
+via `POST /auth/login` for a fresh patient JWT (12 h TTL), writes the four
+string properties into that file, and with `--push` uploads it over MTP via
+`mtp-sendfile <file> /GARMIN/Apps/SETTINGS`:
+
+```sh
+deploy/ciq-provision.py --api-url http://103.40.205.212:8000 --email patient2@sleep.com --password … \
+   --base-url https://<tunnel>.trycloudflare.com --device-id venu3-ciq-001 --push
+```
+
+- `--base-url U` derives `endpoint=<U>/ciq/reading` and
+  `sessionEndpoint=<U>/ciq/session`; use `--endpoint URL
+  [--session-endpoint URL]` for explicit URLs.
+- `--token TOKEN` skips login and embeds an existing token; `--out PATH`
+  writes the `SleepCollector.SET` to a chosen path (default: a temp dir).
+- `--show FILE` decodes an existing `.SET` and prints `key=value` with the
+  token redacted.
+- **Relaunch the watch app afterwards** (exit, then reopen) so it reads the
+  new properties. The token expires after 12 h — re-run the script (with
+  `--push`) to refresh it; the device must be bound to the token's patient
+  (`POST /devices/bind`).
