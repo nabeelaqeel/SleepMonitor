@@ -378,9 +378,12 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
   drives it: `missing = METHODS.filter(k => !attachedKinds.has(k))`
   (`METHODS = ['garmin_connect','connect_iq','demo_band']`, `:33,431-449`);
   only missing methods appear as compact rows (label + one-line description +
-  chevron). Tapping a row expands that method's existing form inline, one at
-  a time (`expandedMethod`); a sole missing method auto-expands. A bound
-  method's row is absent until its source Remove. All three attached hides
+  chevron). Every method row starts collapsed; tapping a row expands that
+  method's existing form inline, one at a time (`expandedMethod`;
+  `activeMethod = expandedMethod && missing.includes(expandedMethod) ?
+  expandedMethod : ''`, `:446-449` — the only remaining method also stays
+  collapsed until tapped). A bound method's row is absent until its source
+  Remove. All three attached hides
   the card and shows the muted hint “All connection methods added — remove a
   source to change it” (`:615-619`). Old-API fallback (`watches` absent/empty):
   flat devices → no add card (kinds unknown); none → all three methods.

@@ -769,8 +769,8 @@ dual-stream replay remains the demo backbone/fallback.
   rows `Garmin Connect — nightly recorded`, `Connect IQ — live relay` and
   `Demo band — simulated/replay` (unmapped rows only on old APIs under “Other
   devices”). A single **Add a connection** card lists only methods whose
-  source kind is still missing — compact rows expand inline (one at a time;
-  a sole missing method auto-expands), a method disappears once bound and
+  source kind is still missing — every method row starts collapsed and taps
+  expand one at a time, a method disappears once bound and
   returns after its source Remove, and all three attached hides the card with
   the muted hint “All connection methods added — remove a source to change
   it” (`app/screens/DeviceScreen.js:431-449,615-871`). Removing a Garmin

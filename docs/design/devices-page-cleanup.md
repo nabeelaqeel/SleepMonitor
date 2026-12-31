@@ -107,9 +107,10 @@ not in attached`. Server truth only -- no local memory of what was shown.
 - Lists only missing methods as compact selectable rows (label + one-line
   description): "Garmin Connect -- nightly recorded" / "Connect IQ -- live
   relay" / "Demo band -- simulated/replay".
-- Tapping a row expands that method's existing form inline; one expanded at
-  a time (`expandedMethod` state). A method is auto-expanded only when it is
-  the only missing one. Keep existing form internals and handlers
+- Every method row starts collapsed; tapping a row expands that method's
+  existing form inline, one expanded at a time (`expandedMethod` state —
+  expansion happens only on tap, owner decision 2027-01-01). Keep
+  existing form internals and handlers
   (`handleSaveGarmin` `:333-361`, `handlePairCiq` `:270-290`, `handleBind`
   `:248-268`) largely as-is; keep the Garmin key-status box verbatim inside
   its expanded form.
@@ -154,7 +155,8 @@ relevant):
 
 App manual checklist (no JS test harness): add to `docs/DEVICE_TESTING.md`
 §K rows -- bound method hidden and reappears on Remove; single add-card
-expand/collapse and auto-expand of sole missing method; all-attached hint;
+expand/collapse (every row starts collapsed; tap to expand one at a time);
+all-attached hint;
 demo-band bind lands as a watch source (not "Other devices"); old-API
 fallback with flat devices hides the add area; doctor chip unchanged.
 

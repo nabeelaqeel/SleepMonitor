@@ -443,10 +443,10 @@ export default function DeviceScreen() {
     : devices;
   const showAddCard = devicesLoaded && (hasWatches ? missing.length > 0 : devices.length === 0);
   const allAttached = hasWatches && missing.length === 0;
-  // Auto-expand a sole missing method; otherwise collapse until tapped.
+  // All method rows start collapsed; only a tapped missing method expands.
   const activeMethod = expandedMethod && missing.includes(expandedMethod)
     ? expandedMethod
-    : (missing.length === 1 ? missing[0] : '');
+    : '';
 
   return (
     <ScrollView
