@@ -8,8 +8,8 @@ that bcrypt-verifies passwords and issues short-lived JWTs.
 > section has the terminal-by-terminal version (the API is Terminal 3).
 > Database schema details live in [`DATABASE.md`](DATABASE.md#users--login).
 
-**Last updated:** 2026-12-31
-**Branch:** `staging` (in-app Connect IQ pairing onboarding + unified watch/source device model; base `feature/patient-latest-load` — persisted latest-session load `GET /readings/latest` + app seed)
+**Last updated:** 2027-01-01
+**Branch:** `feature/day-scope-and-sleep-report` off `staging` @ `a70cb93` — patient-only `GET /readings/day` day summary + day-scoped Sleep report (on top of in-app Connect IQ pairing onboarding + unified watch/source device model, persisted latest-session load `GET /readings/latest`)
 
 ---
 
@@ -111,6 +111,7 @@ and provision accounts separately). Three consequences:
 | POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller and attach it as a `demo_band` watch source — `{device}` or 401/403/409/422 |
 | DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key; also revokes CIQ device tokens and prunes an emptied watch |
 | GET | `/readings/latest` (patient) | Caller's newest reading-bearing session snapshot from Postgres — `{session: {...} \| null}` or 401/403 |
+| GET | `/readings/day?from=<ISO>&to=<ISO>` (patient) | Caller's persisted readings and day aggregates in a tz-aware half-open `[from, to)` window (≤ 48 h) — `{window, stats, vitals, sessions, readings, truncated, totalReadings}` or 401/403/422 |
 | PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest, auto-bind their `garmin-<patient_uuid>` device row and attach the `garmin_connect` watch source — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
 | GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` (`last_fetch_status` is `queued` right after a key save) or 401/403/503 |
 | DELETE | `/garmin/key` (patient) | Remove the stored Garmin key (idempotent) — `{configured: false}` or 401/403/503 |
@@ -411,7 +412,7 @@ All watch-facing `/ciq/pair/*` endpoints parse the raw JSON body regardless of
   mismatch), and an invalid/revoked/deleted token returns `401`
   (`api/db.py:1129-1147`). A device token is **not a JWT** and cannot call
   any non-CIQ endpoint (`/auth/*`, `/devices*`, `/readings/latest`,
-  `/patients`, `/admin/*`). The legacy patient JWT keeps its existing role
+  `/readings/day`, `/patients`, `/admin/*`). The legacy patient JWT keeps its existing role
   gate on these same endpoints.
 - The row still classifies server-side via `publisher/tier_rules.py` and
   publishes at `TIER_QOS`; the per-device rate limit remains ~1 row/min
@@ -454,7 +455,7 @@ reading-bearing session — the app uses it to show the last batch night after
 reopening without the replay publisher running (`docs/ARCHITECTURE.md`). It
 requires a valid bearer (**401** when missing or invalid) and is patient-only:
 doctor/admin callers get **403** `Only patients view their latest readings`
-(`api/main.py:600-614`). The query layer is `latest_patient_session()`
+(`api/main.py:602-616`). The query layer is `latest_patient_session()`
 (`api/db.py:1499-1594`).
 
 ```bash
@@ -485,6 +486,44 @@ stats.
   empty-session skip and cross-patient isolation, and the newest-500 cap with
   full stats. Full sweep (2026-12-31): 718 passed / 0 skipped
   (`tests/ benchmark/tests/ ai/tests/ -q`).
+
+---
+
+## Day summary endpoint (patient only)
+
+`GET /readings/day` returns the calling patient's persisted readings and
+aggregates for one bounded window — the source of truth behind the patient
+app's "Today" strip and day-scoped **Sleep report**
+(`docs/ARCHITECTURE.md`). It requires a valid bearer (**401** when missing or
+invalid) and is patient-only: doctor/admin callers get **403** `Only patients
+view their day readings` (`api/main.py:619-647`). The query layer is
+`patient_day_summary()` (`api/db.py:1601-1719`) with `DAY_READINGS_LIMIT =
+2000` and `DAY_WINDOW_MAX_SPAN = timedelta(hours=48)` (`api/db.py:1597-1598`).
+
+```bash
+curl -s "http://localhost:8000/readings/day?from=2026-12-31T16:00:00Z&to=2027-01-01T07:30:00Z" \
+  -H "Authorization: Bearer $PATIENT_TOKEN"
+```
+
+| Aspect | Contract |
+|---|---|
+| Query params | `from` and `to`, both **required**, timezone-aware ISO-8601 instants (`...Z` or an explicit offset; normalised to UTC) — the app sends device-local midnight → now (`api/main.py:621-642`) |
+| Validation | 422 for a naive datetime (`from and to must be timezone-aware ISO-8601`), `from >= to` (`from must be earlier than to`), or a span over 48 h (`window must be 48 hours or less`); missing/unparseable bounds are 422 from FastAPI (`api/main.py:635-646`; `tests/test_api_readings.py:507-517`) |
+| Window | Half-open `[from, to)` — a reading exactly at `to` belongs to the next day; the echoed `window.from` / `window.to` are UTC ISO-8601 (`api/db.py:1694`) |
+| Response | `{window, stats, vitals, sessions, readings, truncated, totalReadings}` (`api/db.py:1693-1719`) |
+| `stats` | `{critical, important, normal, background, total}` over **all** measured rows in the window; `total` is their sum. Seq-less periodic statistics are never stored (`ingest/worker.py:209`), so they are outside the totals (`api/db.py:1611-1635`) |
+| `vitals` | `{spo2, heartRate, hrv}`, each `{min, avg, max}` — `avg` rounded to 1 decimal, every value `null` when the window has no rows for that metric (`api/db.py:1670-1678,1702-1706`) |
+| `sessions` | Sessions that contributed in-window readings, `started_at ASC, session_id ASC`, each `{sessionId, startedAt, endedAt, readings}`; `endedAt` may be `null` (`api/db.py:1637-1651,1707-1715`) |
+| `readings` | Measured rows ordered `ts ASC, seq ASC`, capped at `DAY_READINGS_LIMIT` = **2000**; each entry `{seq, sessionId, ts, publishedAt, tier, spo2, heartRate, hrv, motion}` (`ts` UTC ISO, `publishedAt` epoch-ms or `null`; no `topic`/`reason`) (`api/db.py:1653-1691`) |
+| `truncated` / `totalReadings` | `totalReadings` is the untruncated window count; `truncated = totalReadings > len(readings)` — `stats`/`vitals` stay complete when the list is cut (`api/db.py:1717-1718`) |
+| Scoping | Every query filters `r.patient_id = caller` **and** joins `sessions` on `s.patient_id = caller` — out-of-window and cross-patient rows never count or leak (`api/db.py:1618-1634,1640-1651,1656-1668`) |
+
+- Test coverage: `tests/test_api_readings.py` (5 DB-backed cases,
+  `:364-517`) covers the 401/403 gates, the empty window (all-zero stats, null
+  vitals, `sessions`/`readings` empty), stats/vitals/sessions ordering and
+  cross-patient plus boundary isolation, the truncation cap with full stats,
+  and the 422 validation cases. Full sweep (2027-01-01): 723 passed /
+  0 skipped (`tests/ benchmark/tests/ ai/tests/ -q`).
 
 ---
 
@@ -634,7 +673,8 @@ that means end-to-end.
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` on session restore / after rotation; refreshes the stored credential (`apiAuth.js:388-397`). `App.js` loads the cached credential first, then refreshes best-effort (offline restore keeps cached creds, `app/App.js:101-119`) |
 | Device / Garmin calls | `fetchDevices()` (returns `{devices, watches}`; `watches` defaults to `[]` against an older API), `bindDevice()`, `deleteDevice()` (`apiAuth.js:413-445`) and `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` (`apiAuth.js:487-510`) via `authedFetch`, used by `app/screens/DeviceScreen.js` (one card per watch with source rows labelled `Garmin Connect — nightly recorded` / `Connect IQ — live relay` / `Demo band — simulated/replay`; a single **Add a connection** card lists only kinds not yet attached — a method disappears once bound and returns after its source Remove; all three attached → card hidden + muted “All connection methods added — remove a source to change it” hint; “Other devices” only for unmapped flat rows) |
 | Connect IQ pairing call | `confirmCiqPairing(code, displayName?)` → `POST /ciq/pair/confirm` via `authedFetch` (`apiAuth.js:447-457`); 404/409/410/429 details surface verbatim in the DeviceScreen error banner; success shows “Watch paired — waiting for the watch to claim” and reloads `fetchDevices()` |
-| `fetchLatestReadings()` | `GET /readings/latest` via `authedFetch` (`apiAuth.js:419-421`); returns `{session}` (`session` null when the patient has no readings). Called by `SleepContext.refreshLatestReading()` on patient provider mount and `HomeScreen` `useFocusEffect` (`app/context/SleepContext.js:286-313,673-676`; `app/screens/HomeScreen.js:41-45`) to seed the last persisted session (`docs/ARCHITECTURE.md`) |
+| `fetchLatestReadings()` | `GET /readings/latest` via `authedFetch` (`apiAuth.js:419-421`); returns `{session}` (`session` null when the patient has no readings). Called by `SleepContext.refreshLatestReading()` on patient provider mount and `HomeScreen` `useFocusEffect` (`app/context/SleepContext.js:295-320,708-711`; `app/screens/HomeScreen.js:49-53`) to seed the last persisted session (`docs/ARCHITECTURE.md`) |
+| `fetchDaySummary(fromIso, toIso)` | `GET /readings/day?from=…&to=…` via `authedFetch` (`apiAuth.js:424-429`); returns the day summary body. Called by `SleepContext.refreshDaySummary()` — patient provider mount, `AppState` active, a 10 s active-gated interval and Home/Report focus (`app/context/SleepContext.js:21,324-345,713-729`; `app/screens/HomeScreen.js:49-53`; `app/screens/ReportScreen.js:21-26`) (`docs/ARCHITECTURE.md`) |
 | `app/.env.development` | `EXPO_PUBLIC_API_URL=http://<LAN-IP>:8000` — same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP`, so **restart `npx expo start`** after changing it. No MQTT user/password keys: broker credentials come from the login/refresh path |
 | User storage / token storage | User object (`current_user`, AsyncStorage — non-sensitive). JWT (`auth_token`, `expo-secure-store` → iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build). MQTT credential JSON (`mqtt_credentials`, same SecureStore/AsyncStorage rule; `apiAuth.js:18-30`) |
 | `logout()` | Clears the AsyncStorage user, deletes the secure-store token **and** the stored MQTT credential (`apiAuth.js:56-60,153-155`) |

@@ -49,6 +49,18 @@ sessionStats: {
   normal: number, background: number, total: number
 }
 
+daySummary: {                     // patient only — GET /readings/day snapshot
+  dateKey: string|null,           // device-local YYYY-MM-DD
+  window: { from: string|null, to: string|null },   // UTC ISO-8601 instants
+  stats: { critical, important, normal, background, total },
+  vitals: { spo2: {min, avg, max}, heartRate: {...}, hrv: {...} },  // nulls when empty
+  sessions: [{ sessionId, startedAt, endedAt, readings }],
+  readings: [{ seq, sessionId, ts, publishedAt, tier, spo2, heartRate, hrv, motion }],  // capped at 2000
+  truncated: boolean,
+  totalReadings: number,
+  lastSyncedAt: number|null,
+}
+
 spo2History:  number[]   // rolling last-10 SpO2 values (initialised to [97×10])
 
 eventLog: Array<{
@@ -89,7 +101,9 @@ onMessage(topic, data)
   5. setPatientStates[patientId]         — currentData, spo2History, sleepTimeline, eventLog (Critical/Important only), lastPublishedAt from data.publishedAt
   6. setSessionStats(data.stats)         — if present
   7. recordDelivery(...)                 — distinct seq per session; delivery from data.stats delta
-  8. update patientSnapshots / deviceSnapshots (roster LIVE overlay)
+  8. day summary (patient only, own measured readings with seq): local-date change →
+     reset + refetch, else applyLiveReading when received ≥ the in-flight fetch issue time
+  9. update patientSnapshots / deviceSnapshots (roster LIVE overlay)
 ```
 
 `parseTopic(topic)` (`app/context/SleepContext.js:33-62`) accepts
@@ -100,19 +114,19 @@ onMessage(topic, data)
 ### Persisted latest-session seed (patient only)
 
 Patient mode has a second, non-live data source: the last persisted session
-from Postgres via `GET /readings/latest` (`api/main.py:600-614`,
+from Postgres via `GET /readings/latest` (`api/main.py:602-616`,
 `api/db.py:1499-1594`). `SleepProvider` calls `refreshLatestReading()` on mount
-when `activeRole === 'patient'` (`app/context/SleepContext.js:673-676`), and
-`HomeScreen` calls it on every focus (`app/screens/HomeScreen.js:41-45`); the
-function is exposed through context (`app/context/SleepContext.js:767`).
+when `activeRole === 'patient'` (`app/context/SleepContext.js:708-711`), and
+`HomeScreen` calls it on every focus (`app/screens/HomeScreen.js:49-53`); the
+function is exposed through context (`app/context/SleepContext.js:820`).
 
 - `fetchLatestReadings()` (`app/auth/apiAuth.js:419-421`) → body `{session}`;
   `null`/request failure is a no-op (`try/catch` keeps live-only behaviour).
   A per-provider in-flight ref (`latestReadingInFlightRef`,
-  `app/context/SleepContext.js:258,286-313`) drops overlapping calls, and the
-  account/role is re-checked after the await (`:295-296`).
+  `app/context/SleepContext.js:264,295-320`) drops overlapping calls, and the
+  account/role is re-checked after the await (`:305`).
 - `buildPersistedPatientState(account, session)`
-  (`app/context/SleepContext.js:119-188`) maps the snapshot into the same
+  (`app/context/SleepContext.js:122-191`) maps the snapshot into the same
   per-patient shape as live MQTT state: `patientId`/`deviceId`/`sessionId`,
   `currentData` from `session.latest` with `lastUpdated: 'Last synced'`,
   `sessionStats` from `session.stats`, last-10 `spo2History`, last-120
@@ -120,10 +134,10 @@ function is exposed through context (`app/context/SleepContext.js:767`).
   first, cap 50, id `persisted-<sessionId>-<seq>`). See
   `docs/DATA_MODEL.md` for the full field mapping.
 - **`lastPublishedAt` guard:** live MQTT messages record
-  `data.publishedAt` as `lastPublishedAt` (`app/context/SleepContext.js:483`);
-  the seed carries `session.latest.publishedAt` (`:155`). `setPatientStates`
+  `data.publishedAt` as `lastPublishedAt` (`app/context/SleepContext.js:506`);
+  the seed carries `session.latest.publishedAt` (`:158`). `setPatientStates`
   replaces the patient entry only when the stored `lastPublishedAt` is null or
-  the fetched snapshot is present and `>=` it (`:300-307`) — a newer live MQTT
+  the fetched snapshot is present and `>=` it (`:309-316`) — a newer live MQTT
   session is never overwritten by an older persisted snapshot, while a later
   session or the same session with newer data still seeds.
 - Only patient state is seeded. Doctor/admin mode, `deviceSnapshots`,
@@ -139,6 +153,47 @@ function is exposed through context (`app/context/SleepContext.js:767`).
   stats messages are not stored), so `sessionStats.total` after a seed can be
   lower than the publisher's live `stats.total`; the live message overwrites it
   on arrival (`docs/DATA_MODEL.md`).
+
+### Day-scoped summary (patient only)
+
+The patient screens show a **day** view backed by persisted `readings` through
+`GET /readings/day` (`docs/AUTH_API.md`), independent of the live session's
+lifetime. `SleepProvider` keeps it in `daySummary` and exports
+`refreshDaySummary()` (`app/context/SleepContext.js:251,821-822`); non-patient
+roles receive `INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-19`). The
+pure helpers live in `app/context/daySummary.js`: `DAY_READINGS_LIMIT = 2000`
+(`:1`), `localDayWindow` (`:24-33`), `mergeDaySnapshot` (`:40-67`) and
+`applyLiveReading` (`:80-123`); `fetchDaySummary(fromIso, toIso)`
+(`app/auth/apiAuth.js:424-429`) calls the endpoint.
+
+- **Window:** `localDayWindow(now)` builds device-local midnight →
+  `now` and sends both as UTC ISO instants; `dateKey` comes from local
+  `getFullYear/getMonth/getDate` (never the UTC date). The API's half-open
+  `[from, to)` window is echoed back as `window`.
+- **Refresh cadence:** `refreshDaySummary()` runs on patient provider mount,
+  on `AppState` `active`, on Home/Report focus and on a
+  `DAY_REFRESH_MS = 10000` interval that only fires while
+  `AppState.currentState === 'active'` (`app/context/SleepContext.js:21,713-729`).
+  `dayInFlightRef` drops overlapping calls (`:265,324-345`); a successful
+  response is merged by `mergeDaySnapshot`, which replaces every server field
+  wholesale (previous counters are ignored).
+- **Live increments:** own-patient measured readings (seq-bearing only,
+  `ownPatientId && !isStatsOnly`, `app/context/SleepContext.js:582-592`) bump
+  `daySummary` locally via `applyLiveReading` so the screen moves between
+  fetches — but only when received at/after the in-flight fetch was issued
+  (`dayIssuedAtRef`, set before awaiting at `:333`). Stats-only background
+  messages carry no `seq` and never count.
+- **Midnight reset:** a local-date change observed on a message resets
+  `daySummary` to `INITIAL_DAY_SUMMARY` and refetches (`:584-588`); a refresh
+  whose date key no longer matches the ref is discarded (`:339`).
+- **API failure:** a rejected/401 fetch is caught and keeps the last known
+  summary; live increments continue (`:341-343`).
+- **Unchanged:** live MQTT cards (`currentData`, `spo2History`), the
+  latest-session seed (`refreshLatestReading`) and session-scoped delivery
+  accounting (`networkStats`, `networkStatsBySession`, `recordDelivery`) stay
+  session-scoped — delivery % is only meaningful against one session's `seq`
+  baseline and is the benchmark's evidence, so it is not folded into the day
+  view.
 
 ### Estimated latency (RTT/2)
 
@@ -251,7 +306,7 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` — refreshes the caller's credential after restore/secret rotation and updates storage (`apiAuth.js:388-397`) |
 | `fetchDevices()` / `bindDevice(deviceId, displayName?)` / `deleteDevice(deviceId)` | Patient device registry endpoints (`apiAuth.js:413-445`): `GET /devices` → `{devices, watches}` (`watches` normalizes to `[]` against an older API), `POST /devices/bind` (flat legacy row, no watch source), `DELETE /devices/{id}` (deleting the caller's Garmin device also clears the key; deleting a CIQ device revokes its token), used by the My Device screen |
 | `confirmCiqPairing(code, displayName?)` | `POST /ciq/pair/confirm` (`apiAuth.js:447-457`) — patient confirms the code shown on a Connect IQ watch; returns `{watch, deviceId}`; 404/409/410/429 details surface verbatim in the DeviceScreen error banner |
-| `fetchLatestReadings()` | `GET /readings/latest` (`apiAuth.js:419-421`) — patient's newest persisted session snapshot (`{session}` or `{session: null}`); used by `SleepContext.refreshLatestReading()` on patient provider mount / Home focus (`SleepContext.js:286-313,673-676`; `HomeScreen.js:41-45`) |
+| `fetchLatestReadings()` | `GET /readings/latest` (`apiAuth.js:419-421`) — patient's newest persisted session snapshot (`{session}` or `{session: null}`); used by `SleepContext.refreshLatestReading()` on patient provider mount / Home focus (`SleepContext.js:295-320,708-711`; `HomeScreen.js:49-53`) |
 | `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:487-510`), used by the My Device screen |
 | `logout()` | `AsyncStorage.multiRemove(['current_user', 'auth_token'])` + clears the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
 
@@ -324,9 +379,9 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 ## Screens
 
 ### HomeScreen
-- **Reads:** `currentData`, `spo2History`, `aiRecommendation`, `networkStats`, and `refreshLatestReading` (`app/screens/HomeScreen.js:36-45`)
-- **Focus refresh:** `useFocusEffect` calls `refreshLatestReading()` on every Home focus (`app/screens/HomeScreen.js:41-45`), so reopening the app (or returning to Home) seeds the last persisted session from Postgres.
-- **Key UI:** Tier status card, vitals grid (4× VitalCard), SpO2 sparkline (inline `SparkLine` component), critical alert box (conditional), MQTT topic footer. The "no data" placeholder tests `currentData.lastUpdated === 'Waiting...'` (`HomeScreen.js:53`), so a persisted seed (`lastUpdated: 'Last synced'`) renders the last night's vitals/tier instead of the placeholder; a newer live MQTT reading replaces it.
+- **Reads:** `currentData`, `spo2History`, `aiRecommendation`, `networkStats`, `daySummary`, and `refreshLatestReading` / `refreshDaySummary` (`app/screens/HomeScreen.js:44-54`)
+- **Focus refresh:** `useFocusEffect` calls `refreshLatestReading()` and `refreshDaySummary()` on every Home focus (`app/screens/HomeScreen.js:49-53`), so reopening the app (or returning to Home) seeds the last persisted session from Postgres and re-reads the day window.
+- **Key UI:** Tier status card, **Today** day strip (day total + tier chips via `tierShortLabel`, SpO2/HR/HRV `min / avg / max` with units from `DAY_TEXT`; `No readings yet today` and `—` — never a `0` — when the day is empty, `app/screens/HomeScreen.js:127-168`), vitals grid (4× VitalCard), SpO2 sparkline (inline `SparkLine` component), critical alert box (conditional), MQTT topic footer. The "no data" placeholder tests `currentData.lastUpdated === 'Waiting...'` (`HomeScreen.js:53`), so a persisted seed (`lastUpdated: 'Last synced'`) renders the last night's vitals/tier instead of the placeholder; a newer live MQTT reading replaces it.
 - **Colour logic:** SpO2 < 90 → red; < 95 → amber; else green. HR outside 40–100 → red. HRV < 20 → amber.
 
 ### AlertsScreen (patient)
@@ -334,9 +389,9 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Key UI:** Header with live counts, then the shared `EventLog` component. Empty state distinguishes "no data yet" from "no matches for filter". Only Critical and Important events appear (context filters Normal/Background at ingestion).
 
 ### ReportScreen
-- **Reads:** `sessionStats`, `currentData`, `sleepTimeline` (all populated by the persisted seed on patient reopen — last-120 readings timeline, persisted counts)
-- **Key UI:** 3×2 summary card grid, per-tier bar rows (TierBar), stacked proportional bar, QoS transmission table, SpO2/HR timelines, "Export PDF" button. Percentage guard: `total` defaults to 1 to avoid division by zero.
-- **Export:** "Export PDF" opens `components/ReportExportSheet`; each report row (live session / nightly pattern) carries a trailing Share + Save pair. Share delegates to `services/exportSessionReport` / `exportPatternReport` (`expo-print` HTML → PDF → OS share sheet). Save (Android) builds the same PDF and downloads it via `services/saveToDevice` (`expo-print` → SAF folder grant, persisted in `AsyncStorage` so later saves are silent). Session PDF tiers render `TIER_LONG_LABELS` (`app/config/displayText.js:20-25`): summary cards **Critical Events / Moderate Events / Low Priority Readings**, Current Tier badge and Tier Distribution/timeline tier column map Important→Moderate and Normal→Low Priority (`app/services/exportSessionReport.js:39,91-99,113,120-132`); the QoS topic table keeps raw topic strings (`sleep/important`, `sleep/normal`; `:136-143`).
+- **Reads:** `daySummary` (the day-scoped snapshot from `GET /readings/day`), `currentData`, `aiRecommendation`, `patientId`, `refreshDaySummary` (`app/screens/ReportScreen.js:17`); `useFocusEffect` calls `refreshDaySummary()` on every focus (`:21-26`). The session-scoped `sessionStats`/`sleepTimeline` are no longer read here — Home/Alerts still use the persisted seed.
+- **Key UI:** title `EXPORT_SHEET_TEXT.session.title` (**Sleep report**) with subtitle `Today · N readings`; summary cards from `daySummary.stats`; per-tier bar rows (TierBar) and stacked proportional bar from `daySummary.stats` (`total` defaults to 1 to avoid division by zero); HR Min/Avg/Max from `daySummary.vitals.heartRate`; SpO2/HR timelines from `daySummary.readings` downsampled to ≤180 rows (`downsample`, `:311`); the Current SpO2 / HR / tier cards still come from `currentData` with the `Waiting...` placeholder rule (`:29`).
+- **Export:** "Export PDF" opens `components/ReportExportSheet`; the day row (sheet key `session`, `EXPORT_SHEET_TEXT.session` copy) and the unchanged nightly pattern row each carry Share + Save. Share delegates to `exportSleepReport` / `exportPatternReport` (`expo-print` HTML → PDF → OS share sheet); Save (Android) builds the same PDF and downloads it via `services/saveToDevice` (SAF folder grant persisted in `AsyncStorage`). The day row passes `scopeLabel: 'Today'`, the local `HH:MM → HH:MM` window label and the full `daySummary` snapshot (`app/screens/ReportScreen.js:97-116`) to the single builder `buildSleepReportPdf` / `exportSleepReport` (`app/services/exportSessionReport.js:76-270`; `SLEEP_REPORT_TEXT`, `app/config/displayText.js:191-199`): Summary cards **Critical Events / Moderate Events / Low Priority Readings / Background** and tier distribution via `TIER_LONG_LABELS` (`displayText.js:20-25`), sessions table, QoS topic table (raw `sleep/important`, `sleep/normal` topics) followed by the sleep-only note (`:247`), the **Measured readings** table with the truncation note when `truncated` (`:172-179`), and the `DISCLAIMER` footer.
 
 ### NetworkScreen
 - **Reads:** `networkStats`, `sessionStats`, `latencyStats`
@@ -420,7 +475,7 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Live overlay:** when the route patient is streaming, vitals, tier (from the payload), critical count and the last message topic come from the live snapshot; otherwise the seeded record is shown with neutral (grey) values
 - **Tier:** payload tier when live (fallback `deriveTier(spo2)`); non-live records show a neutral "OFFLINE — no live session" banner instead of deriving a severity from the record
 - **Watch chips:** one chip per unified watch when `patient.watches` is non-empty (`w.display_name || 'Watch'`), else the flat `patient.devices` mapping (`d.display_name || d.device_id`) against an older API (`PatientDetailScreen.js:136-138,288-298`). The roster row passes `watches` through (`rosterLive.js:23-25`); live mapping still joins on flat `devices`/`deviceSnapshots`
-- **Report export:** the "Export PDF" button opens `components/ReportExportSheet`; report builders stamp the patient's name/ID into the PDF header. Share/Save actions per row; session row enabled only once this patient has streamed during this app run (otherwise disabled with "No session to export")
+- **Report export:** the "Export PDF" button opens `components/ReportExportSheet`; report builders stamp the patient's name/ID into the PDF header. Share/Save actions per row; the live-session row (sheet copy `EXPORT_SHEET_TEXT.liveSession`, `app/screens/doctor/PatientDetailScreen.js:243-246`) is enabled only once this patient has streamed during this app run (otherwise disabled with "No session to export"). It calls the same `buildSleepReportPdf` / `exportSleepReport` builder with `scopeLabel: 'Live session'`, `sessions: []` and the live `sleepTimeline` as `readings` (`:188-205`); with no `vitals` passed, the builder derives min/avg/max from the rows (`app/services/exportSessionReport.js:98-102`)
 
 ### DoctorAlertsScreen (doctor)
 - **Reads:** `eventLog`, `sessionStats`, `patientSnapshots`

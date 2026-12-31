@@ -185,16 +185,17 @@ The table maps each payload field to the state it updates:
 | `spo2` | `patientStates[patientId].spo2History` (appended, last 10 kept) |
 | `tier`, `spo2`, `heartRate`, `timestamp`, `reason`, `topic`, `patientId`, `deviceId`, `sessionId`, `publishedAt` | `patientStates[patientId].eventLog` (Critical and Important only; identity kept on the entry) |
 | `sessionId`, `tier`, `qos`, `seq`, `stats` | `networkStatsBySession` (delivery accumulator per session) and the derived `networkStats` |
+| `seq`-bearing measured reading (own patient) | `daySummary` (patient only — `stats`, `vitals`, `readings`, `totalReadings`, `truncated`) via `applyLiveReading` when received at/after the in-flight fetch issue time; seq-less stats-only messages never count (`app/context/daySummary.js:80-123`, `app/context/SleepContext.js:582-592`) |
 | `patientId` | `patientSnapshots` (per-patient last reading) |
 | `deviceId` | `deviceSnapshots` (per-device last reading — the roster's LIVE overlay) |
 
 ### Persisted latest-session snapshot (patient only)
 
 When a patient opens the app (provider mount) or revisits Home, the context
-fetches `GET /readings/latest` (`app/auth/apiAuth.js:417-420`;
-`app/context/SleepContext.js:286-313`, called at `:673-676` and
-`app/screens/HomeScreen.js:41-45`) and maps the response through
-`buildPersistedPatientState` (`app/context/SleepContext.js:119-188`) into the
+fetches `GET /readings/latest` (`app/auth/apiAuth.js:419-421`;
+`app/context/SleepContext.js:295-320`, called at `:708-711` and
+`app/screens/HomeScreen.js:49-53`) and maps the response through
+`buildPersistedPatientState` (`app/context/SleepContext.js:122-191`) into the
 same `patientStates[account]` entry the live MQTT path writes. The endpoint
 contract is in `docs/AUTH_API.md`; the snapshot has `sessionId`, `deviceId`,
 `startedAt`, `endedAt`, `totalReadings`, `stats`, `readings` (newest 500
@@ -202,12 +203,12 @@ contract is in `docs/AUTH_API.md`; the snapshot has `sessionId`, `deviceId`,
 
 | Snapshot field | Context state | Mapping |
 |---|---|---|
-| `latest.tier/spo2/heartRate/hrv/motion/reason` | `currentData` | Copied; `motion` defaults to `0`, `reason` to `""`; `timestamp` is `formatTime(publishedAt \|\| ts)`; `lastUpdated: 'Last synced'` (`SleepContext.js:156-165`) |
-| `stats.*` | `sessionStats` | `critical/important/normal/background/total` copied with `0` defaults (`:166-172`) |
-| `readings[-10:].spo2` | `spo2History` | Last 10 persisted SpO2 values; `INITIAL_SPO2_HISTORY` when empty (`:125,173`) |
-| `readings[-120:]` | `sleepTimeline` | `{ts, time, spo2, heartRate, hrv, motion, tier}` per reading, `ts` = `publishedAt \|\| Date.parse(ts)` (`:107-110,174-185`) |
-| `readings` where `tier` is `Critical`/`Important` | `eventLog` | Newest-first, cap **50**; `id: 'persisted-<sessionId>-<seq>'`, `order: seq`, `duration: '—'`, `patientId` = account, `deviceId`/`sessionId` from the snapshot, `tsMs` = `readingEpoch(r)` (`:126-148`) |
-| `latest.publishedAt` | `lastPublishedAt` | Guard value: a persisted seed never replaces state whose live `lastPublishedAt` is newer (and the snapshot must be present with `fetchedPublishedAt >= prior.lastPublishedAt`); live MQTT messages set `lastPublishedAt = data.publishedAt` (`SleepContext.js:298-307,483`) |
+| `latest.tier/spo2/heartRate/hrv/motion/reason` | `currentData` | Copied; `motion` defaults to `0`, `reason` to `""`; `timestamp` is `formatTime(publishedAt \|\| ts)`; `lastUpdated: 'Last synced'` (`SleepContext.js:159-168`) |
+| `stats.*` | `sessionStats` | `critical/important/normal/background/total` copied with `0` defaults (`:169-175`) |
+| `readings[-10:].spo2` | `spo2History` | Last 10 persisted SpO2 values; `INITIAL_SPO2_HISTORY` when empty (`:128,176`) |
+| `readings[-120:]` | `sleepTimeline` | `{ts, time, spo2, heartRate, hrv, motion, tier}` per reading, `ts` = `publishedAt \|\| Date.parse(ts)` (`:110-113,177-188`) |
+| `readings` where `tier` is `Critical`/`Important` | `eventLog` | Newest-first, cap **50**; `id: 'persisted-<sessionId>-<seq>'`, `order: seq`, `duration: '—'`, `patientId` = account, `deviceId`/`sessionId` from the snapshot, `tsMs` = `readingEpoch(r)` (`:129-151`) |
+| `latest.publishedAt` | `lastPublishedAt` | Guard value: a persisted seed never replaces state whose live `lastPublishedAt` is newer (and the snapshot must be present with `fetchedPublishedAt >= prior.lastPublishedAt`); live MQTT messages set `lastPublishedAt = data.publishedAt` (`SleepContext.js:309-316,506`) |
 
 **Stats count persisted readings only.** Ingest persists reading rows
 (any tier with `seq`) and skips seq-less background-stats messages, so the
@@ -219,6 +220,42 @@ MQTT message replaces `currentData`/`sessionStats`/timeline/eventLog through
 the normal update flow; the seed is a best-effort restore (failed/401 fetch
 keeps live-only behaviour) and never touches doctor/admin, `deviceSnapshots`,
 `patientSnapshots`, delivery accounting or latency.
+
+### Day summary snapshot (patient only)
+
+The patient screens' day view reads persisted `readings` — the day-scope
+source of truth — through `GET /readings/day` (contract in
+`docs/AUTH_API.md`) and keeps the result in the `daySummary` context value
+(`app/context/SleepContext.js:251,821-822`); non-patient roles receive
+`INITIAL_DAY_SUMMARY` (`app/context/daySummary.js:3-19`).
+
+| Field | Meaning |
+|---|---|
+| `dateKey` | Device-local `YYYY-MM-DD` from local date getters — never the UTC date (`app/context/daySummary.js:24-33`) |
+| `window.from` / `window.to` | UTC ISO instants of local midnight and "now", sent as `from`/`to` and echoed by the API (half-open `[from, to)`) |
+| `stats` | `{critical, important, normal, background, total}` over all measured rows in the window |
+| `vitals` | `{spo2, heartRate, hrv}` × `{min, avg, max}`; `null` when no in-window rows for that metric |
+| `sessions` | Contributing sessions (`sessionId`, `startedAt`, `endedAt`, `readings` count), `startedAt ASC` |
+| `readings` | Measured rows `ts ASC, seq ASC`, capped at `DAY_READINGS_LIMIT` (2000) — the report table renders these; live increments append the same entry shape while under the cap |
+| `truncated` / `totalReadings` | Untruncated window count and `totalReadings > readings.length`; `stats`/`vitals` stay complete |
+| `lastSyncedAt` | Client epoch-ms of the fetch that produced the snapshot |
+
+- **Periodic statistics are never stored.** `ingest/worker.py:209` returns
+  early for a `sleep/background` payload with no `seq`, so the day store holds
+  measured rows only; `stats.background` counts measured rows classified
+  `Background`. App-side, `applyLiveReading` returns the summary unchanged for
+  a seq-less message (`app/context/daySummary.js:80-83`).
+- **Fetch vs live:** `mergeDaySnapshot` replaces every server field wholesale
+  with the response (it ignores `prev` counters, `:40-67`); `applyLiveReading`
+  applies only to own-patient measured readings received at/after the in-flight
+  fetch issue time (`app/context/SleepContext.js:333,582-592`), so a reading
+  that raced a fetch is overwritten by the merge instead of double-counted.
+- **Day rollover** (local date change while the app is open) resets
+  `daySummary` to `INITIAL_DAY_SUMMARY` and refetches (`:584-588`); a fetch
+  response whose date key no longer matches is discarded (`:339`).
+- Session-scoped delivery accounting (`networkStats`,
+  `networkStatsBySession`, `recordDelivery`) is unchanged and is **not**
+  folded into `daySummary`.
 
 ---
 

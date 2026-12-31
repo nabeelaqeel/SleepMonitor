@@ -1,12 +1,24 @@
 # Design: day-scoped patient view + day "Sleep report"
 
-Status: **proposed** (2027-01-01) — direction agreed with the owner; scope
-check, task breakdown and delegation belong to `fyp-manager`. Scope: `api/`
-(one new patient-only endpoint), `app/` (context state, Home/Report screens,
-PDF builder, display strings, auth client) and docs. No schema change,
-`ingest/` unchanged, and none of the locked decisions touched
-(`publisher/tier_rules.py`, `benchmark/README.md`, `mosquitto/mosquitto.conf`
-all stay as-is).
+Status: **implemented on `feature/day-scope-and-sleep-report`** (2027-01-01;
+commits `69ad84d`, `6a6f4e0`, `b038b92`, `3f3aa36`, `6ff96f9`) — direction
+agreed with the owner; scope check, task breakdown and delegation belong to
+`fyp-manager`. Scope: `api/` (one new patient-only endpoint), `app/` (context
+state, Home/Report screens, PDF builder, display strings, auth client) and
+docs. No schema change, `ingest/` unchanged, and none of the locked decisions
+touched (`publisher/tier_rules.py`, `benchmark/README.md`,
+`mosquitto/mosquitto.conf` all stay as-is).
+
+**Implementation status (updated 2027-01-01):**
+
+| Stage / item | Status | Evidence |
+|---|---|---|
+| API — patient-only `GET /readings/day` | Implemented | `api/main.py:619-647` (401 bad bearer, 403 non-patient `Only patients view their day readings`, naive bound 422, `from >= to` 422, span > 48 h 422, UTC normalise; route beside `GET /readings/latest` `:602-616`); `api/db.py:1597-1598` (`DAY_READINGS_LIMIT = 2000`, `DAY_WINDOW_MAX_SPAN = timedelta(hours=48)`) and `patient_day_summary()` `:1601-1719` (stats/vitals over all in-window rows, `sessions` `started_at ASC`, `readings` `ts ASC, seq ASC` capped, `truncated`/`totalReadings`); tests `tests/test_api_readings.py:364-517` (5 new DB-backed cases) |
+| App — day state (`daySummary`, `refreshDaySummary`) | Implemented | `app/auth/apiAuth.js:424-429` `fetchDaySummary`; `app/context/daySummary.js` (`DAY_READINGS_LIMIT = 2000` `:1`, `INITIAL_DAY_SUMMARY` `:3-19`, `localDayWindow` `:24-33`, `mergeDaySnapshot` `:40-67`, `applyLiveReading` `:80-123`); `app/context/SleepContext.js:21` `DAY_REFRESH_MS = 10000`, `:251` state, `:265-267` refs, `:324-345` `refreshDaySummary` (`dayInFlightRef`, `dayIssuedAtRef` set before the await, date-key guard on merge, catch keeps last summary), `:582-592` live increment / rollover, `:713-729` patient-only effect (mount + `AppState` active + active-gated interval), `:821-822` provider value; session-scoped `networkStats`/`networkStatsBySession`/`recordDelivery` unchanged |
+| App — Home "Today" strip | Implemented | `app/screens/HomeScreen.js:46-53` focus refresh (`refreshLatestReading` + `refreshDaySummary`), `:127-168` day strip (`No readings yet today` / `—` on an empty day, tier chips via `tierShortLabel`, `min / avg / max` with units); `app/config/displayText.js:96-109` `DAY_TEXT` (incl. `spo2Unit`/`hrUnit`/`hrvUnit`) |
+| App — day-scoped "Sleep report" + doctor live-session caller | Implemented | `app/services/exportSessionReport.js:76-257` `buildSleepReportPdf`, `:259-270` `exportSleepReport`/`shareSleepReport` (old `buildSessionReportPdf`/`exportSessionReport`/`shareSessionReport` removed); `app/config/displayText.js:191-199` `SLEEP_REPORT_TEXT`, `:177-181` `EXPORT_SHEET_TEXT.liveSession`; `app/screens/ReportScreen.js:17,21-26,39,97-116` day args; `app/screens/doctor/PatientDetailScreen.js:188-205,243-246` `scopeLabel: 'Live session'`, `sessions: []`, live-session sheet copy (fix `6ff96f9`) |
+| Docs — API, architecture, data model, checklist, design note | Complete (2027-01-01) | `docs/AUTH_API.md` (endpoint row, `## Day summary endpoint (patient only)` contract, `fetchDaySummary` app row), `docs/ARCHITECTURE.md` (state shape, update-flow step, `### Day-scoped summary (patient only)`, Home/Report/PatientDetail entries), `docs/DATA_MODEL.md` (payload → `daySummary` row, `### Day summary snapshot (patient only)`), `docs/DEVICE_TESTING.md` §C C5–C13; sweep 2027-01-01: `.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q` → **723 passed / 0 failed / 0 skipped** (local Postgres up); babel parse check on the 8 modified app files ok; `ruff check api ingest publisher garmin` clean |
+| Remaining (manual on-device) | Pending | `docs/DEVICE_TESTING.md` §C C5–C13 — live day increments, publisher restart/stop survival, local-midnight rollover, non-UTC timezone, PDF truncation past 2,000 rows, sleep-only note, doctor "Live session" export, API-down resilience; the app has no test runner |
 
 ## Intent
 
@@ -37,8 +49,10 @@ This note records the agreed design. It is not an implementation plan.
 | Verification | `app/package.json` has no test script — app verification is syntax checks plus the manual checklist in `docs/DEVICE_TESTING.md`. |
 
 The graph was consulted first (`graphify-out/GRAPH_REPORT.md` snapshot
-2027-01-01) and confirms no day-scoped endpoint, context value or "Sleep
-report" exists yet.
+2027-01-01) and confirmed that no day-scoped endpoint, context value or "Sleep
+report" existed at design time — this section and the "Likely files touched"
+list describe the pre-build tree; the implementation status table above holds
+the shipped anchors.
 
 ## Decisions
 
@@ -212,6 +226,12 @@ No "include periodic statistics" toggle. The AI "Sleep pattern report
 Doctor `PatientDetailScreen.js` touched only to call the rebuilt builder.
 
 ## Open questions
+
+Resolved in the implementation: (1) the ~10 s day refresh polls whenever the
+patient app is `active` (`AppState.currentState === 'active'`, not broker
+state) — the day view is API-backed; (2) naive bounds → 422, `from >= to` →
+422, span > 48 h → 422 (`api/main.py:635-646`); (3) `sessions` ordered
+`started_at ASC, session_id ASC` (`api/db.py:1647`).
 
 1. Should the ~10 s day refresh keep polling when the MQTT broker is
    disconnected but the API is reachable (i.e. is "connected" broker-state or
