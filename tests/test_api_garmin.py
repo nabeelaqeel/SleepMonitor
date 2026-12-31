@@ -251,10 +251,7 @@ def test_put_attaches_garmin_source_creating_watch(pg, garmin_key):
 def test_put_attaches_garmin_source_to_existing_ciq_watch(pg, garmin_key):
     patient_id, token = _make_user(pg, "patient")
     ciq_id = f"ciq-test-{patient_id[:8]}"
-    assert client.post(
-        "/devices/bind", json={"device_id": ciq_id, "display_name": "CIQ"},
-        headers=_auth(token),
-    ).status_code == 200
+    assert api.db.bind_device(patient_id, ciq_id, "CIQ") is not None
     watch_id = api.db.ensure_watch_source(patient_id, "connect_iq", ciq_id)
     assert watch_id is not None
 
@@ -279,9 +276,7 @@ def test_put_attaches_garmin_source_to_oldest_watch_without_it(pg, garmin_key):
     ciq_a = f"ciq-a-{patient_id[:8]}"
     ciq_b = f"ciq-b-{patient_id[:8]}"
     for ciq_id in (ciq_a, ciq_b):
-        assert client.post(
-            "/devices/bind", json={"device_id": ciq_id}, headers=headers
-        ).status_code == 200
+        assert api.db.bind_device(patient_id, ciq_id, None) is not None
     first_watch = api.db.create_watch(patient_id, "First watch")
     second_watch = api.db.create_watch(patient_id, "Second watch")
     pg.execute(

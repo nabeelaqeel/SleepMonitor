@@ -76,7 +76,8 @@ CREATE INDEX IF NOT EXISTS idx_watches_patient ON watches (patient_id);
 CREATE TABLE IF NOT EXISTS watch_sources (
     watch_id   UUID NOT NULL REFERENCES watches(watch_id) ON DELETE CASCADE,
     kind       VARCHAR(20) NOT NULL
-               CHECK (kind IN ('garmin_connect', 'connect_iq')),
+               CONSTRAINT watch_sources_kind_check
+               CHECK (kind IN ('garmin_connect', 'connect_iq', 'demo_band')),
     device_id  VARCHAR(100) NOT NULL UNIQUE
                REFERENCES devices(device_id) ON DELETE CASCADE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

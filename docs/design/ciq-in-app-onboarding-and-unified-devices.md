@@ -32,6 +32,15 @@ recorded-night demo backbone.
   `docs/DATABASE.md`, `docs/DATA_MODEL.md`, `docs/DEMO_SETUP.md` §7.5,
   `docs/ARCHITECTURE.md`, `docs/PROJECT_OVERVIEW.md`, `docs/NFR_EVIDENCE.md`,
   `connectiq/collector/README.md`, `docs/DEVICE_TESTING.md` §K.
+- **Cleanup addendum (`docs/design/devices-page-cleanup.md`, implemented
+  2026-12-31):** `watch_sources.kind` now allows a third kind `demo_band`
+  (named `watch_sources_kind_check` + idempotent widening migration),
+  `POST /devices/bind` attaches the bound device as a `demo_band` source and
+  the startup backfill maps every remaining un-sourced device row to
+  `demo_band` (so “Other devices” is only an old-API/unmapped fallback), and
+  the three separate connection cards are consolidated into one
+  **Add a connection** card that lists only still-missing methods. Session
+  sweep at that addendum: 718 passed / 0 skipped.
 
 ## 1. Status and scope
 

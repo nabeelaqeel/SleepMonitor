@@ -521,9 +521,11 @@ def bind_my_device(req: BindDeviceRequest, authorization: str = Header(default="
     claims = require_bearer(authorization)
     if claims.get("role") != "patient":
         raise HTTPException(status_code=403, detail="Only patients bind devices")
-    row = bind_device(str(claims["sub"]), req.device_id, req.display_name)
+    patient_id = str(claims["sub"])
+    row = bind_device(patient_id, req.device_id, req.display_name)
     if row is None:
         raise HTTPException(status_code=409, detail="Device is already bound to another patient")
+    ensure_watch_source(patient_id, "demo_band", req.device_id)
     return {"device": row}
 
 

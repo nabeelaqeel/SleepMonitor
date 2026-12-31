@@ -33,7 +33,10 @@ additive **live vitals relay**, not the evaluation path. A watch can now be
 paired from inside the SleepMonitor app (code shown on the watch → entered in
 My Device; `POST /ciq/pair/*`), receiving a server-minted `ciq-<uuid4>`
 device id and a long-lived device-scoped token; one physical watch is modelled
-as `watches` with `garmin_connect` / `connect_iq` source rows, while `devices`
+as `watches` with `garmin_connect` / `connect_iq` / `demo_band` source rows
+(one consolidated **Add a connection** card on My Device; addendum:
+[`docs/design/devices-page-cleanup.md`](design/devices-page-cleanup.md)),
+while `devices`
 stays the flat attribution map (design:
 [`docs/design/ciq-in-app-onboarding-and-unified-devices.md`](design/ciq-in-app-onboarding-and-unified-devices.md)).
 The watch→phone→HTTPS leg sits **outside the MQTT QoS evaluation** (QoS 2
@@ -126,7 +129,7 @@ app/                        Expo React Native app (own project root)
   screens/
     LoginScreen.js
     HomeScreen.js           live vitals + SpO2 sparkline + persisted seed on focus
-    DeviceScreen.js         unified watch cards (source rows, Other devices), Connect IQ pairing form, Garmin Connect key card, doctor link
+    DeviceScreen.js         unified watch cards (Garmin/Connect IQ/Demo band source rows), consolidated "Add a connection" card (expandable method forms), doctor link
     AlertsScreen.js         Critical/Important event log
     ReportScreen.js         session stats, timeline, PDF export
     ProfileScreen.js        rename + logout
@@ -227,7 +230,7 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | Per-account MQTT isolation (pilot hardening, B-lite) | Working (offline-tested; on-device pending) | Namespaced topics `patient/<uuid>/...`; HMAC-derived credentials (`api/mqtt_auth.py`), generated `mosquitto/passwd` + `mosquitto/acl` (`deploy/sync-mqtt-auth.sh`), `acl_file` added to the locked broker config; publisher/echo/ingest/AI/app updated. Offline tests: `tests/test_mqtt_auth.py`, `tests/test_mqtt_sync.py`, `tests/test_api_mqtt_credentials.py`, `tests/test_echo.py`, extended `tests/test_publisher_contract.py` / `tests/test_ingest_worker.py` / `tests/test_dual_stream.py`. On-device two-account isolation checklist pending (`docs/DEVICE_TESTING.md` §I); static ACL sync limitation (`docs/DEMO_SETUP.md` §6.1) |
 | Watch launcher (pilot hardening, A) | Working (dry-run tested) | `deploy/watches.conf` + `deploy/watch-up.sh` / `watch-down.sh`: one config line per simulated watch, one detached `sleep-pub-<device>` container, host Garmin CSV bind-mounted read-only at `/data/watch.csv`, publisher derives credentials from `PATIENT_ID` + `MQTT_AUTH_SECRET` (no credential edits). Server-side run verified via `--dry-run`; end-to-end launcher run on the stack pending |
 | Patient — Home | Working | Live vitals, SpO2 sparkline, tier card; on patient mount / Home focus `GET /readings/latest` seeds the last persisted session from Postgres (`currentData.lastUpdated: 'Last synced'`, stats, last-10 SpO2, last-120 timeline, Critical/Important eventLog cap 50; `lastPublishedAt` guard keeps newer live MQTT; `docs/ARCHITECTURE.md`) |
-| Patient — Device screen | Partial | Unified watch cards (one per watch: `Garmin Connect — nightly recorded` / `Connect IQ — live relay` source rows with per-source Remove; ungrouped rows under “Other devices”), connect cards always visible once devices load, **Add Connect IQ watch** code form (`POST /ciq/pair/confirm`), legacy watch binding (`POST /devices/bind`), doctor pairing (`POST /auth/link-doctor`; once linked the My Doctor card hides the pairing form and offers **Remove** → `DELETE /auth/my-doctor`), and the **Garmin Connect** card (save/remove Personal API key, status + last4 + last fetch; save also attaches the `garmin_connect` watch source). API endpoints offline/DB-tested (`tests/test_api_devices.py`, `tests/test_api_garmin.py`, `tests/test_api_pairing.py`, `tests/test_ciq_pairing.py`); manual checklist `docs/DEVICE_TESTING.md` §I/§K — on-device card + pairing checks pending |
+| Patient — Device screen | Partial | Unified watch cards (one per watch: `Garmin Connect — nightly recorded` / `Connect IQ — live relay` / `Demo band — simulated/replay` source rows with per-source Remove; “Other devices” only as old-API/unmapped fallback), one consolidated **Add a connection** card listing only missing source kinds — compact method rows expand inline (sole missing auto-expands), a method hides once bound and returns after its source Remove, all three attached → card hidden + “All connection methods added — remove a source to change it” hint (`docs/design/devices-page-cleanup.md`); Connect IQ code form (`POST /ciq/pair/confirm`), demo-band bind (`POST /devices/bind`, now attaches a `demo_band` source), Garmin key form (`PUT /garmin/key`, attaches `garmin_connect`), doctor pairing (`POST /auth/link-doctor`; once linked the My Doctor card hides the pairing form and offers **Remove** → `DELETE /auth/my-doctor`). API endpoints offline/DB-tested (`tests/test_api_devices.py`, `tests/test_api_garmin.py`, `tests/test_api_pairing.py`, `tests/test_ciq_pairing.py`); manual checklist `docs/DEVICE_TESTING.md` §I/§K — on-device CIQ pairing A4 passed 2026-12-31; app-UI screenshot items (§K K11–K17) pending app rebuild (`./deploy/build-apk.sh --staging --install`) |
 | Patient — Alerts | Working | Filterable event log |
 | Network diagnostics (admin System tab) | Working | Delivery measured from `seq` vs publisher `stats`; latency is estimated `RTT/2` via `echo.py` (patient probes only; admin/doctor show `—`) |
 | Patient — Report | Untested | Timeline chart + PDF export (`expo-print` / `expo-sharing`); PDF tiers render display labels (`TIER_LONG_LABELS`: Critical Events / Moderate Events / Low Priority Readings; Important→Moderate, Normal→Low Priority, raw QoS topic strings kept; `app/services/exportSessionReport.js:39,91-142`); export sheet offers Share + Save to device (`expo-file-system` SAF, Android: first save opens a one-time Downloads-folder grant then saves silently — on Android 11+ the system picker may refuse to select the Downloads root, so select or create a subfolder inside it instead; the grant works identically). On-device check pending |
@@ -238,7 +241,7 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | Python publisher | Working | Runs; namespaced topics + LWT `patient/<id>/session/end`, `seq`/`publishedAt`, derived `p-<uuid>` credentials. HRV restored — the demo dataset's third vital was mislabeled `rr` and every reading fell back to 35 ms (Issue 3, resolved). One instance per patient/stream (`PATIENT_ID`, `DEVICE_ID`, `CSV_PATH`, `LOOP_CSV`) |
 | Classifier | Working | The real pipeline uses `publisher/tier_rules.py` — SpO2 + HR + HRV thresholds in one shared module; the legacy simulation classifier is retired (removed) |
 | Mosquitto broker | Working | Container stack: `eclipse-mosquitto:2.1.2-alpine` with locked `mosquitto.conf` (per-account `passwd` + `acl`, `docs/MQTT_SETUP.md` §6). Laptop dev: native system broker on `:1883`/`:9001`, anonymous (no isolation) |
-| PostgreSQL schema | Working | Extended with `seq`, `published_at`, unique keys, delivery columns, `devices`, `watches`/`watch_sources`, `ciq_pairing_requests`/`ciq_device_tokens`, and `garmin_keys` (`docs/DATABASE.md`) |
+| PostgreSQL schema | Working | Extended with `seq`, `published_at`, unique keys, delivery columns, `devices`, `watches`/`watch_sources` (named `watch_sources_kind_check` on `garmin_connect`/`connect_iq`/`demo_band` with idempotent widening migration + three-pass backfill), `ciq_pairing_requests`/`ciq_device_tokens`, and `garmin_keys` (`docs/DATABASE.md`) |
 | Ingest worker | Working | `ingest/worker.py` — subscribes `patient/+/sleep/#` (Q2) + `patient/+/session/#` (Q1); topic patient authoritative, payload `patientId` mismatch dropped, device registry cross-check warns; verified end-to-end (see `docs/DATABASE.md`), dual-session covered by `tests/test_dual_stream.py` |
 | Single-clock benchmark | Complete (v2) | 75/75 main + 12/12 sensitivity runs; 0 hard-gate failures; 7 netem band warnings + 1 `$SYS` note; paho wake-up offset calibrated (AF_UNIX, gate PASS) |
 | Benchmark v1 (simulation + frozen stock-paho runs) | Removed | Code and results deleted from `main`; frozen at the `benchmark-v1-frozen` tag, history in `docs/BENCHMARK_V1_HISTORY.md` |
@@ -401,7 +404,7 @@ npm dependencies were removed. Tracked files: 1060 → ~40.
 ### 10. No automated tests — ⚠️ Partially resolved
 Python server logic now has a pytest suite (`tests/`, `benchmark/tests/`,
 `ai/tests/`; full sweep `.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`
-— 713 passed at the last run, 2026-12-31, local Postgres up, 0 skipped). The
+— 718 passed at the last run, 2026-12-31, local Postgres up, 0 skipped). The
 app still has **no Jest unit tests and no Maestro E2E suite**; on-device
 behaviour rests on the manual checklist in `docs/DEVICE_TESTING.md`.
 
@@ -447,7 +450,7 @@ on-device two-account checklist pending (`docs/DEVICE_TESTING.md` §I). Details:
 | 2 | Single-clock latency benchmark — ✅ Complete (v2) | The panel's explicit ask — authoritative numbers for the write-up. 75/75 main + 12/12 sensitivity runs, AF_UNIX offset calibrated (gate PASS), 0 hard gates; v1 withdrawn to `benchmark-v1-frozen` |
 | 3 | On-device end-to-end demo (app disconnect/reconnect delivery + latency + per-account isolation checklist) | Confirms the QoS claim under interruption and the pilot isolation guarantee (`docs/DEVICE_TESTING.md`) |
 | 4 | AWS deployment via GitHub Container Registry + SSH — CI/CD stack landed on `staging` (`.github/workflows/ci.yml`, `docker-compose.aws.yml`, `docs/CI_CD.md`); staging deploy + existing-server env/sync rollout pending | Learner Lab cannot use the legacy ECR pipeline |
-| 5 | Automated tests (Issue 10) — ✅ Python suites landed (713 passed, 2026-12-31); Jest/Maestro for the app still pending | Regression safety net |
+| 5 | Automated tests (Issue 10) — ✅ Python suites landed (718 passed, 2026-12-31); Jest/Maestro for the app still pending | Regression safety net |
 | 6 | Garmin Venu 3 recorded-night replay (tracked in `docs/design/garmin-venu3-integration.md` + `docs/design/real-use-hardening.md`) — adapter, dual-stream correctness, Personal API fetcher, per-patient encrypted keys + nightly `garmin/patient_job.py` landed; real night 2026-12-23 captured **local only** (not committed). Replay E2E/QA pending; host cron auto-installed by `deploy-staging` (`deploy/garmin-worker-setup.sh`, `.github/workflows/ci.yml:270-287`); once a night is stored, the always-on `sleep-ai-demo` loop computes that patient's post-night recommendation from the latest stored session on a row-order 30 s/row epoch timeline — sparse nights (e.g. the 41-row Garmin replay) yield a best-effort band flagged `limitedData` with the app/report caveat, never a synthetic band | Optional real-data replay source for the live MQTT QoS demo; evaluation corpus stays the synthetic dataset |
 | 7 | Pilot hardening (per-patient isolation, watch launcher, per-user Garmin pull) — code + offline tests on `feature/real-use`; docs/QA/staging deploy pending | Credible closed-pilot deployment (`docs/design/real-use-hardening.md`) |
 

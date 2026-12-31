@@ -145,12 +145,55 @@ def ensure_setup(hash_password) -> None:
             CREATE TABLE IF NOT EXISTS watch_sources (
                 watch_id   UUID NOT NULL REFERENCES watches(watch_id) ON DELETE CASCADE,
                 kind       VARCHAR(20) NOT NULL
-                           CHECK (kind IN ('garmin_connect', 'connect_iq')),
+                           CONSTRAINT watch_sources_kind_check
+                           CHECK (kind IN ('garmin_connect', 'connect_iq', 'demo_band')),
                 device_id  VARCHAR(100) NOT NULL UNIQUE
                            REFERENCES devices(device_id) ON DELETE CASCADE,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (watch_id, kind)
             )
+            """
+        )
+        # Widen the kind CHECK to include 'demo_band' (explicit name so legacy
+        # inline/auto-named constraints can be replaced deterministically).
+        # Widening only: no existing row can fail revalidation; a current
+        # constraint is left untouched so restarts are a no-op.
+        cur.execute(
+            """
+            DO $$
+            DECLARE
+                legacy record;
+                has_current boolean := false;
+            BEGIN
+                FOR legacy IN
+                    SELECT conname, pg_get_constraintdef(oid) AS def
+                    FROM pg_constraint
+                    WHERE conrelid = 'watch_sources'::regclass
+                      AND contype = 'c'
+                      AND (
+                          conname ~ '^watch_sources_kind_check(_[0-9]+)?$'
+                          OR pg_get_constraintdef(oid) ILIKE '%kind%'
+                      )
+                LOOP
+                    IF legacy.conname = 'watch_sources_kind_check'
+                       AND legacy.def ILIKE '%garmin_connect%'
+                       AND legacy.def ILIKE '%connect_iq%'
+                       AND legacy.def ILIKE '%demo_band%' THEN
+                        has_current := true;
+                    ELSE
+                        EXECUTE format(
+                            'ALTER TABLE watch_sources DROP CONSTRAINT %I',
+                            legacy.conname
+                        );
+                    END IF;
+                END LOOP;
+                IF NOT has_current THEN
+                    EXECUTE 'ALTER TABLE watch_sources ADD CONSTRAINT '
+                        || 'watch_sources_kind_check CHECK (kind IN '
+                        || '(''garmin_connect'', ''connect_iq'', ''demo_band''))';
+                END IF;
+            END
+            $$;
             """
         )
         _backfill_watches(cur)
@@ -559,7 +602,7 @@ def get_device(device_id: str) -> dict | None:
     return dict(zip(_DEVICE_COLS, row)) if row else None
 
 
-_WATCH_KINDS = ("garmin_connect", "connect_iq")
+_WATCH_KINDS = ("garmin_connect", "connect_iq", "demo_band")
 
 
 def _attach_watch_source(cur, patient_id: str, kind: str, device_id: str) -> str:
@@ -627,10 +670,10 @@ def _attach_watch_source(cur, patient_id: str, kind: str, device_id: str) -> str
 
 
 def _backfill_watches(cur) -> None:
-    """Attach legacy garmin-* and venu3-ciq-001 rows to watches on startup.
+    """Attach legacy device rows to watches on startup (garmin, CIQ, demo band).
 
     Rows already referenced by watch_sources are skipped, so repeated API
-    starts are a no-op; other legacy rows stay unmapped ("Other devices").
+    starts are a no-op; any remaining device row maps as demo_band.
     """
     cur.execute(
         "SELECT pg_advisory_xact_lock(hashtext('sleepmonitor:watch_backfill'))"
@@ -663,6 +706,19 @@ def _backfill_watches(cur) -> None:
     for kind, rows in (("garmin_connect", garmin_rows), ("connect_iq", ciq_rows)):
         for device_id, patient_id in rows:
             _attach_watch_source(cur, patient_id, kind, device_id)
+    cur.execute(
+        """
+        SELECT d.device_id, d.patient_id::text
+        FROM devices d
+        WHERE NOT EXISTS (
+            SELECT 1 FROM watch_sources ws WHERE ws.device_id = d.device_id
+        )
+        ORDER BY d.created_at, d.device_id
+        """
+    )
+    demo_rows = cur.fetchall()
+    for device_id, patient_id in demo_rows:
+        _attach_watch_source(cur, patient_id, "demo_band", device_id)
 
 
 def create_watch(patient_id: str, display_name: str | None = None) -> dict:

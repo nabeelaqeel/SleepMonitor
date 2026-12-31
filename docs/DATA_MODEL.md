@@ -214,7 +214,7 @@ contract is in `docs/AUTH_API.md`; the snapshot has `sessionId`, `deviceId`,
 snapshot's `stats` (and `totalReadings`) reflects saved `readings` rows — it is
 not the publisher's live cumulative `stats` and can be lower. `readings` is
 capped at the newest 500 `seq`s while `stats` aggregates every persisted
-reading of the session (`api/db.py:1450-1452,1479-1509`). On arrival, a newer live
+reading of the session (`api/db.py:1506-1508,1535-1565`). On arrival, a newer live
 MQTT message replaces `currentData`/`sessionStats`/timeline/eventLog through
 the normal update flow; the seed is a best-effort restore (failed/401 fetch
 keeps live-only behaviour) and never touches doctor/admin, `deviceSnapshots`,
@@ -338,7 +338,7 @@ python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<
 > The job has two host-cron modes: `--queued` (every minute, `flock`) selects
 > rows with `status='active' AND last_fetch_status='queued'`
 > (`garmin/patient_job.py:225-237,501-508,605-606`) — the flag set by
-> `PUT /garmin/key` on save/re-save (`api/db.py:1108-1143`) — and `--all` runs
+> `PUT /garmin/key` on save/re-save (`api/db.py:1164-1199`) — and `--all` runs
 > at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur` (three morning retries
 > converted to server-local cron hours; `docs/DEMO_SETUP.md` §6.2) over only
 > due rows: `list_due_keys(night)` selects `status='active' AND
@@ -399,26 +399,34 @@ minute, spo2, hr, hrv, motion, event
   with `POST /auth/link-doctor`.
 - Each patient's devices live in the `devices` registry, owned per patient:
   `sleepband-001` for the synthetic stream, `venu3-001` for the
-  `watch-up.sh` Garmin replay (bound via `POST /devices/bind`), or
-  `garmin-<full-uuid>` auto-created by `PUT /garmin/key` for the nightly job
-  path (`api/main.py:612-641`). `DELETE /devices/{device_id}` removes a
+  `watch-up.sh` Garmin replay (bound via `POST /devices/bind`, which now also
+  attaches it as a `demo_band` watch source), or `garmin-<full-uuid>`
+  auto-created by `PUT /garmin/key` for the nightly job path
+  (`api/main.py:617-646`). `DELETE /devices/{device_id}` removes a
   caller-owned row; deleting the caller's `garmin-<full-uuid>` also clears
   their Garmin key, and deleting a Connect IQ device revokes its device token
-  and prunes an emptied watch (`api/db.py:804-832`). The registry cross-checks
+  and prunes an emptied watch (`api/db.py:860-888`). The registry cross-checks
   attribution while the topic patient is authoritative
   (`ingest/worker.py:287-319`).
 - **Unified watch / source grouping (presentation only).** `GET /devices`
   keeps the flat `devices` array and adds `watches`:
   `[{watch_id, display_name, created_at, sources: [{kind, device_id,
-  display_name, created_at}]}]` with `kind ∈ {garmin_connect, connect_iq}`;
-  `GET /patients` adds the same per roster row (`api/db.py:705-758,
-  1269-1292,1330`). For patient2 this groups `garmin-<uuid>` and
-  `venu3-ciq-001` under one watch (startup backfill, `api/db.py:629-665`);
-  other legacy rows (`sleepband-001`, `venu3-001`, manual binds) stay
-  unmapped (“Other devices”). Ingest never reads `watches`/`watch_sources` —
-  `devices` remains the attribution map (`docs/DATABASE.md`). New Connect IQ
-  pairings mint a unique server-side `ciq-<uuid4>` device id per watch; the
-  shared `venu3-ciq-001` is legacy staging only.
+  display_name, created_at}]}]` with
+  `kind ∈ {garmin_connect, connect_iq, demo_band}` (`watch_sources_kind_check`,
+  `docs/DATABASE.md`). `demo_band` is the simulated/replay band kind: the
+  synthetic `sleepband-001`, the `watch-up.sh` `venu3-001` replay, and any
+  legacy custom bind all attach as `demo_band` (`POST /devices/bind` or the
+  startup backfill's third pass); `GET /patients` adds the same per roster
+  row (`api/db.py:761-814, 1325-1348,1386`). For patient2 the backfill groups
+  `garmin-<uuid>`, `venu3-ciq-001` and any other owned device under one watch
+  (`api/db.py:672-722`) — every bound device now belongs to a watch, so
+  “Other devices” is only a fallback for old-API/unmapped rows. Because the
+  PK is `(watch_id, kind)`, a second `demo_band` device id creates a second
+  watch (accepted, `docs/design/devices-page-cleanup.md` §6 Q1). Ingest never
+  reads `watches`/`watch_sources` — `devices` remains the attribution map
+  (`docs/DATABASE.md`). New Connect IQ pairings mint a unique server-side
+  `ciq-<uuid4>` device id per watch; the shared `venu3-ciq-001` is legacy
+  staging only.
 - Two concurrent publishers produce two independent `sessions` rows (distinct
   `patient_id`/`device_id`), each keyed by its own `sessionId`; readings,
   alerts and `session_stats` are per session, and the app keeps per-session
@@ -427,7 +435,7 @@ minute, spo2, hr, hrv, motion, event
   (`tests/test_dual_stream.py`). The launcher `deploy/watch-up.sh` starts both
   watch containers from `deploy/watches.conf` (`docs/DEMO_SETUP.md` §7.4).
 - Per-patient Garmin nights fetched by the job (`--queued` within ~1 min of a
-  key save via `last_fetch_status='queued'`, `api/db.py:1108-1143`, or a morning
+  key save via `last_fetch_status='queued'`, `api/db.py:1164-1199`, or a morning
   `--all` retry) live under gitignored
   `data/garmin/patients/<uuid>/<night>.json|.csv` and publish as device
   `garmin-<full-uuid>` (`garmin/patient_job.py:111-113,289-443`); the replayed

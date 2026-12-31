@@ -30,6 +30,25 @@ import {
 // request failures keep it so the card survives offline.
 const LINKED_DOCTOR_KEY = 'linked_doctor';
 
+const METHODS = ['garmin_connect', 'connect_iq', 'demo_band'];
+const METHOD_META = {
+  garmin_connect: {
+    label: 'Garmin Connect — nightly recorded',
+    description: 'Recorded overnight data via your Garmin Personal API key',
+    icon: 'watch-variant',
+  },
+  connect_iq: {
+    label: 'Connect IQ — live relay',
+    description: 'Pair a watch using the code shown on its screen',
+    icon: 'access-point',
+  },
+  demo_band: {
+    label: 'Demo band — simulated/replay',
+    description: 'Bind a simulated SleepMonitor band by device ID',
+    icon: 'watch-variant',
+  },
+};
+
 const GARMIN_FETCH_STATUS_LABELS = {
   ok: 'OK',
   queued: 'Fetch queued',
@@ -115,20 +134,14 @@ function WatchSourceRow({
   source, garminStatus, removing, removeDisabled, error, onRemove,
 }) {
   const isGarmin = source.kind === 'garmin_connect';
-  const label = isGarmin
-    ? 'Garmin Connect — nightly recorded'
-    : source.kind === 'connect_iq'
-      ? 'Connect IQ — live relay'
-      : source.kind;
+  const meta = METHOD_META[source.kind];
+  const label = meta ? meta.label : source.kind;
+  const icon = meta ? meta.icon : 'watch-variant';
   const garminConfigured = isGarmin && garminStatus && garminStatus.configured;
   return (
     <View style={styles.deviceRow}>
       <View style={styles.deviceIcon}>
-        <MaterialCommunityIcons
-          name={isGarmin ? 'watch-variant' : 'access-point'}
-          size={22}
-          color="#818cf8"
-        />
+        <MaterialCommunityIcons name={icon} size={22} color="#818cf8" />
       </View>
       <View style={{ flex: 1 }}>
         <Text style={styles.deviceName}>{label}</Text>
@@ -179,6 +192,7 @@ export default function DeviceScreen() {
   const [displayName, setDisplayName] = useState('');
   const [pairCode, setPairCode]       = useState('');
   const [ciqCode, setCiqCode]         = useState('');
+  const [expandedMethod, setExpandedMethod] = useState('');
   const [linkedDoctor, setLinkedDoctor] = useState(null);
   const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | 'unlink' | 'ciq' | ''
 
@@ -414,14 +428,25 @@ export default function DeviceScreen() {
     );
   }
 
-  // Connect cards stay available once devices loaded, even when a watch exists.
-  const showConnectOptions = devicesLoaded;
+  // Server truth drives the add card; a flat-only legacy response (watches
+  // absent/empty) keeps the old behaviour and shows no add area when devices exist.
   const hasWatches = watches.length > 0;
   const watchDeviceIds = new Set();
-  watches.forEach(w => (w.sources || []).forEach(s => watchDeviceIds.add(s.device_id)));
+  const attachedKinds = new Set();
+  watches.forEach(w => (w.sources || []).forEach(s => {
+    watchDeviceIds.add(s.device_id);
+    attachedKinds.add(s.kind);
+  }));
+  const missing = METHODS.filter(k => !attachedKinds.has(k));
   const otherDevices = hasWatches
     ? devices.filter(d => !watchDeviceIds.has(d.device_id))
     : devices;
+  const showAddCard = devicesLoaded && (hasWatches ? missing.length > 0 : devices.length === 0);
+  const allAttached = hasWatches && missing.length === 0;
+  // Auto-expand a sole missing method; otherwise collapse until tapped.
+  const activeMethod = expandedMethod && missing.includes(expandedMethod)
+    ? expandedMethod
+    : (missing.length === 1 ? missing[0] : '');
 
   return (
     <ScrollView
@@ -587,225 +612,262 @@ export default function DeviceScreen() {
         </View>
       )}
 
-      {showConnectOptions && (
-        <>
-          {/* ── Garmin Connect ── */}
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Garmin Connect</Text>
-            <Text style={styles.cardHint}>
-              Connect your real Garmin watch using your own Garmin Personal API key —
-              the watch is added to My Devices automatically. Recorded overnight data
-              only; for personal, non-commercial use.
-            </Text>
+      {allAttached && (
+        <Text style={styles.allAttachedHint}>
+          All connection methods added — remove a source to change it
+        </Text>
+      )}
 
-            <View style={styles.garminStatusBox}>
-              <View style={styles.garminStatusHeader}>
-                <Text style={styles.garminStatusTitle}>Status</Text>
-                {garminLoading ? (
-                  <ActivityIndicator size="small" color="#818cf8" />
-                ) : garminStatus ? (
-                  <View style={[styles.boundBadge, garminStatus.configured && styles.configuredBadge]}>
-                    <Text style={[styles.boundText, garminStatus.configured && styles.configuredText]}>
-                      {garminStatus.configured ? 'Configured' : 'Not configured'}
-                    </Text>
+      {showAddCard && (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Add a connection</Text>
+          {missing.map(method => {
+            const meta = METHOD_META[method];
+            const expanded = activeMethod === method;
+            return (
+              <View key={method} style={styles.methodWrap}>
+                <TouchableOpacity
+                  style={[styles.methodRow, expanded && styles.methodRowExpanded]}
+                  onPress={() => setExpandedMethod(prev => (prev === method ? '' : method))}
+                  activeOpacity={0.8}
+                >
+                  <View style={styles.deviceIcon}>
+                    <MaterialCommunityIcons name={meta.icon} size={22} color="#818cf8" />
                   </View>
-                ) : (
-                  <Text style={styles.garminUnavailable}>Unavailable</Text>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.deviceName}>{meta.label}</Text>
+                    <Text style={styles.methodDescription}>{meta.description}</Text>
+                  </View>
+                  <MaterialCommunityIcons
+                    name={expanded ? 'chevron-up' : 'chevron-down'}
+                    size={20}
+                    color="#555"
+                  />
+                </TouchableOpacity>
+                {expanded && (
+                  <View style={styles.methodForm}>
+                    {method === 'garmin_connect' && (
+                      <>
+                        <Text style={styles.cardHint}>
+                          Connect your real Garmin watch using your own Garmin Personal API key —
+                          the watch is added to My Devices automatically. Recorded overnight data
+                          only; for personal, non-commercial use.
+                        </Text>
+
+                        <View style={styles.garminStatusBox}>
+                          <View style={styles.garminStatusHeader}>
+                            <Text style={styles.garminStatusTitle}>Status</Text>
+                            {garminLoading ? (
+                              <ActivityIndicator size="small" color="#818cf8" />
+                            ) : garminStatus ? (
+                              <View style={[styles.boundBadge, garminStatus.configured && styles.configuredBadge]}>
+                                <Text style={[styles.boundText, garminStatus.configured && styles.configuredText]}>
+                                  {garminStatus.configured ? 'Configured' : 'Not configured'}
+                                </Text>
+                              </View>
+                            ) : (
+                              <Text style={styles.garminUnavailable}>Unavailable</Text>
+                            )}
+                          </View>
+
+                          {garminStatus && garminStatus.configured && (
+                            <>
+                              <View style={styles.garminMetaRow}>
+                                <Text style={styles.garminMetaLabel}>Saved key</Text>
+                                <Text style={styles.garminMetaValue}>•••• {garminStatus.key_last4 || '----'}</Text>
+                              </View>
+                              {!!garminStatus.expires_on && (
+                                <View style={styles.garminMetaRow}>
+                                  <Text style={styles.garminMetaLabel}>Expires</Text>
+                                  <Text style={styles.garminMetaValue}>{garminStatus.expires_on}</Text>
+                                </View>
+                              )}
+                              <View style={styles.garminMetaRow}>
+                                <Text style={styles.garminMetaLabel}>Last fetch night</Text>
+                                <Text style={styles.garminMetaValue}>{garminStatus.last_fetch_night || '—'}</Text>
+                              </View>
+                              <View style={styles.garminMetaRow}>
+                                <Text style={styles.garminMetaLabel}>Last fetch status</Text>
+                                <Text
+                                  style={[
+                                    styles.garminMetaValue,
+                                    { color: garminFetchStatusColor(garminStatus.last_fetch_status) },
+                                  ]}
+                                >
+                                  {formatGarminFetchStatus(garminStatus.last_fetch_status)}
+                                </Text>
+                              </View>
+                            </>
+                          )}
+                          {garminStatus && !garminStatus.configured && (
+                            <Text style={styles.garminEmptyText}>
+                              No Garmin key saved. Save your Personal API key below to include recorded overnight Garmin data.
+                            </Text>
+                          )}
+                        </View>
+
+                        {!!garminError && (
+                          <View style={styles.garminMessage}>
+                            <MaterialCommunityIcons name="alert-circle-outline" size={14} color="#f87171" />
+                            <Text style={[styles.garminMessageText, { color: '#f87171' }]}>{garminError}</Text>
+                          </View>
+                        )}
+                        {!!garminNotice && (
+                          <View style={styles.garminMessage}>
+                            <MaterialCommunityIcons name="check-circle-outline" size={14} color="#4ade80" />
+                            <Text style={[styles.garminMessageText, { color: '#4ade80' }]}>{garminNotice}</Text>
+                          </View>
+                        )}
+
+                        <View style={styles.inputGroup}>
+                          <Text style={styles.label}>Garmin API key</Text>
+                          <View style={styles.inputWrap}>
+                            <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
+                            <TextInput
+                              style={styles.input}
+                              placeholder="Paste your Personal API key"
+                              placeholderTextColor="#444"
+                              secureTextEntry
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              value={garminKey}
+                              onChangeText={setGarminKey}
+                              editable={garminBusy === ''}
+                            />
+                          </View>
+                        </View>
+                        <View style={styles.inputGroup}>
+                          <Text style={styles.label}>Key expiry (optional)</Text>
+                          <View style={styles.inputWrap}>
+                            <MaterialCommunityIcons name="calendar-outline" size={18} color="#555" style={styles.inputIcon} />
+                            <TextInput
+                              style={styles.input}
+                              placeholder="YYYY-MM-DD"
+                              placeholderTextColor="#444"
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              value={garminExpiry}
+                              onChangeText={setGarminExpiry}
+                              editable={garminBusy === ''}
+                            />
+                          </View>
+                        </View>
+
+                        <View style={styles.garminActions}>
+                          <TouchableOpacity
+                            style={[styles.button, styles.garminAction, garminBusy !== '' && styles.buttonDisabled]}
+                            onPress={handleSaveGarmin}
+                            disabled={garminBusy !== ''}
+                            activeOpacity={0.8}
+                          >
+                            {garminBusy === 'save'
+                              ? <ActivityIndicator color="#fff" size="small" />
+                              : <Text style={styles.buttonText}>Save Key</Text>}
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[
+                              styles.removeButton,
+                              styles.garminAction,
+                              (garminBusy !== '' || !(garminStatus && garminStatus.configured)) && styles.buttonDisabled,
+                            ]}
+                            onPress={handleRemoveGarmin}
+                            disabled={garminBusy !== '' || !(garminStatus && garminStatus.configured)}
+                            activeOpacity={0.8}
+                          >
+                            {garminBusy === 'remove'
+                              ? <ActivityIndicator color="#f87171" size="small" />
+                              : <Text style={styles.removeButtonText}>Remove</Text>}
+                          </TouchableOpacity>
+                        </View>
+                      </>
+                    )}
+
+                    {method === 'connect_iq' && (
+                      <>
+                        <Text style={styles.cardHint}>
+                          Open Sleep Collector on the watch and enter the code shown on its screen.
+                        </Text>
+                        <View style={styles.inputGroup}>
+                          <Text style={styles.label}>Pairing code</Text>
+                          <View style={styles.inputWrap}>
+                            <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
+                            <TextInput
+                              style={styles.input}
+                              placeholder="XXXX-XXXX"
+                              placeholderTextColor="#444"
+                              autoCapitalize="characters"
+                              autoCorrect={false}
+                              value={ciqCode}
+                              onChangeText={setCiqCode}
+                              editable={formBusy === ''}
+                            />
+                          </View>
+                        </View>
+                        <TouchableOpacity
+                          style={[styles.button, formBusy === 'ciq' && styles.buttonDisabled]}
+                          onPress={handlePairCiq}
+                          disabled={formBusy !== ''}
+                          activeOpacity={0.8}
+                        >
+                          {formBusy === 'ciq'
+                            ? <ActivityIndicator color="#fff" size="small" />
+                            : <Text style={styles.buttonText}>Pair watch</Text>}
+                        </TouchableOpacity>
+                      </>
+                    )}
+
+                    {method === 'demo_band' && (
+                      <>
+                        <Text style={styles.cardHint}>
+                          Pairs a SleepMonitor demo band by its device ID. Re-connecting the same
+                          ID updates its name.
+                        </Text>
+                        <View style={styles.inputGroup}>
+                          <Text style={styles.label}>Device ID</Text>
+                          <View style={styles.inputWrap}>
+                            <MaterialCommunityIcons name="identifier" size={18} color="#555" style={styles.inputIcon} />
+                            <TextInput
+                              style={styles.input}
+                              placeholder="e.g. watch-001"
+                              placeholderTextColor="#444"
+                              autoCapitalize="none"
+                              autoCorrect={false}
+                              value={deviceId}
+                              onChangeText={setDeviceId}
+                            />
+                          </View>
+                        </View>
+                        <View style={styles.inputGroup}>
+                          <Text style={styles.label}>Display name (optional)</Text>
+                          <View style={styles.inputWrap}>
+                            <MaterialCommunityIcons name="tag-outline" size={18} color="#555" style={styles.inputIcon} />
+                            <TextInput
+                              style={styles.input}
+                              placeholder="e.g. Aqeel's watch"
+                              placeholderTextColor="#444"
+                              value={displayName}
+                              onChangeText={setDisplayName}
+                            />
+                          </View>
+                        </View>
+                        <TouchableOpacity
+                          style={[styles.button, formBusy === 'bind' && styles.buttonDisabled]}
+                          onPress={handleBind}
+                          disabled={formBusy !== ''}
+                          activeOpacity={0.8}
+                        >
+                          {formBusy === 'bind'
+                            ? <ActivityIndicator color="#fff" size="small" />
+                            : <Text style={styles.buttonText}>Connect Watch</Text>}
+                        </TouchableOpacity>
+                      </>
+                    )}
+                  </View>
                 )}
               </View>
-
-              {garminStatus && garminStatus.configured && (
-                <>
-                  <View style={styles.garminMetaRow}>
-                    <Text style={styles.garminMetaLabel}>Saved key</Text>
-                    <Text style={styles.garminMetaValue}>•••• {garminStatus.key_last4 || '----'}</Text>
-                  </View>
-                  {!!garminStatus.expires_on && (
-                    <View style={styles.garminMetaRow}>
-                      <Text style={styles.garminMetaLabel}>Expires</Text>
-                      <Text style={styles.garminMetaValue}>{garminStatus.expires_on}</Text>
-                    </View>
-                  )}
-                  <View style={styles.garminMetaRow}>
-                    <Text style={styles.garminMetaLabel}>Last fetch night</Text>
-                    <Text style={styles.garminMetaValue}>{garminStatus.last_fetch_night || '—'}</Text>
-                  </View>
-                  <View style={styles.garminMetaRow}>
-                    <Text style={styles.garminMetaLabel}>Last fetch status</Text>
-                    <Text
-                      style={[
-                        styles.garminMetaValue,
-                        { color: garminFetchStatusColor(garminStatus.last_fetch_status) },
-                      ]}
-                    >
-                      {formatGarminFetchStatus(garminStatus.last_fetch_status)}
-                    </Text>
-                  </View>
-                </>
-              )}
-              {garminStatus && !garminStatus.configured && (
-                <Text style={styles.garminEmptyText}>
-                  No Garmin key saved. Save your Personal API key below to include recorded overnight Garmin data.
-                </Text>
-              )}
-            </View>
-
-            {!!garminError && (
-              <View style={styles.garminMessage}>
-                <MaterialCommunityIcons name="alert-circle-outline" size={14} color="#f87171" />
-                <Text style={[styles.garminMessageText, { color: '#f87171' }]}>{garminError}</Text>
-              </View>
-            )}
-            {!!garminNotice && (
-              <View style={styles.garminMessage}>
-                <MaterialCommunityIcons name="check-circle-outline" size={14} color="#4ade80" />
-                <Text style={[styles.garminMessageText, { color: '#4ade80' }]}>{garminNotice}</Text>
-              </View>
-            )}
-
-            <View style={styles.inputGroup}>
-              <Text style={styles.label}>Garmin API key</Text>
-              <View style={styles.inputWrap}>
-                <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder="Paste your Personal API key"
-                  placeholderTextColor="#444"
-                  secureTextEntry
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  value={garminKey}
-                  onChangeText={setGarminKey}
-                  editable={garminBusy === ''}
-                />
-              </View>
-            </View>
-            <View style={styles.inputGroup}>
-              <Text style={styles.label}>Key expiry (optional)</Text>
-              <View style={styles.inputWrap}>
-                <MaterialCommunityIcons name="calendar-outline" size={18} color="#555" style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor="#444"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  value={garminExpiry}
-                  onChangeText={setGarminExpiry}
-                  editable={garminBusy === ''}
-                />
-              </View>
-            </View>
-
-            <View style={styles.garminActions}>
-              <TouchableOpacity
-                style={[styles.button, styles.garminAction, garminBusy !== '' && styles.buttonDisabled]}
-                onPress={handleSaveGarmin}
-                disabled={garminBusy !== ''}
-                activeOpacity={0.8}
-              >
-                {garminBusy === 'save'
-                  ? <ActivityIndicator color="#fff" size="small" />
-                  : <Text style={styles.buttonText}>Save Key</Text>}
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.removeButton,
-                  styles.garminAction,
-                  (garminBusy !== '' || !(garminStatus && garminStatus.configured)) && styles.buttonDisabled,
-                ]}
-                onPress={handleRemoveGarmin}
-                disabled={garminBusy !== '' || !(garminStatus && garminStatus.configured)}
-                activeOpacity={0.8}
-              >
-                {garminBusy === 'remove'
-                  ? <ActivityIndicator color="#f87171" size="small" />
-                  : <Text style={styles.removeButtonText}>Remove</Text>}
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          {/* ── Connect IQ watch pairing ── */}
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Add Connect IQ watch</Text>
-            <Text style={styles.cardHint}>
-              Open Sleep Collector on the watch and enter the code shown on its screen.
-            </Text>
-            <View style={styles.inputGroup}>
-              <Text style={styles.label}>Pairing code</Text>
-              <View style={styles.inputWrap}>
-                <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder="XXXX-XXXX"
-                  placeholderTextColor="#444"
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  value={ciqCode}
-                  onChangeText={setCiqCode}
-                  editable={formBusy === ''}
-                />
-              </View>
-            </View>
-            <TouchableOpacity
-              style={[styles.button, formBusy === 'ciq' && styles.buttonDisabled]}
-              onPress={handlePairCiq}
-              disabled={formBusy !== ''}
-              activeOpacity={0.8}
-            >
-              {formBusy === 'ciq'
-                ? <ActivityIndicator color="#fff" size="small" />
-                : <Text style={styles.buttonText}>Pair watch</Text>}
-            </TouchableOpacity>
-          </View>
-
-          {/* ── Bind form ── */}
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Connect watch (simulated band)</Text>
-            <Text style={styles.cardHint}>
-              Pairs a SleepMonitor demo band by its device ID. Re-connecting the same
-              ID updates its name.
-            </Text>
-            <View style={styles.inputGroup}>
-              <Text style={styles.label}>Device ID</Text>
-              <View style={styles.inputWrap}>
-                <MaterialCommunityIcons name="identifier" size={18} color="#555" style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder="e.g. watch-001"
-                  placeholderTextColor="#444"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  value={deviceId}
-                  onChangeText={setDeviceId}
-                />
-              </View>
-            </View>
-            <View style={styles.inputGroup}>
-              <Text style={styles.label}>Display name (optional)</Text>
-              <View style={styles.inputWrap}>
-                <MaterialCommunityIcons name="tag-outline" size={18} color="#555" style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder="e.g. Aqeel's watch"
-                  placeholderTextColor="#444"
-                  value={displayName}
-                  onChangeText={setDisplayName}
-                />
-              </View>
-            </View>
-            <TouchableOpacity
-              style={[styles.button, formBusy === 'bind' && styles.buttonDisabled]}
-              onPress={handleBind}
-              disabled={formBusy !== ''}
-              activeOpacity={0.8}
-            >
-              {formBusy === 'bind'
-                ? <ActivityIndicator color="#fff" size="small" />
-                : <Text style={styles.buttonText}>Connect Watch</Text>}
-            </TouchableOpacity>
-          </View>
-        </>
+            );
+          })}
+        </View>
       )}
     </ScrollView>
   );
@@ -862,6 +924,39 @@ const styles = StyleSheet.create({
     color: '#666',
     lineHeight: 18,
     marginBottom: 12,
+  },
+
+  methodWrap: {
+    marginBottom: 10,
+  },
+  methodRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#0a0a0f',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#1a1a2e',
+    padding: 12,
+  },
+  methodRowExpanded: {
+    borderColor: '#2a2a4a',
+  },
+  methodDescription: {
+    fontSize: 12,
+    color: '#666',
+    lineHeight: 16,
+    marginTop: 2,
+  },
+  methodForm: {
+    marginTop: 10,
+  },
+  allAttachedHint: {
+    fontSize: 12,
+    color: '#555',
+    textAlign: 'center',
+    marginBottom: 14,
+    lineHeight: 18,
   },
 
   linkedRow: {

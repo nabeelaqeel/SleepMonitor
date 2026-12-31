@@ -176,7 +176,7 @@ The `users` table backs the app's login screen (full service guide:
 The `users` table is also the FK parent of everything the ingest pipeline
 writes: `sessions`, `readings`, and `alerts` all reference `users(user_id)`
 with `ON DELETE CASCADE`, and `doctor_patients` links the seeded doctor
-(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:218-219`);
+(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:219-220`);
 `patient2@sleep.com` (`…0004`) starts unlinked and is added by
 `POST /auth/link-doctor`.
 
@@ -206,23 +206,24 @@ plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 `devices` is the same `device_id` → `patient_id` registry
 (`01_schema.sql:56-61`, `api/db.py:120-129`; one patient may own several
 devices). `POST /devices/bind` refuses cross-patient rebinds with 409
-(`api/db.py:501-544`), `GET /devices` lists only the caller's rows
-oldest-first plus the additive `watches` grouping (`api/db.py:705-758`), and
+(`api/db.py:544-587`) and attaches the bound device as a `demo_band` watch
+source (`api/main.py:528`), `GET /devices` lists only the caller's rows
+oldest-first plus the additive `watches` grouping (`api/db.py:761-814`), and
 `DELETE /devices/{device_id}` removes a caller-owned row — deleting the
 caller's derived `garmin-<patient_uuid>` row also deletes their `garmin_keys`
 row in the same transaction, and deleting a Connect IQ device revokes its
-device tokens and prunes an emptied watch (`api/main.py:549-563`,
-`api/db.py:804-832`). `PUT /garmin/key` auto-binds the caller's
+device tokens and prunes an emptied watch (`api/main.py:554-568`,
+`api/db.py:860-888`). `PUT /garmin/key` auto-binds the caller's
 `garmin-<patient_uuid>` device (`Garmin Connect`) so the watch is listed
 immediately and attaches it as a `garmin_connect` watch source; a conflicting
 row owned by another patient is left untouched and the key still saves
-(`api/main.py:612-641`). Ingest uses the registry as a cross-check only; the
+(`api/main.py:617-646`). Ingest uses the registry as a cross-check only; the
 MQTT topic namespace identifies the patient (`docs/DATA_MODEL.md`).
 
 ### Unified watch / source model and Connect IQ pairing
 
-Four additive tables (`postgres/init/01_schema.sql:63-84,180-207`; mirrored
-with `CREATE TABLE IF NOT EXISTS` in `api/db.py:130-155,173-206` so existing
+Four additive tables (`postgres/init/01_schema.sql:63-85,181-208`; mirrored
+with `CREATE TABLE IF NOT EXISTS` in `api/db.py:130-156,216-249` so existing
 databases upgrade on API start). `devices` keeps its exact shape and
 `ingest/` is untouched — `watches`/`watch_sources` are read/written only by
 the API.
@@ -230,12 +231,22 @@ the API.
 | Table | Columns / keys | Notes |
 |---|---|---|
 | `watches` | `watch_id` UUID PK default `uuid_generate_v4()`, `patient_id` UUID NOT NULL FK `users(user_id)` `ON DELETE CASCADE`, `display_name` VARCHAR(100), `created_at` TIMESTAMPTZ | One row per physical watch; `idx_watches_patient` on `patient_id` (`01_schema.sql:74`). `display_name` stays NULL unless the patient supplies one at pairing (the app renders “My watch”). |
-| `watch_sources` | `watch_id` UUID NOT NULL FK `watches(watch_id)` `ON DELETE CASCADE`, `kind` VARCHAR(20) NOT NULL `CHECK (kind IN ('garmin_connect', 'connect_iq'))`, `device_id` VARCHAR(100) NOT NULL **UNIQUE** FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ; PK `(watch_id, kind)` | One ingestion `device_id` per source kind per watch; deleting the `devices` row cascades the source row. |
-| `ciq_pairing_requests` | `request_id` UUID PK default `uuid_generate_v4()`, `code_hash` CHAR(64) NOT NULL UNIQUE, `device_id` VARCHAR(100) NOT NULL UNIQUE, `status` VARCHAR(16) NOT NULL default `'pending'` `CHECK (status IN ('pending', 'confirmed', 'consumed'))`, `patient_id` UUID FK `users(user_id)` `ON DELETE CASCADE`, `created_at`, `expires_at` NOT NULL, `confirmed_at`, `consumed_at` | Only `SHA-256(code)` is stored; `device_id` is the reserved `ciq-<uuid4>` (the `devices` row is created at confirm). `idx_ciq_pairing_expires` on `expires_at` (`01_schema.sql:196-197`); expired pending rows are pruned opportunistically when a new code is minted (`api/db.py:850-898`). |
-| `ciq_device_tokens` | `token_hash` CHAR(64) PK, `device_id` VARCHAR(100) NOT NULL UNIQUE FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ, `last_used_at` TIMESTAMPTZ, `revoked_at` TIMESTAMPTZ | One long-lived device-scoped token per device (`smon_ciq_v1_…`, stored only as SHA-256 hex); lookup touches `last_used_at` and requires a live `devices` row and `revoked_at IS NULL` (`api/db.py:1073-1091`). |
+| `watch_sources` | `watch_id` UUID NOT NULL FK `watches(watch_id)` `ON DELETE CASCADE`, `kind` VARCHAR(20) NOT NULL `CONSTRAINT watch_sources_kind_check CHECK (kind IN ('garmin_connect', 'connect_iq', 'demo_band'))`, `device_id` VARCHAR(100) NOT NULL **UNIQUE** FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ; PK `(watch_id, kind)` | One ingestion `device_id` per source kind per watch; deleting the `devices` row cascades the source row. Named three-kind check (`postgres/init/01_schema.sql:79-80`; mirrored `api/db.py:148-149`); `_WATCH_KINDS` lists the same three (`api/db.py:605`). PK `(watch_id, kind)` allows one `demo_band` per watch — a second demo device id creates a second watch (accepted, `docs/DATA_MODEL.md`). |
+| `ciq_pairing_requests` | `request_id` UUID PK default `uuid_generate_v4()`, `code_hash` CHAR(64) NOT NULL UNIQUE, `device_id` VARCHAR(100) NOT NULL UNIQUE, `status` VARCHAR(16) NOT NULL default `'pending'` `CHECK (status IN ('pending', 'confirmed', 'consumed'))`, `patient_id` UUID FK `users(user_id)` `ON DELETE CASCADE`, `created_at`, `expires_at` NOT NULL, `confirmed_at`, `consumed_at` | Only `SHA-256(code)` is stored; `device_id` is the reserved `ciq-<uuid4>` (the `devices` row is created at confirm). `idx_ciq_pairing_expires` on `expires_at` (`01_schema.sql:197-198`); expired pending rows are pruned opportunistically when a new code is minted (`api/db.py:906-954`). |
+| `ciq_device_tokens` | `token_hash` CHAR(64) PK, `device_id` VARCHAR(100) NOT NULL UNIQUE FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ, `last_used_at` TIMESTAMPTZ, `revoked_at` TIMESTAMPTZ | One long-lived device-scoped token per device (`smon_ciq_v1_…`, stored only as SHA-256 hex); lookup touches `last_used_at` and requires a live `devices` row and `revoked_at IS NULL` (`api/db.py:1129-1147`). |
+
+**Constraint migration (idempotent widening, before the backfill).**
+Existing databases created with the old two-kind check are widened by a
+DO-block in `ensure_setup()` (`api/db.py:157-198`): any
+`watch_sources_kind_check(_[0-9]+)?` or kind-related `CHECK` constraint is
+dropped and the named
+`watch_sources_kind_check CHECK (kind IN ('garmin_connect','connect_iq','demo_band'))`
+is added; a constraint that already admits all three kinds is left untouched
+(re-running startup is a no-op). Widening only — no existing row can fail
+revalidation.
 
 **Backfill (idempotent, runs on every API start after DDL).**
-`ensure_setup()` calls `_backfill_watches` (`api/db.py:156,629-665`), which
+`ensure_setup()` calls `_backfill_watches` (`api/db.py:199,672-722`), which
 takes transaction-scoped advisory locks and only touches `devices` rows that
 have no `watch_sources` row yet:
 
@@ -244,33 +255,39 @@ have no `watch_sources` row yet:
 2. the known legacy CIQ id `venu3-ciq-001` → attach as `connect_iq` the same
    way (Garmin rows are processed first, so a patient holding both gets one
    watch with two sources);
-3. every other pre-existing row (`sleepband-001`, `venu3-001`, custom binds)
-   stays unmapped — the app renders them under “Other devices”;
+3. every remaining un-sourced `devices` row (`sleepband-001`, `venu3-001`,
+   custom binds) → attach as `demo_band` (oldest watch lacking that kind,
+   else a new watch; ordered by `created_at, device_id`) — every bound device
+   now belongs to a watch, and “Other devices” is only a fallback for
+   old-API/unmapped rows;
 4. re-running startup is a no-op (NOT EXISTS + unique keys).
 
 **Attach / detach paths.** `PUT /garmin/key` calls
 `ensure_watch_source(patient_id, "garmin_connect", garmin-<uuid>)`
-(`api/main.py:633-635`, `api/db.py:688-702`); `POST /ciq/pair/confirm`
+(`api/main.py:640-641`, `api/db.py:744-758`); `POST /devices/bind` calls
+`ensure_watch_source(patient_id, "demo_band", device_id)` after
+`bind_device` succeeds (`api/main.py:513-530`, `api/db.py:744-758`) —
+creating the patient's watch if none exists, idempotent on same-patient
+rebind, cross-patient still 409 with no source; `POST /ciq/pair/confirm`
 creates the `devices` row (display name `Connect IQ`), the `connect_iq`
-source and the watch atomically (`api/db.py:924-1009`); `DELETE
+source and the watch atomically (`api/db.py:980-1065`); `DELETE
 /devices/{device_id}` deletes the device's CIQ token rows and prunes any
-watch left with no sources (`api/db.py:804-832,768-779`). `POST /devices/bind`
-still creates a flat `devices` row with no watch source. The new pairing flow
+watch left with no sources (`api/db.py:860-888,824-835`). The new pairing flow
 never mints `venu3-ciq-001`: each pairing request reserves a unique
-`ciq-<uuid4>` (`api/db.py:850-898`); the old id remains only as a legacy
+`ciq-<uuid4>` (`api/db.py:906-954`); the old id remains only as a legacy
 staging backfill/fallback.
 
 **Queries stay additive.** `GET /devices` returns the flat `devices` array
-unchanged plus `watches` (`api/main.py:527-537`); `GET /patients` keeps every
+unchanged plus `watches` (`api/main.py:532-542`); `GET /patients` keeps every
 existing roster field including flat `devices` and adds per-patient `watches`
-(`api/db.py:1269-1292,1330`). `ingest/db.py:ensure_registry()` and
+(`api/db.py:1325-1348,1386`). `ingest/db.py:ensure_registry()` and
 `ingest/worker.py` attribution are unchanged — `devices` remains the flat
 attribution map, and `watches`/`watch_sources` are API-only presentation
 grouping.
 
 `garmin_keys` is the pilot table for per-patient Garmin Personal API keys
-(`postgres/init/01_schema.sql:167-178`; mirror migration in
-`api/db.py:157-172` with `CREATE TABLE IF NOT EXISTS`, so existing databases
+(`postgres/init/01_schema.sql:168-179`; mirror migration in
+`api/db.py:200-215` with `CREATE TABLE IF NOT EXISTS`, so existing databases
 upgrade on API start):
 
 | Column | Type | Notes |
@@ -282,10 +299,10 @@ upgrade on API start):
 | `status` | VARCHAR(16) NOT NULL, default `'active'` | `CHECK (status IN ('active', 'invalid'))` — `invalid` only after HTTP 401/403 from Garmin; re-saving the key resets to `active` |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last key save |
 | `last_fetch_at` / `last_fetch_night` | TIMESTAMPTZ / DATE | Last nightly job attempt and its sleep calendar date |
-| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:1108-1143`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:135-150,270-286,289-443`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`; `docs/DEMO_SETUP.md` §6.2). The three morning `--all` retries select only due rows via `list_due_keys(night)` (`status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`; `garmin/patient_job.py:70-71,207-223,607-608`): rows already `ok` for that night are skipped, `no_data`/failures/other nights retry, and an empty due set prints `no due garmin_keys rows for <night> — nothing to do` exit 0 (`:613-618`). |
+| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:1164-1199`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:135-150,270-286,289-443`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`; `docs/DEMO_SETUP.md` §6.2). The three morning `--all` retries select only due rows via `list_due_keys(night)` (`status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`; `garmin/patient_job.py:70-71,207-223,607-608`): rows already `ok` for that night are skipped, `no_data`/failures/other nights retry, and an empty due set prints `no due garmin_keys rows for <night> — nothing to do` exit 0 (`:613-618`). |
 
 The API's `/garmin/key|status` endpoints are patient-only and return only
-`key_last4` + status fields (`api/main.py:612-651`, `api/db.py:1108-1207`); the
+`key_last4` + status fields (`api/main.py:617-667`, `api/db.py:1164-1263`); the
 plaintext key exists only inside the PUT request (encrypted immediately) and
 inside the nightly host job (decrypted in memory just before the token
 exchange, `garmin/patient_job.py:116-132`). Secrets env names:

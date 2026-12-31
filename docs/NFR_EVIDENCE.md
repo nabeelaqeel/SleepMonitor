@@ -3,7 +3,7 @@
 Citable evidence note for two FYP non-functional requirement clauses. Every
 number below is recomputed from the raw CSVs and reports cited beside it
 (delivery corpus recomputed 2026-11-20; soak artifacts recomputed 2026-12-23;
-test suite re-verified 2026-12-23 and again 2026-12-31 — 713 passed / 0
+test suite re-verified 2026-12-23 and again 2026-12-31 — 718 passed / 0
 skipped; the Connect IQ note added 2026-12-31 cites
 `docs/design/ciq-venu3-live-source.md`; on-device Connect IQ pairing
 acceptance A4 passed 2026-12-31 — `docs/design/ciq-in-app-onboarding-and-unified-devices.md`
@@ -133,8 +133,9 @@ unconditionally.
 The evidence is pinned by tests, not just recorded. Suite status re-verified
 2026-12-31 (`staging`, in-app Connect IQ onboarding + unified watch/source
 model milestone, including the pairing-only `--api-base` `.SET`, the collector
-boot guard and the on-device `25cd35f` Monkey C fix): **713 passed / 0 failed /
-0 skipped** in 64 s across `tests/`,
+boot guard, the on-device `25cd35f` Monkey C fix and the `demo_band` source
+kind / Devices-page cleanup): **718 passed / 0 failed / 0 skipped** in 65 s
+across `tests/`,
 `benchmark/tests/`, `ai/tests/`
 (`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`, local
 Postgres up; `ruff check api ingest publisher garmin tests` → all checks
@@ -223,7 +224,9 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
 - **Connect IQ in-app pairing + unified watch/source model is a product
   milestone, not new NFR evidence.** The pairing endpoints, device-token auth
   (SHA-256-hashed `smon_ciq_v1_…` tokens), unified `watches`/`watch_sources`
-  tables with idempotent legacy backfill and the app/collector wiring are
+  tables (`garmin_connect` / `connect_iq` / `demo_band`, idempotent
+  constraint-widening migration + three-pass backfill) and the app/collector
+  wiring are
   covered by the 2026-12-31 sweep above (`tests/test_ciq_pairing.py`,
   extended `tests/test_ciq_bridge.py` / `test_api_devices.py` /
   `test_api_garmin.py` / `test_api_patients.py` / `test_ciq_provision.py`).
