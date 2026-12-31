@@ -32,6 +32,8 @@ Endpoints:
     DELETE /admin/users/{id}  → remove an account, data cascades (admin) | 400 | 401 | 403 | 404
     GET  /admin/health        → api + db + broker + last-reading (admin) | 401 | 403
     GET  /admin/qos-sessions  → recent QoS delivery stats (admin) | 401 | 403
+    POST /ciq/reading         → watch row → classify + MQTT publish | 401 | 403 | 422 | 429 | 503
+    POST /ciq/session         → watch session start/end → MQTT publish | 401 | 403 | 422 | 503
 
 Login flow: bcrypt-verify against users.password_hash, then issue a HS256
 JWT (12h). The password hash never leaves the server. /auth/google is
@@ -60,6 +62,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints
 
 from api import config
+from api.ciq import router as ciq_router
 from api.db import (
     DEMO_SEEDING_ENABLED,
     bind_device,
@@ -121,6 +124,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Sleep Monitor API", version="0.1.0", lifespan=lifespan)
+app.include_router(ciq_router)
 
 app.add_middleware(
     CORSMiddleware,

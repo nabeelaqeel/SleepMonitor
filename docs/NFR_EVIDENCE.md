@@ -3,11 +3,12 @@
 Citable evidence note for two FYP non-functional requirement clauses. Every
 number below is recomputed from the raw CSVs and reports cited beside it
 (delivery corpus recomputed 2026-11-20; soak artifacts recomputed 2026-12-23;
-test suite re-verified 2026-12-23). Nothing
+test suite re-verified 2026-12-23; the Connect IQ note added 2026-12-31 cites
+`docs/design/ciq-venu3-live-source.md`). Nothing
 here quotes the retired `evaluation.py` simulation figures — v1-era numbers
 live only in `docs/BENCHMARK_V1_HISTORY.md` at tag `benchmark-v1-frozen`.
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-31
 
 ## 1. The clauses and their verdicts
 
@@ -189,6 +190,23 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   responses under the gitignored `data/garmin/raw/`; the 12-minute
   hand-written sample `data/garmin/sample_night.json` remains the committed
   test fixture). No apnea-validation claim is made on Garmin data.
+- **Connect IQ live watch source is an additive demo relay, not NFR
+  evidence.** A Venu 3 foreground collector (`connectiq/collector/`) posts
+  1-min rows to `POST /ciq/reading` + `POST /ciq/session` (`api/ciq.py`) and
+  the bridge republishes them at `TIER_QOS` — a **live vitals relay** into
+  the existing MQTT pipeline. The watch→phone→HTTPS leg is **outside the MQTT
+  QoS evaluation**, so every QoS 2 delivery claim in this note remains proven
+  only on the synthetic corpus under the `benchmark/README.md` methodology.
+  `event = unlabeled` (no apnea labels); SpO2 stays hourly (no SpO2 gain);
+  motion is recorded but ignored by `publisher/tier_rules.py`. Measured
+  Stage 0 facts (`docs/design/ciq-venu3-live-source.md`, 2026-12-31):
+  `makeWebRequest` round-trip p95 **0.74 s** through the phone proxy (G3),
+  battery delta **~0%** over 12.55 min at 0.1% API resolution — 0%/8 h
+  extrapolation (G4), and **13.3 min** foreground survival with the screen
+  dimmed (G5). Short-run evidence only: **no overnight or 8-hour CIQ claim**
+  is made, and the recorded-night dual-stream replay remains the demo
+  backbone/fallback. The offline bridge tests (`tests/test_ciq_bridge.py`)
+  do not change the §1–§4 corpora.
 - **Pilot hardening is not part of the measured NFR claims above.** Per-account
   MQTT credential derivation + broker ACLs (`api/mqtt_auth.py`,
   `deploy/sync-mqtt-auth.sh`, `mosquitto/acl`) and the namespaced topics are

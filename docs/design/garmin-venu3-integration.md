@@ -1,12 +1,12 @@
 # Design: Garmin Venu 3 data-source integration (recorded-night replay, dual-stream demo)
 
-Status: agreed with owner, 2026-12-23 (scope gate amended — supervisor
-approval confirmed; Garmin Venu 3 data-source integration is in scope for
-FYP 2). Amended 2026-12-23: **dual-stream two-patient demo** — synthetic CSV
-and recorded Garmin Venu 3 night publish concurrently as two separate
-patients. Stage 7b (2026-12-23): real night captured via the Personal API
-and held **local only** (privacy; not committed). Ready for `fyp-manager`
-scope check and task breakdown.
+Status: agreed with owner, 2026-12-23 (scope gate amended — supervisor approval confirmed; Garmin Venu 3
+data-source integration is in scope for FYP 2). Amended 2026-12-23: **dual-stream two-patient demo** —
+synthetic CSV and recorded Garmin Venu 3 night publish concurrently as two separate patients. Stage 7b
+(2026-12-23): real night captured via the Personal API and held **local only** (privacy; not committed).
+Ready for `fyp-manager` scope check and task breakdown. Amended 2026-12-28: Connect IQ (Monkey C) live
+watch source approved via scope amendment (owner + supervisor); see `docs/design/ciq-venu3-live-source.md`;
+the recorded Option 3 rejection below remains the historical 2026-12-23 decision.
 
 **Implementation status (branch `feature/garmin-source`):** Stages 1–4
 implemented — **Stage 1 capture done**: a real Garmin Venu 3 night
@@ -122,7 +122,7 @@ landed.
 |---|---|---|---|
 | 1 | **Garmin Health API** (Connect Developer Program, OAuth 2.0 cloud-to-cloud, push or ping/pull) — the original plan | Weeks; approval-gated | Rejected as the primary route: requires partner/business approval (application needs company details; Garmin FAQ: "typical integration takes 1 and 4 weeks"), Business Starter access is push-only with no historical data, Enterprise adds commercial terms; also needs an HTTPS webhook endpoint not present in the FYP 2 stack. Health API channels include Sleep, Heart Rate, Pulse Ox, Respiration and (Enterprise-only) Enhanced Beat-to-Beat Interval — see sources. Revisit only if a partner account is actually granted. |
 | 2 | **Garmin Connect export / Personal API + adapter** (chosen) | ~5–7.5 dev days core + 1 calendar night (incl. dual-stream app work) | Works with the owner's own Venu 3 account today, no partner approval. The official **Garmin Connect Personal API** (self-service API key, pull-only, 24 h token, key expiry 30/90/180/365 days, personal/non-commercial use, rate-limited) is the preferred cloud fetcher; manual GDPR/wellness export (ZIP, typically 24–48 h) is the zero-dependency first capture; the community `garminconnect` Python library (`cyberjunky/python-garminconnect`, unofficial, dev-only) is a fallback. All three feed the same normalised fixture, so the choice does not leak past the adapter. |
-| 3 | **Connect IQ (Monkey C) on-device app** | Highest | Rejected: new language/toolchain (Monkey C, CIQ SDK, device deploy/approval), and it still cannot feed the tier rules fully — `Toybox.Activity.Info.currentOxygenSaturation` and `SensorHistory.getOxygenSaturationHistory` exist (API 3.2.0, Venu 3 listed) and `getHeartRateHistory` exists, but no HRV/RMSSD API is exposed to third-party apps (community/forum evidence — official-docs gap, unverified; not needed for the chosen Personal API path), and there is no apnea labelling. Hardware-side work for no gain over the adapter. |
+| 3 | **Connect IQ (Monkey C) on-device app** | Highest | Rejected: new language/toolchain (Monkey C, CIQ SDK, device deploy/approval), and it still cannot feed the tier rules fully — `Toybox.Activity.Info.currentOxygenSaturation` and `SensorHistory.getOxygenSaturationHistory` exist (API 3.2.0, Venu 3 listed) and `getHeartRateHistory` exists, and raw beat-to-beat intervals ARE exposed to third-party apps on Venu 3 (`Sensor.HeartRateData.heartBeatIntervals`, API 3.0.0; via `Sensor.registerSensorDataListener` `:heartBeatIntervals`, API 2.3.0 — verified 2026-12-28 against the official SDK docs), so on-device RMSSD is derivable; Garmin's Firstbeat HRV Status metric remains native-only with no API, and there is no apnea labelling. Hardware-side work for no gain over the adapter. |
 | 4 | **Fixture capture only** | ~1 day | Not a separate end state — it is Stage 1 of Option 2. Capture one real night now, produce a normalised fixture (owner decision 2026-12-23: held **local only**, not committed), defer any fetcher. Chosen as the first step, not the destination. |
 
 Sources consulted (2026-12-23):
@@ -135,9 +135,9 @@ Sources consulted (2026-12-23):
   <https://developer.garmin.com/gc-developer-program/personal/personal-faq>,
   <https://developer.garmin.com/gc-developer-program/personal/swagger-docs/>,
   <https://github.com/garmin/connect-personal-api-python>
-- Connect IQ: <https://developer.garmin.com/connect-iq/api-docs/Toybox/Activity/Info.html>,
-  <https://developer.garmin.com/connect-iq/api-docs/Toybox/SensorHistory.html>,
-  <https://forums.garmin.com/developer/connect-iq/f/discussion/244787/health-sdk-vs-connect-iq-sdk>
+- Connect IQ: <https://developer.garmin.com/connect-iq/api-docs/Toybox/Activity/Info.html>, <https://developer.garmin.com/connect-iq/api-docs/Toybox/SensorHistory.html>, <https://forums.garmin.com/developer/connect-iq/f/discussion/244787/health-sdk-vs-connect-iq-sdk>;
+  beat-to-beat interval APIs (verified 2026-12-28): <https://developer.garmin.com/connect-iq/api-docs/Toybox/Sensor/HeartRateData.html>, <https://developer.garmin.com/connect-iq/api-docs/Toybox/Sensor.html>,
+  <https://developer.garmin.com/connect-iq/api-docs/Toybox/Sensor/SensorData.html>
 - Venu 3 features: <https://www.garmin.com/en-GB/garmin-technology/health-science/pulse-ox/>,
   Garmin Venu 3 manual (sleep stages, sleep score, sleep movement, overnight
   respiration, HRV status)
@@ -152,9 +152,9 @@ Sources consulted (2026-12-23):
 Verified 2026-12-23 against one real Venu 3 night captured through the
 Personal API (sleep date `2026-12-23`; sleep window 2026-12-22T15:42:14Z →
 22:04:14Z, local 23:42 → 06:04 UTC+8; `sleepTimeSeconds` 21180). Matrix cells
-are **verified** from that response, **absent** (not returned), or
-**unverified** (never inspected; not used). Manual-export paths and the
-Connect IQ HRV gap were not verified because the Personal API path was used.
+are **verified** from that response, **absent** (not returned), or **unverified** (never
+inspected; not used). Manual-export paths remain unverified (Personal API path used);
+Connect IQ beat-to-beat interval access verified 2026-12-28 against the official SDK docs.
 
 | Signal | Venu 3 feature | Personal API path | Manual export (community-documented) | Verified granularity (2026-12-23 capture) | Adapter handling / result |
 |---|---|---|---|---|---|
@@ -659,7 +659,10 @@ check; production is tag-only.
 
 - **Health API / live route** — deferred; revisit only if a Garmin partner
   account is granted. Only the adapter's input changes if it ever lands.
-- **Connect IQ app** — rejected (see Options).
+- **Connect IQ app** — rejected (see Options); scope amended 2026-12-28 to add
+  the CIQ live watch source (owner + supervisor) — see
+  `docs/design/ciq-venu3-live-source.md`. The recorded Option 3 rejection
+  remains the historical 2026-12-23 decision.
 - **`garminconnect` library** — dev-only fallback, unofficial and pinned;
   never in the image or service requirements.
 - **Recalibration of tier rules on real Garmin distributions** — explicitly

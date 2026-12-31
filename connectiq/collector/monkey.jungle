@@ -1,0 +1,10 @@
+# Stage 1 Connect IQ collector build config — target device: venu3.
+project.manifest = manifest.xml
+project.typecheck = 3
+
+base.sourcePath = source
+base.resourcePath = resources
+
+# Developer key placeholder path: $HOME/connectiq-keys/developer_key.der
+# The Connect IQ 9.3.1 jungle grammar has no developerKey property; monkeyc takes
+# the key via -y (see README.md for the exact build command).

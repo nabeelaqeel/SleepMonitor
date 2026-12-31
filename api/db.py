@@ -481,6 +481,21 @@ def bind_device(patient_id: str, device_id: str,
     return dict(zip(_DEVICE_COLS, out))
 
 
+def get_device(device_id: str) -> dict | None:
+    """Registry row for a device_id; None when the device is not registered."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT device_id, patient_id::text, display_name, created_at
+            FROM devices
+            WHERE device_id = %s
+            """,
+            (device_id,),
+        )
+        row = cur.fetchone()
+    return dict(zip(_DEVICE_COLS, row)) if row else None
+
+
 def list_devices(patient_id: str) -> list[dict]:
     """The calling patient's bound devices, oldest first."""
     with connection() as conn, conn.cursor() as cur:

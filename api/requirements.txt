@@ -7,3 +7,4 @@ psycopg2-binary
 bcrypt
 python-jose[cryptography]
 cryptography==50.0.2
+paho-mqtt==2.1.0

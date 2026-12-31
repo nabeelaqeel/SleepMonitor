@@ -1,0 +1,10 @@
+# Local-only build, key and raw-log artifacts (never commit keys or raw biometric logs).
+spike/bin/
+spike/logs/
+collector/bin/
+collector/logs/
+*.prg
+*.debug.xml
+*.prf
+*.der
+*.pem

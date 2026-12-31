@@ -421,6 +421,45 @@ minute, spo2, hr, hrv, motion, event
 
 ---
 
+## Connect IQ live watch rows (optional live source)
+
+Optional additive live path (`docs/design/ciq-venu3-live-source.md`):
+`connectiq/collector/` on the Venu 3 posts one row per minute as JSON to
+`POST /ciq/reading` (plus `POST /ciq/session` for start/end). The bridge
+(`api/ciq.py`) parses the raw JSON body regardless of `Content-Type`,
+authenticates the patient (token in the body or `Authorization` header),
+requires the device to be bound to that patient, rate-limits ~1/min/device,
+maps the watch `sessionId` (`ciq-…`) deterministically to a UUID
+(`uuid5(NAMESPACE_URL, "sleepmonitor-ciq:" + raw)`) and publishes the same
+payload schema as the publisher above — `stats` omitted (ingest derives),
+`event = unlabeled`, no apnea labels.
+
+Watch row → bridge wire fields (`connectiq/collector/README.md`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `sessionId` | string | Raw watch id (`ciq-…`); mapped to UUID by the bridge |
+| `deviceId` | string | Bound device id (demo: `venu3-ciq-001`) |
+| `seq` | number | Monotonic per-session counter starting at 1 |
+| `elapsedSec` | number | Watch elapsed seconds at row time (not published) |
+| `spo2` | number | SpO2 % — hourly watch history, held across minutes (no SpO2 gain) |
+| `hr` | number | Mean HR from the minute's R-R intervals |
+| `hrv` | number | RMSSD from the minute's R-R intervals (ms) |
+| `motion` | number | Accelerometer epoch — recorded, **ignored by the tier rules** |
+| `event` | string | Always `unlabeled` (validated literal; no apnea labels) |
+| `token` | string | Optional body bearer token (never committed) |
+
+Session events carry `sessionId`, `deviceId`, `event: start|end`, optional
+`totalReadings`/`reason` and publish to `patient/<uuid>/session/{start,end}`
+at QoS 1. This is a **live vitals relay**: the watch→phone→HTTPS leg is
+**outside the MQTT QoS evaluation** (QoS 2 delivery claims remain proven only
+on the synthetic corpus per `benchmark/README.md`); SpO2 stays hourly, motion
+is recorded but not classified, and the recorded-night dual-stream replay
+remains the demo backbone/fallback. No schema or ingest change — the bridge
+publishes the existing payload contract.
+
+---
+
 ## SleepContext — eventLog Entry Shape
 
 ```js

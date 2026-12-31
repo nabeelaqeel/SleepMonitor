@@ -2,7 +2,7 @@
 
 A QoS-aware real-time sleep monitoring system built as a Final Year Project (FYP).
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-31
 
 ---
 
@@ -25,6 +25,17 @@ store their own Garmin Personal API key (Fernet-encrypted) and a nightly host
 job (`garmin/patient_job.py`) pulls that patient's previous night — an approved
 pilot scope expansion ([`docs/design/real-use-hardening.md`](design/real-use-hardening.md);
 earlier scope: [`docs/design/garmin-venu3-integration.md`](design/garmin-venu3-integration.md)).
+
+Optionally, a **Connect IQ foreground collector** on the Venu 3 (Monkey C,
+`connectiq/collector/`) relays live vitals through the `api/ciq.py` bridge
+(`POST /ciq/reading` + `POST /ciq/session`) into the same MQTT pipeline — an
+additive **live vitals relay**, not the evaluation path. The
+watch→phone→HTTPS leg sits **outside the MQTT QoS evaluation** (QoS 2 delivery
+claims remain proven only on the synthetic corpus per `benchmark/README.md`),
+`event = unlabeled` with no apnea labels, SpO2 stays hourly (no SpO2 gain),
+motion is recorded but ignored by tier rules, and the recorded-night dual-stream replay
+remains the demo backbone/fallback
+([`docs/design/ciq-venu3-live-source.md`](design/ciq-venu3-live-source.md)).
 
 Every MQTT stream lives under the patient's account namespace
 (`patient/<patient_uuid>/...`) and the container broker enforces per-account
@@ -72,6 +83,9 @@ app/context/SleepContext.js  (React Context — parseTopic + per-patient state +
       ├── ProfileScreen  rename + logout
       ├── AdminNavigator → System (NetworkScreen: broker status + delivery/latency) + Users
       └── DoctorNavigator → tabs: Patients (list → detail) + Alerts + Profile
+
+optional live branch (outside the MQTT QoS evaluation — live vitals relay only):
+connectiq/collector/ (Venu 3 foreground app) ─ HTTPS POST /ciq/* → api/ciq.py ─ publish → Mosquitto broker
 ```
 
 ### Role-based routing
@@ -142,6 +156,10 @@ garmin/                     OPTIONAL RECORDED-NIGHT REPLAY ADAPTER + FETCHER
   fetch_personal_api.py     Personal API fetcher (manual per-night; raw responses gitignored)
   patient_job.py            nightly per-patient job: decrypt key → fetch/adapt → bind device → publish once
 
+connectiq/                  OPTIONAL CONNECT IQ LIVE WATCH SOURCE (Venu 3, Monkey C)
+  collector/                foreground collector: 1-min rows + session events over HTTPS
+  spike/                    Stage 0 feasibility spike (archived)
+
 tests/                      pytest suites (incl. test_garmin_patient_job.py, test_mqtt_auth.py, test_mqtt_sync.py, test_echo.py; DB-backed tests self-skip without Postgres)
 
 publisher/           THE REAL PIPELINE
@@ -156,7 +174,8 @@ ingest/                     DATABASE INGEST
   requirements.txt
 
 api/                        AUTH (FASTAPI, HOST VENV) — see docs/AUTH_API.md
-  main.py                   FastAPI app — auth endpoints, mqtt creds block, /readings/latest, /garmin/* endpoints
+  main.py                   FastAPI app — auth endpoints, mqtt creds block, /readings/latest, /garmin/*, /ciq/* endpoints
+  ciq.py                    Connect IQ HTTPS → MQTT bridge (`POST /ciq/reading`, `/ciq/session`)
   db.py                     users/devices/roster/garmin_keys + latest-session snapshot access, idempotent seeding/migrations
   security.py               bcrypt hash/verify, HS256 JWT (12h expiry)
   mqtt_auth.py              per-account MQTT credential derivation + broker ACL generation (stdlib)
@@ -205,6 +224,7 @@ docs/                       ARCHITECTURE, DATA_MODEL, DATABASE, AUTH_API, MQTT_S
 | Patient — Report | Untested | Timeline chart + PDF export (`expo-print` / `expo-sharing`); PDF tiers render display labels (`TIER_LONG_LABELS`: Critical Events / Moderate Events / Low Priority Readings; Important→Moderate, Normal→Low Priority, raw QoS topic strings kept; `app/services/exportSessionReport.js:39,91-142`); export sheet offers Share + Save to device (`expo-file-system` SAF, Android: first save opens a one-time Downloads-folder grant then saves silently — on Android 11+ the system picker may refuse to select the Downloads root, so select or create a subfolder inside it instead; the grant works identically). On-device check pending |
 | Doctor dashboards | Partial | Roster with a live overlay, Alerts tab and session PDF export; per-patient state and patient-scoped alert dedupe/labels support two concurrent patients (synthetic + Garmin replay) with their own bound devices and linked-patient MQTT subscriptions; stages 3–4 covered by `tests/test_dual_stream.py`, two-account on-device checklist pending |
 | Garmin Venu 3 replay (optional) | Partial | `garmin/adapter.py` normalises a redacted night fixture to the minute-CSV contract (`event = unlabeled`, 5-min fill bound, named refusals), covered by `tests/test_garmin_adapter.py`. Personal API path: manual `garmin/fetch_personal_api.py` (`tests/test_fetch_personal_api.py`) **plus** the per-patient nightly job `garmin/patient_job.py` (decrypt stored key → fetch/adapt → bind `garmin-<full-uuid>` → publish once; statuses `ok\|no_data\|auth_failed\|rate_limited\|adapter_refused\|publish_failed`, `tests/test_garmin_patient_job.py`). Real night 2026-12-23 is captured and adapted **local only** (not committed; 41-row sparse replay — its AI last-sleep band is best-effort, flagged `limitedData` with the app/report caveat); committed fixture is the 12-minute hand-written sample (`data/garmin/sample_night.json`). Host cron lines are auto-installed/updated by `deploy-staging` via `deploy/garmin-worker-setup.sh` (`.github/workflows/ci.yml:270-287`), logging to repo-local `logs/garmin-worker.log` (`docs/DEMO_SETUP.md` §6.2, `docs/CI_CD.md`): every-minute `--queued` plus three morning `--all` retries at 07:17/09:17/12:17 `Asia/Kuala_Lumpur` (converted to server-local cron hours; UTC box `17 23,1,4 * * *`), date-idempotent via `list_due_keys(night)` so retries skip patients already `ok` for the date; dual-stream E2E/QA pending; recorded batch replay, not live wearable, not evaluation corpus (`docs/design/real-use-hardening.md`) |
+| Connect IQ live source (optional) | Partial (live E2E accepted with caveats) | `connectiq/collector/` foreground Venu 3 app + `api/ciq.py` bridge (`POST /ciq/reading`, `/ciq/session`): classify via `publisher/tier_rules.py`, publish at `TIER_QOS`; `tests/test_ciq_bridge.py` (offline). Additive **live vitals relay** — the watch→phone→HTTPS leg is outside the MQTT QoS evaluation, `event = unlabeled` (no apnea labels), SpO2 hourly, motion recorded but ignored by tier rules; the recorded-night dual-stream replay remains the demo backbone/fallback. Evidence/caveats: `docs/design/ciq-venu3-live-source.md` |
 | MQTT client | Working | Per-install persisted client ID, `cleanSession: false`, per-role namespaced topic subscriptions at QoS 2 (patient own namespace; doctor per linked patient; admin read grants), credentials from login/refresh, exponential-backoff reconnect |
 | Python publisher | Working | Runs; namespaced topics + LWT `patient/<id>/session/end`, `seq`/`publishedAt`, derived `p-<uuid>` credentials. HRV restored — the demo dataset's third vital was mislabeled `rr` and every reading fell back to 35 ms (Issue 3, resolved). One instance per patient/stream (`PATIENT_ID`, `DEVICE_ID`, `CSV_PATH`, `LOOP_CSV`) |
 | Classifier | Working | The real pipeline uses `publisher/tier_rules.py` — SpO2 + HR + HRV thresholds in one shared module; the legacy simulation classifier is retired (removed) |

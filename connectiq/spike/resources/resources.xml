@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <properties>
+        <property id="endpoint" type="string">https://postman-echo.com/post</property>
+    </properties>
+    <strings>
+        <string id="AppName">Sleep Spike</string>
+        <string id="EndpointTitle">Echo endpoint URL</string>
+    </strings>
+    <bitmaps>
+        <bitmap id="LauncherIcon" filename="images/launcher_icon.png" />
+    </bitmaps>
+    <settings>
+        <setting propertyKey="@Properties.endpoint" title="@Strings.EndpointTitle">
+            <settingConfig type="alphaNumeric" />
+        </setting>
+    </settings>
+</resources>

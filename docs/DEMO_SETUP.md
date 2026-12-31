@@ -5,7 +5,7 @@ MQTT → Postgres → app data path, which account sees what on screen, and the
 one-server runbook for demo day. Audience: the project owner presenting, and
 evaluators reading the repo.
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-31
 **Branch:** `feature/patient-latest-load` (persisted latest-session load: `GET /readings/latest` + app seed on patient mount / Home focus; base `feature/auto-worker-deploy`)
 
 > **Cross-references:** database/ingest internals live in
@@ -33,7 +33,14 @@ Garmin Venu 3 replay** (§7.4) — the sentence above still describes the
 seeded synthetic stream, and the evaluation/benchmark claims remain
 single-stream on it. Since `feature/real-use` the container broker enforces
 per-account credentials and topic ACLs (§6), and Garmin capture is per-patient
-(encrypted Personal API key + nightly host job, §7.4).
+(encrypted Personal API key + nightly host job, §7.4). The Connect IQ
+live-source work adds an optional third demo path on the same Venu 3: a
+foreground collector relaying live vitals over HTTPS (`POST /ciq/reading` +
+`POST /ciq/session`, `api/ciq.py`, §7.5) — an additive **live vitals relay**;
+the watch→phone→HTTPS leg is **outside the MQTT QoS evaluation**,
+`event = unlabeled` (no apnea labels), SpO2 stays hourly, motion is recorded
+but ignored by tier rules, and the recorded-night dual-stream replay remains
+the demo backbone/fallback (`docs/design/ciq-venu3-live-source.md`).
 
 ---
 
@@ -588,6 +595,44 @@ single-stream (§8).
    `HomeScreen.js:41-45`); a newer live replay still overrides the persisted
    snapshot (`lastPublishedAt` guard, `SleepContext.js:300-307`).
 
+### 7.5 Connect IQ live watch source (optional, live vitals relay)
+
+Additive demo path — **not** the benchmark/evaluation stream and not the demo
+backbone: the recorded-night dual-stream replay (§7.4) stays primary, with
+this live source as a rehearsed optional garnish/cutover. Design, evidence
+and caveats: `docs/design/ciq-venu3-live-source.md`; build, sideload, controls
+and the exact JSON bodies: `connectiq/collector/README.md`.
+
+1. **Watch app.** Sideload `connectiq/collector/bin/SleepCollector.prg` to the
+   Venu 3, create `GARMIN/APPS/LOGS/SleepCollector.txt`, and set the app
+   properties `endpoint=https://<host>/ciq/reading`,
+   `sessionEndpoint=https://<host>/ciq/session`, `token=<patient JWT>` and
+   `deviceId=venu3-ciq-001` (delete `GARMIN/APPS/SETTINGS/SleepCollector.SET`
+   if an old value sticks). Start the app in the foreground on the wrist and
+   **relaunch until `beats` advances** (`NO RR - relaunch`).
+2. **Bind the device.** Log in as `patient2@sleep.com` (`…0004`, §7.4) and
+   bind `venu3-ciq-001` via `POST /devices/bind`. The bridge refuses (`403`)
+   any device not bound to the token's patient; run
+   `./deploy/sync-mqtt-auth.sh` only if the account/link state changed — the
+   bridge publishes as the patient's derived `p-<uuid>` credential.
+3. **Phone and tunnel.** The phone must stay **on Wi-Fi with internet** and
+   near the watch (mobile-data and BLE drops were observed in testing). The
+   Stage 3 run used an ephemeral quick-tunnel URL — a placeholder, not a
+   deliverable; use any stable HTTPS endpoint reachable from Garmin Connect
+   Mobile.
+4. **Expected.** Rows land ~1/min in `patient2@sleep.com`'s namespace,
+   classified server-side by `publisher/tier_rules.py`, published at
+   `TIER_QOS` and ingested like any publisher row (`sessions`/`readings`/
+   `alerts`); `event = unlabeled`, SpO2 hourly, motion recorded but ignored
+   by the tier rules. Exit the app only once the queue has drained
+   (`pending=0`); an early exit can leave `sessions.ended_at` NULL and
+   `session_stats` uncomputed (Stage 3 caveat).
+
+**Transport honesty:** the watch→phone→HTTPS leg is **outside the MQTT QoS
+evaluation**; this is a **live vitals relay** into the existing MQTT pipeline
+(no QoS guarantee on the watch leg, no apnea claim). The recorded-night
+dual-stream replay remains the demo backbone/fallback.
+
 ---
 
 ## 8. Limitations (state these on demo day if asked)
@@ -664,6 +709,17 @@ single-stream (§8).
   (broker connect retried 10×, `publisher/publisher.py:153-162`) records
   `publish_failed` — verify the checkout is current and `MQTT_HOST` resolves
   from the host.
+- **Connect IQ live source is a relay, not the evaluation path.** An optional
+  Venu 3 foreground collector posts 1-min rows over HTTPS (`POST /ciq/reading`
+  + `POST /ciq/session`, `api/ciq.py`, §7.5) — a **live vitals relay** into
+  the existing pipeline, additive to the demo. The watch→phone→HTTPS leg is
+  **outside the MQTT QoS evaluation**; QoS 2 delivery claims remain proven
+  only on the synthetic corpus under the `benchmark/README.md` methodology.
+  `event = unlabeled` (no apnea labels); SpO2 stays hourly (no SpO2 gain);
+  motion is recorded but ignored by the tier rules; no live-wearable/apnea
+  claim is made. Phone-on-Wi-Fi, foreground-only and BLE-timeout limits
+  apply; the recorded-night dual-stream replay remains the demo
+  backbone/fallback (`docs/design/ciq-venu3-live-source.md`).
 - **Alert dedupe is patient-scoped but still second-resolution.** The
   live/persisted merge keys on
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),
@@ -689,7 +745,10 @@ single-stream (§8).
   (batch export replayed after the night, not live wearable monitoring;
   `event = unlabeled`, no apnea claim) via the approved per-patient Personal
   API pull (pilot scope expansion, `docs/design/real-use-hardening.md`);
-  no physical hardware streams into the live pipeline. One real night
+  the optional Connect IQ live source (§7.5) is an additive live vitals
+  relay into the same pipeline — not the evaluation corpus and outside the
+  MQTT QoS evaluation; the recorded replay remains the demo
+  backbone/fallback. One real night
   (2026-12-23) is captured and adapted **locally only** as a privacy-held
   fixture (not committed; `data/garmin/2026-12-23.json`/`.csv` gitignored; raw
   Personal API responses under the gitignored `data/garmin/raw/`); it replays
