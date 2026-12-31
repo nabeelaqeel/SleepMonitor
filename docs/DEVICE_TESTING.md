@@ -184,16 +184,27 @@ curl -s -X POST http://localhost:8000/ciq/pair/request \
 # -> {"code":"XXXX-XXXX","expiresInSeconds":600}
 ```
 
+**On-device evidence (2026-12-31, Venu 3, staging — A4 passed):** real-watch
+pairing (code shown on the `PAIR WATCH` screen and read at wrist distance →
+app confirm → watch claim `202` ×3 → `200` → `PAIRED`), unified watch/card
+data via the API (one watch with `connect_iq` + `garmin_connect` sources),
+and per-source remove → token revoke → upload `401` → `PAIRREVOKE` → re-pair
+all worked on device (redacted results in the design note §10; staging
+tunnel needs `CIQ_PUBLIC_BASE_URL` set or the claim returns `http://…`
+endpoints — see `docs/DEMO_SETUP.md` §7.5). The Result column below marks
+which checklist items that run covered; remaining items are still manual
+app-UI/screenshot checks.
+
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | K1 | Log in as a fresh patient with no devices → My Device | "Add Connect IQ watch" card is visible (alongside Garmin Connect and Connect watch (simulated band)); My Devices shows `No watch connected` | |
 | K2 | Tap **Pair watch** with the code input empty | Banner `Enter the pairing code shown on the watch`; no request sent | |
 | K3 | Enter an unknown or expired code (`AAAA-AAAA` or a code older than 10 min) and tap **Pair watch** | Existing error banner shows the API detail verbatim (`Unknown pairing code` / `Pairing code expired` / `Invalid pairing code`); no alert dialog; input retained | |
-| K4 | Mint a code with the curl request above, enter `XXXX-XXXX` in **Add Connect IQ watch**, tap **Pair watch** | Input clears; banner `Watch paired — waiting for the watch to claim`; device reloads to one watch card titled `My watch` with one source row `Connect IQ — live relay` and `ciq-<uuid>` meta; `GET /devices` shows one watch with one `connect_iq` source | |
-| K5 | With that watch present, save a Garmin Personal API key on the Garmin Connect card | Reload keeps ONE watch card (no second watch): two source rows, `Garmin Connect — nightly recorded` (meta `garmin-<uuid>`) and `Connect IQ — live relay` (meta `ciq-<uuid>`); the Garmin row appends the fetch status label once configured (`OK`, `Fetch queued`, …); `GET /devices` shows one watch with both sources | |
+| K4 | Mint a code with the curl request above, enter `XXXX-XXXX` in **Add Connect IQ watch**, tap **Pair watch** | Input clears; banner `Watch paired — waiting for the watch to claim`; device reloads to one watch card titled `My watch` with one source row `Connect IQ — live relay` and `ciq-<uuid>` meta; `GET /devices` shows one watch with one `connect_iq` source | **Covered on device 2026-12-31 (real watch, A4):** code read from the watch screen, entered and confirmed in the app; the watch claimed and uploaded 7 rows; `GET /devices` showed one watch with the `connect_iq` source (`ciq-0bd32fed…`, next to `garmin_connect:garmin-…0004`) |
+| K5 | With that watch present, save a Garmin Personal API key on the Garmin Connect card | Reload keeps ONE watch card (no second watch): two source rows, `Garmin Connect — nightly recorded` (meta `garmin-<uuid>`) and `Connect IQ — live relay` (meta `ciq-<uuid>`); the Garmin row appends the fetch status label once configured (`OK`, `Fetch queued`, …); `GET /devices` shows one watch with both sources | **Data shape verified via API on staging 2026-12-31:** the existing watch already carried `garmin_connect:garmin-…0004`; pairing attached `connect_iq` to the same watch card (screenshots still manual) |
 | K6 | `showConnectOptions` regression — cards with a watch present | Garmin Connect, Add Connect IQ watch and Connect watch (simulated band) all remain visible while watch cards exist | |
 | K7 | Bind a simulated band (`sleepband-001`) via the demo band form | Row appears under an `Other devices` section using the flat `DeviceRow` layout; watch card unchanged; legacy rows not referenced by any watch source stay there | |
-| K8 | Remove each source separately: tap **Remove** on the Garmin source row, then on the Connect IQ source row | Garmin removal shows `Watch removed; Garmin key cleared`, Garmin status returns to `Not configured`, and the watch card keeps the Connect IQ row; removing the last source makes the watch card disappear (watch pruned server-side, `watches: []`) | |
+| K8 | Remove each source separately: tap **Remove** on the Garmin source row, then on the Connect IQ source row | Garmin removal shows `Watch removed; Garmin key cleared`, Garmin status returns to `Not configured`, and the watch card keeps the Connect IQ row; removing the last source makes the watch card disappear (watch pruned server-side, `watches: []`) | **Connect IQ half covered on device 2026-12-31:** `DELETE /devices/ciq-0bd32fed…` → `{"removed":true,"garmin_key_cleared":false}`; watch's next session POST got `401` twice, cleared `ciq_*`, re-paired (`PAIRREVOKE`) and uploaded under `ciq-b093cad7…` (Garmin-source removal + prune UI still manual) |
 | K9 | Doctor detail for a patient with one watch (two sources) | Exactly ONE chip labelled `watch.display_name \|\| Watch` (not one per source); flat `patient.devices` still drives the roster device count and live mapping (streaming patient still shows LIVE and live vitals) | |
 | K10 | Doctor detail against an older API / roster row without `watches` (or `watches: []`) | Chips fall back to the existing `patient.devices` mapping (`d.display_name \|\| d.device_id`) and still render; live mapping is unaffected | |
 

@@ -687,7 +687,8 @@ startup.
 | Watch keeps using the old `venu3-ciq-001`/JWT instead of pairing | Persisted `.SET` properties override the new empty defaults and the collector still has token + deviceId + endpoint — delete `GARMIN/APPS/SETTINGS/SleepCollector.SET` (or clear the old properties) and set `apiBase` so the collector enters pairing mode (`connectiq/collector/README.md` §7) |
 | Watch log shows `PAIRREVOKE` and a new code | Its source/device was removed in the app (token deleted) or the token is invalid — expected: the collector clears its stored `ciq_*` credentials and re-pairs; confirm the new code in the app |
 | `/ciq/pair/claim` returns 429 | Polled faster than 5 s per code, or 20 failed lookups/min from that source; the watch honors `retryAfterSeconds`. `/ciq/pair/request` 429 = 5/min per source or 200 pending requests |
-| Claimed `endpoint` host is wrong | Set `CIQ_PUBLIC_BASE_URL` to the public HTTPS base in `.env.development` (empty = request origin, which behind a proxy/tunnel may be the internal host) and recreate the API container |
+| Claimed `endpoint` is `http://…` / wrong host | Set `CIQ_PUBLIC_BASE_URL` to the public HTTPS base in `.env.development` (empty = request origin; behind a proxy/tunnel the origin may be internal, and behind cloudflared uvicorn does not trust the forwarded proto so the claim returns `http://…` endpoints until the env is set — staging 2026-12-31 needed `CIQ_PUBLIC_BASE_URL=https://<tunnel-host>`) and recreate the API container |
+| Watch sits on the pairing screen (`CODE --`), no `PAIRCLM` | Collector built before `25cd35f` — Monkey C `==` on Strings is reference equality, so pre-fix string state checks were silently false; use the PRG built from `25cd35f` or later (numeric mode enum + `.equals`) |
 | `DELETE /devices/{device_id}` returns 404 | The device is absent or bound to another patient (callers cannot distinguish the two). Deleting the caller's `garmin-<patient_uuid>` row also clears their Garmin key and returns `garmin_key_cleared: true` |
 
 ---
@@ -738,11 +739,14 @@ startup.
   stored keys undecryptable (patients re-save); a malformed/unset key disables
   `/garmin/*` with 503 while login stays unaffected. `expires_on` is advisory
   only — the real invalidation signal is HTTP 401/403 from Garmin.
-* **Connect IQ pairing is compile-tested, not yet accepted on-device.** The
-  API endpoints, app form and collector state machine are covered by pytest
-  plus Monkey C compilation; on-device acceptance (code legibility, claim
-  polling through Garmin Connect Mobile, 401 → re-pair after source removal)
-  is pending owner-side (design note §7).
+* **Connect IQ pairing accepted on-device (2026-12-31), with app-UI
+  checklist items still manual.** API endpoints, app form and collector state
+  machine are covered by pytest plus Monkey C compilation; the Venu 3 run
+  passed A4 (code legibility, claim polling through Garmin Connect Mobile,
+  7 rows accepted under a device token, delete → 401 → `PAIRREVOKE` →
+  re-pair; design note §10) after the `25cd35f` Monkey C String-equality fix
+  (numeric mode enum + `.equals`). App-UI screenshot items remain in
+  `docs/DEVICE_TESTING.md` §K.
 * **Device tokens are long-lived with no rotation UI.** A watch token stays
   valid until the patient removes the source/device in the app (or the
   account is deleted); losing the watch relies on that manual removal.

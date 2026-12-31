@@ -5,7 +5,9 @@ number below is recomputed from the raw CSVs and reports cited beside it
 (delivery corpus recomputed 2026-11-20; soak artifacts recomputed 2026-12-23;
 test suite re-verified 2026-12-23 and again 2026-12-31 — 713 passed / 0
 skipped; the Connect IQ note added 2026-12-31 cites
-`docs/design/ciq-venu3-live-source.md`). Nothing
+`docs/design/ciq-venu3-live-source.md`; on-device Connect IQ pairing
+acceptance A4 passed 2026-12-31 — `docs/design/ciq-in-app-onboarding-and-unified-devices.md`
+§10). Nothing
 here quotes the retired `evaluation.py` simulation figures — v1-era numbers
 live only in `docs/BENCHMARK_V1_HISTORY.md` at tag `benchmark-v1-frozen`.
 
@@ -130,8 +132,9 @@ unconditionally.
 
 The evidence is pinned by tests, not just recorded. Suite status re-verified
 2026-12-31 (`staging`, in-app Connect IQ onboarding + unified watch/source
-model milestone, including the pairing-only `--api-base` `.SET` and collector
-boot guard): **713 passed / 0 failed / 0 skipped** in 64 s across `tests/`,
+model milestone, including the pairing-only `--api-base` `.SET`, the collector
+boot guard and the on-device `25cd35f` Monkey C fix): **713 passed / 0 failed /
+0 skipped** in 64 s across `tests/`,
 `benchmark/tests/`, `ai/tests/`
 (`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`, local
 Postgres up; `ruff check api ingest publisher garmin tests` → all checks
@@ -224,12 +227,25 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   covered by the 2026-12-31 sweep above (`tests/test_ciq_pairing.py`,
   extended `tests/test_ciq_bridge.py` / `test_api_devices.py` /
   `test_api_garmin.py` / `test_api_patients.py` / `test_ciq_provision.py`).
-  The Monkey C collector build is compile-verified only; **on-device pairing
-  acceptance is still pending owner-side** (fresh watch → code → app confirm →
-  claim → device-token upload → source removal → 401/re-pair), so no
-  on-device or overnight claim is added here. Pairing changes only how the
-  watch obtains credentials: the watch never speaks MQTT, the
-  watch→phone→HTTPS leg stays **outside the MQTT QoS evaluation**
+  **On-device acceptance A4 passed 2026-12-31** on the Venu 3 against staging
+  (design note §10; raw log kept local-only, not committed):
+  pair request → `PAIRCLM 202 ×3` → `200` → `PAIRED` → 7 rows accepted under
+  device `ciq-0bd32fed-6060-42a9-b2ae-6966133633d8`, session
+  `7c671049-bffa-554d-9173-beb0eae6e85f` (15:11:51→15:19:51 UTC, 7 readings,
+  `Important`/QoS 1, SpO2 93, HR ~66–73, HRV 40–82, 3 Important alerts,
+  classified server-side by `publisher/tier_rules.py`), attached as a
+  `connect_iq` source on the existing unified watch alongside
+  `garmin_connect:garmin-…0004`; `DELETE /devices/ciq-…` then returned the
+  watch's next session POSTs `401` twice, it cleared `ciq_*` and re-paired
+  (`PAIRREVOKE` → new code → claim `202…200` → `seq=1` at 15:21:18 UTC under
+  `ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9`). The run surfaced and fixed a
+  Monkey C bug (`25cd35f`): `==` on Strings is reference equality, so the
+  state machine's string comparisons silently evaluated false — numeric mode
+  enum + 9 `.equals(...)` conversions; the simulator exercised the flow
+  against staging before the watch retry. This remains a short-run relay
+  check only — **no on-device overnight/8-hour claim** is added, and pairing
+  changes only how the watch obtains credentials: the watch never speaks
+  MQTT, the watch→phone→HTTPS leg stays **outside the MQTT QoS evaluation**
   (`event = unlabeled`, no live apnea claim, no QoS guarantee on the watch
   leg), and the recorded-night dual-stream replay remains the demo
   backbone/fallback.

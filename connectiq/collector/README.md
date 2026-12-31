@@ -318,7 +318,7 @@ non-empty (`totalReadings` is rows produced this session). The bridge maps
 - [ ] Raw logs exported local-only; redacted summary ready for the design
       note (a later doc task appends the Stage 1 evidence).
 
-## 6. SDK assumptions to confirm on device
+## 6. SDK assumptions (confirmed on device 2026-12-31)
 
 Verified against the CIQ 9.3.1 SDK docs at build time (compile is clean):
 
@@ -331,31 +331,43 @@ Verified against the CIQ 9.3.1 SDK docs at build time (compile is clean):
 - `SensorHistory.getOxygenSaturationHistory({:period => new Time.Duration(86400), :order => SensorHistory.ORDER_NEWEST_FIRST})`
   sample `.data` is the SpO2 percentage value.
 
-Not yet verified on the physical watch:
+Verified on the physical Venu 3 (2026-12-31 A4 run, staging — redacted
+results in `docs/design/ciq-in-app-onboarding-and-unified-devices.md` §10;
+raw device log kept local-only):
 
 - Simultaneous accelerometer + `heartBeatIntervals` delivery in the same
-  `SensorData` callback (Stage 0 only proved R-R). Confirm via `ACCOK` and
-  non-zero `mo=` values in `ROW` lines; if no `ACCOK` appears, accelerometer
-  delivery needs a follow-up (motion falls back to `0.00`, rows still emit).
-- `makeWebRequest` JSON body upload: Dictionary in `parameters` +
+  `SensorData` callback: log shows `ACCOK t=1s n=25` and rows carry non-zero
+  `mo=` values.
+- `makeWebRequest` JSON body uploads: Dictionary in `parameters` +
   `:headers {"Content-Type" => Communications.REQUEST_CONTENT_TYPE_JSON}`
   (the SDK's documented JSON REST request pattern). The `:body` option is
   "supported since CIQ 6.0.3" (per SDK 9.3.1 docs) while the Venu 3 is CIQ
   API 5.2.0, so `:body` is ignored on this device and the POST arrives with
-  `content-length: 0`; do not reintroduce `:body` here. Confirm the bridge
-  receives non-empty JSON rows on device.
-- SpO2 history `.data` unit/scale on-device (expected percent, e.g. 96.0).
-- **Pairing state machine on hardware (compile-tested only):** the pairing
-  changes compile clean with CIQ 9.3.1, but the pairing transport has not
-  been run on the physical watch yet — confirm `/ciq/pair/request` +
-  5 s `/ciq/pair/claim` polling through Garmin Connect Mobile, the
-  `PAIRREQ` → `PAIRCLM code=202` → `PAIRCLM code=200` → `PAIRED` log sequence,
-  the `401` → `PAIRREVOKE` re-pair path, and `PAIRERR apiBase` when the
-  property is empty.
-- **Pairing screen legibility:** the pairing lines (`PAIR WATCH`,
-  `CODE XXXX-XXXX`, `expires M:SS`, `enter in app`, state line) use the same
-  `FONT_XTINY` layout as the collecting screen; wrist-distance legibility and
-  countdown rendering are unverified on the Venu 3.
+  `content-length: 0`; do not reintroduce `:body`. Pair request/claim, session
+  and rows all returned `200` through Garmin Connect Mobile.
+- SpO2 history `.data` is percent on device (rows at `spo2=93.0`).
+- **Pairing transport:** `/ciq/pair/request` → 5 s `/ciq/pair/claim` polling
+  (`PAIRCLM code=202` ×3 → `200`) → `PAIRED` → session/rows `200`; after
+  source removal the upload `401` → `PAIRREVOKE` → new code → re-pair all
+  worked on device.
+- **Pairing screen legibility:** the `XXXX-XXXX` code and countdown
+  (`PAIR WATCH`, `CODE XXXX-XXXX`, `expires M:SS`, `enter in app`,
+  `waiting...`) were readable at wrist distance; the owner read and entered
+  the code.
+
+**Monkey C string comparisons (regression guard):** `==` on `String` is
+reference equality, not value equality — use `.equals(...)` for every string
+state/kind/status check and keep the pairing mode a **numeric enum**
+(`MODE_COLLECTING=0`, `MODE_PAIR_REQUEST=1`, `MODE_PAIR_WAIT=2`;
+`CollectorView.mc:27-29`). The pre-fix `==` comparisons silently evaluated
+false on device (watch stuck at `CODE --`; the old `SESSEND sent=0` after 187
+uploads was the same latent bug); fixed in `25cd35f` (9 `.equals(...)`
+conversions). The state machine was exercised in the Connect IQ simulator
+against staging before the watch retry.
+
+Still not covered by the 2026-12-31 A4 run: the full ≥30-min foreground +
+tether-drop acceptance run (§4), long-duration battery/overnight behaviour,
+and legacy `.SET` provisioning on the physical watch.
 
 ## 7. Provisioning (app properties via SET — no rebuild)
 
@@ -376,7 +388,10 @@ There are two ways a watch gets credentials:
    persists them in `Application.Storage` (`ciq_token`, `ciq_device_id`,
    `ciq_endpoint`, `ciq_session_endpoint`); those keys take precedence over
    `.SET` properties afterwards. `apiBase` must be set (see below) — empty
-   shows `PAIR ERR` / logs `PAIRERR apiBase`.
+   shows `PAIR ERR` / logs `PAIRERR apiBase`. On the API side set
+   `CIQ_PUBLIC_BASE_URL` to the public HTTPS base when behind a tunnel/proxy
+   (behind cloudflared uvicorn does not trust the forwarded proto, so the
+   claim returns `http://…` endpoints without it; `docs/DEMO_SETUP.md` §7.5).
 2. **Legacy staging `.SET` provisioning (unchanged, transitional).**
    `deploy/ciq-provision.py` logs in via `POST /auth/login` for a fresh
    patient JWT (12 h TTL), writes the string properties into

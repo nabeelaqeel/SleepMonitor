@@ -651,6 +651,15 @@ controls and the exact JSON bodies: `connectiq/collector/README.md`.
    `connect_iq` source on the patient's watch). The watch polls every 5 s,
    claims the device token + endpoints once, logs `PAIRED` and starts
    collecting; then **relaunch until `beats` advances** (`NO RR - relaunch`).
+   Use the collector built from `25cd35f` or later (numeric mode enum +
+   `.equals` string comparisons; the pre-fix build sat at `CODE --`).
+   **On-device result (2026-12-31, A4 passed):** the code was readable on the
+   screen and entered by the owner; log showed `PAIRREQ exp=600` →
+   `PAIRCLM code=202` ×3 → `PAIRCLM code=200` → `PAIRED` → 7 rows accepted
+   under `ciq-0bd32fed-6060-42a9-b2ae-6966133633d8` (session
+   `7c671049-bffa-554d-9173-beb0eae6e85f`, 15:11:51→15:19:51 UTC,
+   `Important`/QoS 1, SpO2 93, 3 Important alerts) attached to the existing
+   unified watch alongside `garmin_connect:garmin-…0004`.
 4. **Device card and removal.** The watch appears as **one watch card**
    titled `My watch` (or the name given at pairing) with source rows
    `Connect IQ — live relay` and, after a Garmin key save,
@@ -658,18 +667,28 @@ controls and the exact JSON bodies: `connectiq/collector/README.md`.
    rows stay under “Other devices”. Removing the source in the app calls
    `DELETE /devices/{device_id}`, which revokes the device token: the watch's
    next upload gets `401`, it clears its stored `ciq_*` credentials and
-   re-enters pairing (`PAIRREVOKE`, new code).
+   re-enters pairing (`PAIRREVOKE`, new code). **On-device check
+   (2026-12-31):** `DELETE /devices/ciq-0bd32fed…` returned
+   `{"removed":true,"garmin_key_cleared":false}`; the watch's next
+   `POST /ciq/session` got `401` twice, it cleared its storage and showed a
+   new code; after app confirm it claimed (`202…200`) and uploaded
+   `seq=1` at 15:21:18 UTC under the new device
+   `ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9` (same watch, `connect_iq`
+   source re-attached).
 5. **Phone and tunnel (HTTPS).** The phone must stay **on Wi-Fi with internet**
    and near the watch (mobile-data and BLE drops were observed in testing).
    The watch reaches HTTPS only through Garmin Connect Mobile, so the
    `apiBase` host must be reachable from the phone. The Stage 3 run used an
    ephemeral quick-tunnel URL — a placeholder, not a deliverable; use any
-   stable HTTPS endpoint. If the API sits behind a proxy/tunnel, set
-   `CIQ_PUBLIC_BASE_URL` in `.env.development` to the public HTTPS base
-   (empty = incoming request origin) so the claimed
-   `endpoint`/`sessionEndpoint` point at the reachable host — the pairing
-   response then works without rebuilding the watch. Changing the host only
-   requires updating `apiBase`.
+   stable HTTPS endpoint. **Staging tunnel requirement:** behind cloudflared,
+   uvicorn does not trust the forwarded proto, so `CIQ_PUBLIC_BASE_URL` must
+   be set in staging `.env.development` to the public HTTPS base (staging, 2026-12-31:
+   `CIQ_PUBLIC_BASE_URL=https://files-discretion-scsi-staying.trycloudflare.com`)
+   — without it the claim response returns `http://…` endpoints; with it the
+   claim returns `https://<host>/ciq/reading` + `/ciq/session` (empty env =
+   incoming request origin). The pairing response then works without
+   rebuilding the watch; changing the host only requires updating `apiBase`
+   and `CIQ_PUBLIC_BASE_URL`.
 6. **Expected.** Rows land ~1/min in `patient2@sleep.com`'s namespace,
    authenticated by the device token and classified server-side by
    `publisher/tier_rules.py`, published at `TIER_QOS` and ingested like any
@@ -787,12 +806,14 @@ dual-stream replay remains the demo backbone/fallback.
   delivery claims remain proven only on the synthetic corpus under the
   `benchmark/README.md` methodology. `event = unlabeled` (no apnea labels);
   SpO2 stays hourly (no SpO2 gain); motion is recorded but ignored by the
-  tier rules; no live-wearable/apnea claim is made. The pairing API, app form
-  and collector state machine are compile/test-verified; on-device pairing
-  acceptance is pending owner-side (`docs/DEVICE_TESTING.md` §K covers the
-  app-side checklist). Phone-on-Wi-Fi, foreground-only and BLE-timeout limits
-  apply; the recorded-night dual-stream replay remains the demo
-  backbone/fallback (`docs/design/ciq-venu3-live-source.md`).
+  tier rules; no live-wearable/apnea claim is made. **On-device acceptance
+  A4 passed 2026-12-31** (Venu 3, staging: code → app confirm → claim → 7
+  rows; source removal → 401 → `PAIRREVOKE` → re-pair; legibility confirmed;
+  design note §10) after fixing a Monkey C String-equality bug in `25cd35f`;
+  app-side screenshot checklist items in `docs/DEVICE_TESTING.md` §K remain
+  manual. Phone-on-Wi-Fi, foreground-only and BLE-timeout limits apply; the
+  recorded-night dual-stream replay remains the demo backbone/fallback
+  (`docs/design/ciq-venu3-live-source.md`).
 - **Alert dedupe is patient-scoped but still second-resolution.** The
   live/persisted merge keys on
   `patientId | tier | publish-second | spo2 | hr` (`alertHistory.js:21-22`),

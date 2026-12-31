@@ -1,30 +1,37 @@
 # Design: in-app Connect IQ onboarding (pairing-code flow) + unified watch/source device model
 
-Status: **IMPLEMENTED IN WORKING TREE (Phases 1–4 + Phase 5 docs), 2026-12-31
-— `staging`, uncommitted; on-device acceptance A4 still pending owner.** This
-note is additive: it does not change the MQTT QoS evaluation, the locked tier
-rules, the benchmark methodology or the recorded-night demo backbone.
+Status: **IMPLEMENTED & ON-DEVICE ACCEPTED (A4 passed 2026-12-31), committed
+on `staging` (`c076e00` feature, `25cd35f` Monkey C fix); on-device evidence
+recorded in §10.** This note is additive: it does not change the MQTT QoS
+evaluation, the locked tier rules, the benchmark methodology or the
+recorded-night demo backbone.
 
 ## Implementation status (2026-12-31)
 
-- Phases 1–4 and the Phase 5 docs pass are implemented in the working tree on
-  `staging` (uncommitted): `watches`/`watch_sources` schema + idempotent
-  legacy backfill, the three `/ciq/pair/*` endpoints + SHA-256-hashed
-  device-token auth, app watch cards / source labels / pairing form + doctor
+- Phases 1–4 and the Phase 5 docs pass are implemented and committed on
+  `staging` (`c076e00`): `watches`/`watch_sources` schema + idempotent legacy
+  backfill, the three `/ciq/pair/*` endpoints + SHA-256-hashed device-token
+  auth, app watch cards / source labels / pairing form + doctor
   one-chip-per-watch, the collector pairing state machine, and the
   `deploy/ciq-provision.py` / boot-guard fix (standalone `--api-base` writes
   a pairing-only `.SET` with no login; the collector boots to COLLECTING only
-  when token, deviceId and endpoint are all non-empty, else pairing).
-- Verified on the working tree: full pytest sweep **713 passed / 0 skipped**
-  (local Postgres up), `ruff` clean, Monkey C collector build
-  `BUILD SUCCESSFUL` (CIQ SDK 9.3.1). Implementation docs: `docs/AUTH_API.md`,
+  when token, deviceId and endpoint are all non-empty, else pairing). The
+  earlier §5.5 boot wording (`token+deviceId`) is superseded by that boot
+  guard.
+- **On-device acceptance A4 PASSED 2026-12-31** on the Venu 3 against staging
+  (pair → claim → 7 rows accepted; source removal → 401 → `PAIRREVOKE` →
+  re-pair; code legibility confirmed) — redacted evidence in §10. The run
+  surfaced one Monkey C bug, fixed in `25cd35f`: `==` on Strings is reference
+  equality, so state-machine string comparisons silently evaluated false
+  (numeric mode enum + `.equals(...)` conversions); the state machine was
+  also exercised in the Connect IQ simulator against staging before the watch
+  retry.
+- Verified on the tree: full pytest sweep **713 passed / 0 skipped** (local
+  Postgres up), `ruff` clean, Monkey C collector build `BUILD SUCCESSFUL`
+  (CIQ SDK 9.3.1). Implementation docs: `docs/AUTH_API.md`,
   `docs/DATABASE.md`, `docs/DATA_MODEL.md`, `docs/DEMO_SETUP.md` §7.5,
   `docs/ARCHITECTURE.md`, `docs/PROJECT_OVERVIEW.md`, `docs/NFR_EVIDENCE.md`,
   `connectiq/collector/README.md`, `docs/DEVICE_TESTING.md` §K.
-- **On-device acceptance A4 is still pending owner-side** — code legibility
-  on the Venu 3, claim polling through Garmin Connect Mobile and the
-  401 → re-pair path have not been run on hardware. The design sections below
-  are unchanged.
 
 ## 1. Status and scope
 
@@ -818,7 +825,7 @@ the on-device/manual checklist with recorded evidence.
   `POST seq=1 code=200`; 401 path shows `PAIRREVOKE` and a new code after
   source removal in the app; legacy `.SET`-provisioned watch still uploads
   (backward compatibility). Verify code legibility and expiry countdown on
-  Venu 3.
+  Venu 3. **Results: A4 passed 2026-12-31 — see §10.**
 
 ## 8. Phased implementation and specialist mapping
 
@@ -845,18 +852,94 @@ dual-stream demo path.
 
 | # | Question / risk | Impact | Proposed default / mitigation |
 |---|---|---|---|
-| 1 | **Garmin Connect Mobile proxy behavior and source IP.** All watch traffic is proxied through the phone/Garmin Connect Mobile; request pacing/limits, timeouts and the egress IP seen by the API are not measured for pairing polls (5 s poll for up to 10 min = up to ~120 HTTPS requests per pairing attempt). Per-IP rate-limit keys may be shared if Garmin relays requests. | Could throttle all watches behind one IP, delay claim, or drain battery during pairing. | Poll slowly (5 s; fall back to 10 s/backoff on errors), rely primarily on per-code limits/state, verify source IP and latency on the staging tunnel before fixing per-IP thresholds; keep poll only while pairing screen is open. |
-| 2 | **Code legibility on the Venu 3 screen.** Current UI uses `FONT_XTINY` in 7 lines (`CollectorView.mc:528-544`); `XXXX-XXXX` + countdown + hint must be readable at wrist distance. | UX/demo failure if code misread. | Test in Phase 4 on device; use a larger font / fewer lines for pairing screen; verify with owner. |
-| 3 | **Stale `.SET` properties override new defaults.** An existing watch has `deviceId=venu3-ciq-001` and a 12 h JWT persisted in `.SET`; new `resources.xml` defaults do not apply until `.SET` is deleted (`collector README:118-121`). | Old-provisioned watch would keep legacy path and never enter pairing, especially after JWT expiry (401 loop unless new code handles it). | Document deleting `.SET` as the migration step; new collector treats upload 401 as "clear ciq_* and pair" (legacy property token remains user-managed). Fresh installs/cleared `.SET` pair automatically. |
+| 1 | **Garmin Connect Mobile proxy behavior and source IP.** All watch traffic is proxied through the phone/Garmin Connect Mobile; request pacing/limits, timeouts and the egress IP seen by the API are not measured for pairing polls (5 s poll for up to 10 min = up to ~120 HTTPS requests per pairing attempt). Per-IP rate-limit keys may be shared if Garmin relays requests. | Could throttle all watches behind one IP, delay claim, or drain battery during pairing. | Poll slowly (5 s; fall back to 10 s/backoff on errors), rely primarily on per-code limits/state. **On-device 2026-12-31:** 5 s claim polling through Garmin Connect Mobile returned `202` ×3 then `200`, and uploads returned `200` (provider latency 1.2–2.5 s) with no throttling on one watch; egress IP and multi-watch pacing remain unmeasured — keep the single-API-process rate-limit assumption. |
+| 2 | **Code legibility on the Venu 3 screen.** Current UI uses `FONT_XTINY` in 7 lines (`CollectorView.mc:528-544`); `XXXX-XXXX` + countdown + hint must be readable at wrist distance. | UX/demo failure if code misread. | **RESOLVED on-device 2026-12-31:** the 8-character `XXXX-XXXX` code was readable at wrist distance (owner read and entered it); the screen showed `SLEEP COLLECTOR / PAIR WATCH / CODE XXXX-XXXX / expires M:SS / enter in app / waiting...` (§10). |
+| 3 | **Stale `.SET` properties override new defaults.** An existing watch has `deviceId=venu3-ciq-001` and a 12 h JWT persisted in `.SET`; new `resources.xml` defaults do not apply until `.SET` is deleted (`collector README:118-121`). | Old-provisioned watch would keep legacy path and never enter pairing, especially after JWT expiry (401 loop unless new code handles it). | Document deleting `.SET` as the migration step; new collector treats upload 401 as "clear ciq_* and pair" (legacy property token remains user-managed). **Implemented 2026-12-31:** boot guard requires token + deviceId + endpoint (else pairing) and standalone `ciq-provision.py --api-base` writes a pairing-only `.SET`; the staging watch was migrated by clearing `.SET` and pairing (`.env.development` `CIQ_PUBLIC_BASE_URL` set — see #5). |
 | 4 | **Unauthenticated pairing endpoints abuse / code hijack.** No auth is possible before pairing; `POST /ciq/pair/request` can be spammed; a guessed/observed code could be confirmed by another patient before the owner (attribution hijack). | Resource spam; mis-bound watch; data attributed to wrong account. | Short TTL (10 min), 40-bit code, single-use claim, rate limits + global pending cap, no secrets in logs; residual hijack risk accepted with watch-side code display only. Optional 10/12-symbol code if owner wants stronger parity with doctor codes. |
-| 5 | **Stable HTTPS production host.** Staging is an ephemeral quick tunnel (`docs/design/ciq-venu3-live-source.md:556-575`); Garmin Connect Mobile needs a stable HTTPS URL trusted by the phone. | Pairing/upload needs rebuild or property change when host changes. | Compile production `apiBase` default in `resources.xml` once the deployment host is fixed; server returns same-origin `endpoint`/`sessionEndpoint`; staging overrides via property (optional `ciq-provision.py --api-base`). Open: which production host/domain (owner/deploy decision). |
+| 5 | **Stable HTTPS production host.** Staging is an ephemeral quick tunnel (`docs/design/ciq-venu3-live-source.md:556-575`); Garmin Connect Mobile needs a stable HTTPS URL trusted by the phone. | Pairing/upload needs rebuild or property change when host changes. | Compile production `apiBase` default in `resources.xml` once the deployment host is fixed; server returns same-origin `endpoint`/`sessionEndpoint`; staging overrides via property (standalone `ciq-provision.py --api-base` pairing-only `.SET`). **Staging finding 2026-12-31:** behind cloudflared, uvicorn does not trust the forwarded proto, so the claim response returned `http://…` endpoints until `CIQ_PUBLIC_BASE_URL=https://files-discretion-scsi-staying.trycloudflare.com` was set in staging `.env.development` (then `https://<host>/ciq/reading` + `/ciq/session`). Open: which production host/domain (owner/deploy decision). |
 | 6 | **Confirm/claim window edge.** Confirm near the 10-min expiry could leave too little time for the watch poll. | Watch gets expired before claiming; user retries. | On confirm, server extends `expires_at` to at least `confirmed_at + 5 min`; watch auto-requests a new code on `410`; document retry. |
 | 7 | **Multi-watch Garmin attach ambiguity.** `PUT /garmin/key` has one patient-level key (`garmin_keys` PK patient_id) but a patient may have multiple watches after this model. | Garmin source could attach to the "wrong" watch card. | Attach to the patient's sole watch; if none create one; if multiple, attach to the oldest/only watch without `garmin_connect` (proposed; confirm with owner). Only staging patient2 currently has one watch. |
-| 8 | **Token lifetime / rotation.** Long-lived token has no expiry; watch loss relies on app removal; no rotation UI. | Stolen watch token valid until source removal. | Revoke via delete in app (cascades/401); list as future work; optional `revoked_at` kept for audit. Owner confirm no expiry policy needed for FYP. |
+| 8 | **Token lifetime / rotation.** Long-lived token has no expiry; watch loss relies on app removal; no rotation UI. | Stolen watch token valid until source removal. | Revoke via delete in app (cascades/401); list as future work; optional `revoked_at` kept for audit. **Verified on-device 2026-12-31:** `DELETE /devices/ciq-<uuid>` → next session POST `401` → watch clears `ciq_*` and re-pairs. Owner confirm no expiry policy needed for FYP. |
 | 9 | **CIQ distribution remains sideload.** Pairing does not add Garmin store distribution; owner still builds with the CIQ SDK and sideloads the PRG; production default host changes require rebuild/re-sideload. | Operational step for any host/collector change; no self-service patient install. | Accepted as existing CIQ constraint (`docs/design/ciq-venu3-live-source.md:139-140`); document build/sideload in README. |
 | 10 | **In-process rate limiting assumes one API process.** Buckets like `_last_accepted_at` (`api/ciq.py:83-87`) are per process; multi-worker deployment weakens per-IP/poll limits. | Brute-force/poll limits weaker under multi-worker. | Current stack runs one API process; document assumption and keep DB `status`/TTL as the durable guard; move buckets to DB/REDIS only if deployment scales. |
-| 11 | **Legacy JWT-on-watch deprecation.** Staging `.SET` still stores a 12 h patient JWT; new path removes it. | Transitional credential remains until staging is migrated. | Keep legacy accepted for staging/backward compat (requirement R3); mark staging-only and retire after the watch/app migration is proven; owner to confirm timeline. |
-| 12 | **Pairing code tests and app/watch coverage.** No JS test runner (`app/package.json:5-10`) or Monkey C pytest harness; DB tests skip without Postgres. | Regressions in UI/watch could pass automated sweep silently. | Manual/on-device checklists with screenshots/logs; acceptance runs must show `0 skipped` with local Postgres and explicit owner-signed device evidence. |
+| 11 | **Legacy JWT-on-watch deprecation.** Staging `.SET` still stores a 12 h patient JWT; new path removes it. | Transitional credential remains until staging is migrated. | Keep legacy accepted for staging/backward compat (requirement R3); mark staging-only and retire after the watch/app migration is proven; owner to confirm timeline. **2026-12-31:** the staging Venu 3 is now on the paired flow (device `ciq-…`, token in `Application.Storage`; legacy `.SET` path untouched for backward compatibility). |
+| 12 | **Pairing code tests and app/watch coverage.** No JS test runner (`app/package.json:5-10`) or Monkey C pytest harness; DB tests skip without Postgres. | Regressions in UI/watch could pass automated sweep silently. | Manual/on-device checklists with screenshots/logs; acceptance runs must show `0 skipped` with local Postgres and explicit owner-signed device evidence. **2026-12-31:** A4 on-device evidence recorded in §10 (redacted log lines, local-only copy); DB sweep 713 passed / 0 skipped; app-side screenshot checklist items remain manual (`docs/DEVICE_TESTING.md` §K). |
+
+## 10. On-device acceptance results (2026-12-31) — A4 passed
+
+Redacted evidence from the Venu 3 run against staging on 2026-12-31
+(~15:11–15:22 UTC). Raw device-log copy kept local-only (not committed —
+contains biometrics): `/tmp/opencode/sleepcollector-device-log-2319.txt`.
+Transport framing is unchanged: the watch never speaks MQTT, the
+watch→phone→HTTPS leg is **outside the MQTT QoS evaluation**, rows are
+`event = unlabeled` (no live apnea claim, no QoS guarantee on the watch leg),
+and the recorded-night dual-stream replay remains the demo backbone/fallback.
+
+**Pairing + upload (first try after the `25cd35f` fix).** Device-log sequence
+(rows redacted to window-level facts):
+
+```
+PAIRREQ exp=600
+PAIRCLM code=202   (×3, 5 s poll)
+PAIRCLM code=200
+PAIRED
+SESSSTART
+ACCOK t=1s n=25
+SESSPOST event=start code=200 ms=1228
+RROK t=3s n=1
+ROW t=60s seq=1 spo2=93.0s hr=66.3s hrv=40.1s mo=0.02s
+POST seq=1 code=200 ms=1801          (seq 2..7 likewise code=200)
+SESSEND sent=7
+SESSIONEND sent=7 pending=1
+```
+
+**Staging data (patient2 `…0004`).** Device
+`ciq-0bd32fed-6060-42a9-b2ae-6966133633d8` attached as a `connect_iq` source
+to the existing unified watch `5c2ec0d1-bde0-4d2b-827a-12dabd4feb14` alongside
+`garmin_connect:garmin-…0004` (one watch card, two sources). Session
+`7c671049-bffa-554d-9173-beb0eae6e85f`, 15:11:51→15:19:51 UTC, 7 readings
+(`Important` / QoS 1, SpO2 93, HR ~66–73, HRV 40–82), 3 Important alerts
+persisted; tier/QoS classified server-side by `publisher/tier_rules.py`.
+
+**Revoke → re-pair.** `DELETE /devices/ciq-0bd32fed…` →
+`{"removed":true,"garmin_key_cleared":false}`; the watch's next
+`POST /ciq/session` got `401` twice (revoked token rejected), it cleared its
+`ciq_*` storage and showed a new code (`POST /ciq/pair/request → 200`). After
+the app confirm: `POST /ciq/pair/claim → 202…200`, `POST /ciq/session → 200`,
+and reading `seq=1` at 15:21:18 UTC under the new device
+`ciq-b093cad7-654f-4b4a-b335-c3a1c0d8b7c9` (same watch, `connect_iq` source
+re-attached). Confirms the `DELETE` revocation path and automatic re-pair on
+`401`.
+
+**Bug found and fixed (`25cd35f`).** In Monkey C, `==` on Strings is reference
+equality, so the state machine's string comparisons
+(`_mode == MODE_PAIR_REQUEST`, `kind == "row"`, `status == "claimed"`, etc.)
+silently evaluated false — the watch sat on the pairing screen (`CODE --`),
+and the old collector's `SESSEND sent=0` after 187 uploads was the same
+latent bug (the `_sent` counter only incremented when `kind == "row"` was
+true). Fix: numeric mode enum (`MODE_COLLECTING=0`, `MODE_PAIR_REQUEST=1`,
+`MODE_PAIR_WAIT=2`) plus 9 `.equals(...)` conversions
+(`connectiq/collector/source/CollectorView.mc:27-29,354,391,451,471,476,483,497,583,850`).
+Pre-device verification: the state machine was exercised in the Connect IQ
+simulator (pair request → `202` polling) and the full pair/claim/session flow
+in the simulator against staging through the tunnel before the watch retry;
+the on-device run then passed first try.
+
+**Legibility.** The 8-character `XXXX-XXXX` pairing code was readable on the
+Venu 3 screen (owner read and entered it); the screen showed
+`SLEEP COLLECTOR / PAIR WATCH / CODE XXXX-XXXX / expires M:SS / enter in app /
+waiting...` — resolves §9 #2.
+
+**Staging config learning.** Behind cloudflared, uvicorn does not trust the
+forwarded proto, so the claim response returned `http://…` endpoints until
+`CIQ_PUBLIC_BASE_URL=https://files-discretion-scsi-staying.trycloudflare.com`
+was set in staging `.env.development`; the claim then returns
+`https://<host>/ciq/reading` + `/ciq/session`.
+
+**Diagnostics removed.** Pre-fix log lines `PAIRQ`/`PAIRK`/`BOOT`/`SHOW`/
+`DRAW`/`TICK` were temporary diagnostics and were removed in `25cd35f`; the
+documented log set is unchanged (`PAIRREQ exp=`, `PAIRCLM code=`, `PAIRED`,
+`PAIREXP`, `PAIRREVOKE`, `PAIRERR ...`).
 
 ## Handoff
 
