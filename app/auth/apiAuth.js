@@ -420,6 +420,14 @@ export async function fetchLatestReadings() {
   return authedFetch('/readings/latest', { fallback: 'Could not load latest readings' });
 }
 
+/** GET /readings/day (patient) — persisted readings and aggregates for [fromIso, toIso). */
+export async function fetchDaySummary(fromIso, toIso) {
+  return authedFetch(
+    `/readings/day?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`,
+    { fallback: 'Could not load day summary' }
+  );
+}
+
 /** POST /devices/bind (patient) — same-patient rebind is a display_name refresh;
  *  omitting displayName keeps the stored one. 409 surfaces verbatim. */
 export async function bindDevice(deviceId, displayName) {

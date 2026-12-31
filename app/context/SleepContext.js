@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { AppState } from 'react-native';
 import { connectMQTT, disconnectMQTT, publish, setTopics as setMqttTopics } from '../services/mqttService';
-import { fetchPatients, fetchLatestReadings } from '../auth/apiAuth';
+import { fetchPatients, fetchLatestReadings, fetchDaySummary } from '../auth/apiAuth';
+import { INITIAL_DAY_SUMMARY, applyLiveReading, localDayWindow, mergeDaySnapshot } from './daySummary';
 
 const SleepContext = createContext(null);
 
@@ -16,6 +18,7 @@ const SAMPLE_TTL_MS     = 15000;  // forget completed samples older than this �
 const MAX_SAMPLES       = 21;     // hard cap per QoS window
 const QoS_CYCLE         = [2, 1, 0];
 const TIER_KEYS         = ['critical', 'important', 'normal', 'background'];
+const DAY_REFRESH_MS    = 10000;  // server truth refresh cadence for the day summary
 
 const ADMIN_SUBSCRIPTION_TOPICS = [
   'patient/+/sleep/#',
@@ -244,6 +247,9 @@ export function SleepProvider({
   // Optional AI recommendation (post-night guidance band, non QoS tier)
   const [aiRecommendations, setAiRecommendations] = useState({});
 
+  // Day-scoped summary backed by GET /readings/day, with live increments between fetches.
+  const [daySummary, setDaySummary] = useState(INITIAL_DAY_SUMMARY);
+
   // Measurement state as refs, so per-message churn never re-renders.
   const pendingRef  = useRef({});                       // pingId → { t0, qos, at }
   const samplesRef  = useRef({ 0: [], 1: [], 2: [] });  // qos → [{ t, value }]
@@ -256,6 +262,9 @@ export function SleepProvider({
   roleRef.current = activeRole;
   const doctorRosterInFlightRef = useRef(false);
   const latestReadingInFlightRef = useRef(false);
+  const dayInFlightRef = useRef(false);
+  const dayIssuedAtRef = useRef(0);
+  const dayDateKeyRef = useRef(null);
 
   // sessionKey → accumulator. seq is per-session, so accumulators must never
   // share state across concurrent publishers.
@@ -309,6 +318,30 @@ export function SleepProvider({
       // Best-effort restore: 401/offline keeps the live-only behaviour intact.
     } finally {
       latestReadingInFlightRef.current = false;
+    }
+  }, []);
+
+  const refreshDaySummary = useCallback(async () => {
+    const accountNow = patientIdRef.current;
+    if (roleRef.current !== 'patient' || !accountNow) return;
+    if (dayInFlightRef.current) return;
+    dayInFlightRef.current = true;
+    const now = Date.now();
+    const { dateKey, fromIso, toIso } = localDayWindow(now);
+    // Set before awaiting: handleMessage reads these refs synchronously.
+    dayDateKeyRef.current = dateKey;
+    dayIssuedAtRef.current = now;
+    try {
+      const body = await fetchDaySummary(fromIso, toIso);
+      // Account/role may have changed while the request was in flight.
+      if (roleRef.current !== 'patient' || patientIdRef.current !== accountNow) return;
+      // A rollover during the fetch superseded this day's window.
+      if (dayDateKeyRef.current !== dateKey) return;
+      setDaySummary(prev => mergeDaySnapshot(prev, body, dateKey, now));
+    } catch {
+      // Keep the last known summary; the interval retries and live increments continue.
+    } finally {
+      dayInFlightRef.current = false;
     }
   }, []);
 
@@ -545,6 +578,18 @@ export function SleepProvider({
         next[entry.sessionKey] = entry;
         return next;
       });
+
+      if (ownPatientId && !isStatsOnly) {
+        const key = localDayWindow(now).dateKey;
+        if (dayDateKeyRef.current && key !== dayDateKeyRef.current) {
+          // Rollover detected via ref: state updaters run later and cannot gate this message.
+          dayDateKeyRef.current = key;
+          setDaySummary(INITIAL_DAY_SUMMARY);
+          refreshDaySummary();
+        } else if (now >= dayIssuedAtRef.current) {
+          setDaySummary(prev => applyLiveReading(prev, data, now));
+        }
+      }
     }
 
     // Per-patient snapshot for the doctor roster: stats-only background messages
@@ -665,6 +710,24 @@ export function SleepProvider({
     refreshLatestReading();
   }, [activeRole, patientId, refreshLatestReading]);
 
+  useEffect(() => {
+    if (activeRole !== 'patient' || !patientId) return undefined;
+    dayDateKeyRef.current = null;
+    dayIssuedAtRef.current = 0;
+    setDaySummary(INITIAL_DAY_SUMMARY);
+    refreshDaySummary();
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') refreshDaySummary();
+    });
+    const interval = setInterval(() => {
+      if (AppState.currentState === 'active') refreshDaySummary();
+    }, DAY_REFRESH_MS);
+    return () => {
+      if (sub && sub.remove) sub.remove();
+      clearInterval(interval);
+    };
+  }, [activeRole, patientId, refreshDaySummary]);
+
   const account = patientId || null;
 
   const networkStats = useMemo(() => {
@@ -755,6 +818,8 @@ export function SleepProvider({
       deviceSnapshots,
       syncDoctorPatientIds: applyDoctorPatientIds,
       refreshLatestReading,
+      daySummary: activeRole === 'patient' ? daySummary : INITIAL_DAY_SUMMARY,
+      refreshDaySummary,
       // Raw per-patient map — doctor screens pick their patient's entry here
       // (aiRecommendation below is only for the patient-app provider).
       aiRecommendations,
