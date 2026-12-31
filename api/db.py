@@ -16,10 +16,12 @@ The DATABASE_URL comes from .env.development (same as the ingest worker).
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
+import uuid
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import psycopg2
 
@@ -127,6 +129,33 @@ def ensure_setup(hash_password) -> None:
         )
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS watches (
+                watch_id     UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                patient_id   UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                display_name VARCHAR(100),
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_watches_patient ON watches (patient_id)"
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watch_sources (
+                watch_id   UUID NOT NULL REFERENCES watches(watch_id) ON DELETE CASCADE,
+                kind       VARCHAR(20) NOT NULL
+                           CHECK (kind IN ('garmin_connect', 'connect_iq')),
+                device_id  VARCHAR(100) NOT NULL UNIQUE
+                           REFERENCES devices(device_id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (watch_id, kind)
+            )
+            """
+        )
+        _backfill_watches(cur)
+        cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS garmin_keys (
                 patient_id        UUID PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
                 api_key_enc       BYTEA NOT NULL,
@@ -138,6 +167,40 @@ def ensure_setup(hash_password) -> None:
                 last_fetch_at     TIMESTAMPTZ,
                 last_fetch_night  DATE,
                 last_fetch_status VARCHAR(120)
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ciq_pairing_requests (
+                request_id   UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                code_hash    CHAR(64) NOT NULL UNIQUE,
+                device_id    VARCHAR(100) NOT NULL UNIQUE,
+                status       VARCHAR(16) NOT NULL DEFAULT 'pending'
+                             CHECK (status IN ('pending', 'confirmed', 'consumed')),
+                patient_id   UUID REFERENCES users(user_id) ON DELETE CASCADE,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at   TIMESTAMPTZ NOT NULL,
+                confirmed_at TIMESTAMPTZ,
+                consumed_at  TIMESTAMPTZ
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ciq_pairing_expires
+                ON ciq_pairing_requests (expires_at)
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ciq_device_tokens (
+                token_hash   CHAR(64) PRIMARY KEY,
+                device_id    VARCHAR(100) NOT NULL UNIQUE
+                             REFERENCES devices(device_id) ON DELETE CASCADE,
+                created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_used_at TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
             )
             """
         )
@@ -496,6 +559,232 @@ def get_device(device_id: str) -> dict | None:
     return dict(zip(_DEVICE_COLS, row)) if row else None
 
 
+_WATCH_KINDS = ("garmin_connect", "connect_iq")
+
+
+def _attach_watch_source(cur, patient_id: str, kind: str, device_id: str) -> str:
+    """Idempotently bind a device row to a source on one of the patient's watches.
+
+    Picks the oldest watch lacking this source kind, else creates a watch.
+    Callers must have verified the device belongs to the patient.
+    """
+    # Serialize attaches per patient so concurrent saves share one watch.
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"sleepmonitor:watch_attach:{patient_id}",),
+    )
+    cur.execute(
+        "SELECT watch_id::text FROM watch_sources WHERE device_id = %s",
+        (device_id,),
+    )
+    existing = cur.fetchone()
+    if existing is not None:
+        return existing[0]
+    cur.execute(
+        """
+        SELECT w.watch_id::text
+        FROM watches w
+        WHERE w.patient_id = %s::uuid
+          AND NOT EXISTS (
+              SELECT 1 FROM watch_sources ws
+              WHERE ws.watch_id = w.watch_id AND ws.kind = %s
+          )
+        ORDER BY w.created_at, w.watch_id
+        LIMIT 1
+        """,
+        (patient_id, kind),
+    )
+    row = cur.fetchone()
+    if row is None:
+        cur.execute(
+            """
+            INSERT INTO watches (patient_id)
+            VALUES (%s::uuid)
+            RETURNING watch_id::text
+            """,
+            (patient_id,),
+        )
+        watch_id = cur.fetchone()[0]
+    else:
+        watch_id = row[0]
+    cur.execute(
+        """
+        INSERT INTO watch_sources (watch_id, kind, device_id)
+        VALUES (%s::uuid, %s, %s)
+        ON CONFLICT DO NOTHING
+        """,
+        (watch_id, kind, device_id),
+    )
+    if cur.rowcount == 0:
+        cur.execute(
+            "SELECT watch_id::text FROM watch_sources WHERE device_id = %s",
+            (device_id,),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
+            return existing[0]
+    return watch_id
+
+
+def _backfill_watches(cur) -> None:
+    """Attach legacy garmin-* and venu3-ciq-001 rows to watches on startup.
+
+    Rows already referenced by watch_sources are skipped, so repeated API
+    starts are a no-op; other legacy rows stay unmapped ("Other devices").
+    """
+    cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('sleepmonitor:watch_backfill'))"
+    )
+    cur.execute(
+        """
+        SELECT d.device_id, d.patient_id::text
+        FROM devices d
+        WHERE d.device_id LIKE %s
+          AND NOT EXISTS (
+              SELECT 1 FROM watch_sources ws WHERE ws.device_id = d.device_id
+          )
+        ORDER BY d.created_at, d.device_id
+        """,
+        ("garmin-%",),
+    )
+    garmin_rows = cur.fetchall()
+    cur.execute(
+        """
+        SELECT d.device_id, d.patient_id::text
+        FROM devices d
+        WHERE d.device_id = 'venu3-ciq-001'
+          AND NOT EXISTS (
+              SELECT 1 FROM watch_sources ws WHERE ws.device_id = d.device_id
+          )
+        """
+    )
+    ciq_rows = cur.fetchall()
+    # Garmin rows first so venu3-ciq-001 joins that patient's new watch.
+    for kind, rows in (("garmin_connect", garmin_rows), ("connect_iq", ciq_rows)):
+        for device_id, patient_id in rows:
+            _attach_watch_source(cur, patient_id, kind, device_id)
+
+
+def create_watch(patient_id: str, display_name: str | None = None) -> dict:
+    """Create an empty watch owned by the patient."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO watches (patient_id, display_name)
+            VALUES (%s::uuid, %s)
+            RETURNING watch_id::text, display_name, created_at
+            """,
+            (patient_id, display_name),
+        )
+        watch_id, name, created_at = cur.fetchone()
+    return {
+        "watch_id": watch_id,
+        "display_name": name,
+        "created_at": created_at,
+        "sources": [],
+    }
+
+
+def ensure_watch_source(patient_id: str, kind: str, device_id: str) -> str | None:
+    """Attach device_id as `kind` to the patient's watch; None if not theirs."""
+    if kind not in _WATCH_KINDS:
+        raise ValueError(f"unsupported watch source kind: {kind}")
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1 FROM devices
+            WHERE device_id = %s AND patient_id = %s::uuid
+            """,
+            (device_id, patient_id),
+        )
+        if cur.fetchone() is None:
+            return None
+        return _attach_watch_source(cur, patient_id, kind, device_id)
+
+
+def _watch_rows(
+    cur, patient_id: str | None = None, watch_id: str | None = None
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list[str] = []
+    if patient_id is not None:
+        clauses.append("w.patient_id = %s::uuid")
+        params.append(patient_id)
+    if watch_id is not None:
+        clauses.append("w.watch_id = %s::uuid")
+        params.append(watch_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cur.execute(
+        f"""
+        SELECT w.watch_id::text, w.display_name, w.created_at,
+               ws.kind, ws.device_id, d.display_name, ws.created_at
+        FROM watches w
+        LEFT JOIN watch_sources ws ON ws.watch_id = w.watch_id
+        LEFT JOIN devices d ON d.device_id = ws.device_id
+        {where}
+        ORDER BY w.created_at, w.watch_id, ws.kind
+        """,
+        tuple(params),
+    )
+    watches: list[dict] = []
+    by_id: dict[str, dict] = {}
+    for (
+        row_watch_id, watch_name, watch_created,
+        kind, device_id, device_name, source_created,
+    ) in cur.fetchall():
+        watch = by_id.get(row_watch_id)
+        if watch is None:
+            watch = {
+                "watch_id": row_watch_id,
+                "display_name": watch_name,
+                "created_at": watch_created,
+                "sources": [],
+            }
+            by_id[row_watch_id] = watch
+            watches.append(watch)
+        if kind is not None:
+            watch["sources"].append({
+                "kind": kind,
+                "device_id": device_id,
+                "display_name": device_name,
+                "created_at": source_created,
+            })
+    return watches
+
+
+def list_watches(patient_id: str) -> list[dict]:
+    """The patient's watches with their sources, oldest watch first."""
+    with connection() as conn, conn.cursor() as cur:
+        return _watch_rows(cur, patient_id=patient_id)
+
+
+def get_watch(watch_id: str) -> dict | None:
+    """One watch with its source rows in the list_watches shape."""
+    with connection() as conn, conn.cursor() as cur:
+        rows = _watch_rows(cur, watch_id=watch_id)
+    return rows[0] if rows else None
+
+
+def _prune_empty_watches(cur, patient_id: str) -> int:
+    cur.execute(
+        """
+        DELETE FROM watches w
+        WHERE w.patient_id = %s::uuid
+          AND NOT EXISTS (
+              SELECT 1 FROM watch_sources ws WHERE ws.watch_id = w.watch_id
+          )
+        """,
+        (patient_id,),
+    )
+    return cur.rowcount
+
+
+def prune_empty_watches(patient_id: str) -> int:
+    """Delete the patient's watches that no longer have any source rows."""
+    with connection() as conn, conn.cursor() as cur:
+        return _prune_empty_watches(cur, patient_id)
+
+
 def list_devices(patient_id: str) -> list[dict]:
     """The calling patient's bound devices, oldest first."""
     with connection() as conn, conn.cursor() as cur:
@@ -531,12 +820,289 @@ def delete_device(
         )
         if cur.fetchone() is None:
             return False
+        # Explicit token revocation; the devices FK cascade also removes them.
+        _delete_ciq_device_tokens(cur, device_id)
+        # watch_sources cascade from the device row; drop any watch left sourceless.
+        _prune_empty_watches(cur, patient_id)
         if clear_garmin_key:
             cur.execute(
                 "DELETE FROM garmin_keys WHERE patient_id = %s",
                 (patient_id,),
             )
     return True
+
+
+CIQ_PAIRING_TTL_SECONDS = 600
+CIQ_PAIRING_CONFIRM_EXTEND_SECONDS = 300
+CIQ_PAIRING_PENDING_CAP = 200
+
+
+def sha256_hex(value: str) -> str:
+    """SHA-256 hex digest; pairing codes and device tokens are stored hashed only."""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def generate_watch_pairing_code() -> str:
+    """8-symbol watch pairing code (40 bits) from the doctor-code alphabet."""
+    return "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(8))
+
+
+def create_ciq_pairing_request(now: datetime) -> dict | None:
+    """Mint a pending watch pairing request; None when the pending cap is full.
+
+    Returns the plaintext code once for the response; only its SHA-256 hash
+    and the reserved device_id are stored. Expired pending rows are pruned.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('sleepmonitor:ciq_pairing'))"
+        )
+        cur.execute(
+            """
+            DELETE FROM ciq_pairing_requests
+            WHERE status = 'pending' AND expires_at <= %s
+            """,
+            (now,),
+        )
+        cur.execute(
+            """
+            SELECT count(*) FROM ciq_pairing_requests
+            WHERE status = 'pending' AND expires_at > %s
+            """,
+            (now,),
+        )
+        if cur.fetchone()[0] >= CIQ_PAIRING_PENDING_CAP:
+            return None
+        expires_at = now + timedelta(seconds=CIQ_PAIRING_TTL_SECONDS)
+        for _ in range(5):
+            code = generate_watch_pairing_code()
+            device_id = f"ciq-{uuid.uuid4()}"
+            cur.execute(
+                """
+                INSERT INTO ciq_pairing_requests
+                    (code_hash, device_id, status, expires_at)
+                VALUES (%s, %s, 'pending', %s)
+                ON CONFLICT DO NOTHING
+                RETURNING request_id::text, device_id, expires_at
+                """,
+                (sha256_hex(code), device_id, expires_at),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return {
+                    "code": f"{code[:4]}-{code[4:]}",
+                    "device_id": row[1],
+                    "request_id": row[0],
+                    "expires_at": row[2],
+                }
+        raise RuntimeError("could not mint a unique pairing request")
+
+
+_PAIRING_REQUEST_COLS = (
+    "request_id", "code_hash", "device_id", "status", "patient_id",
+    "created_at", "expires_at", "confirmed_at", "consumed_at",
+)
+
+
+def get_ciq_pairing_request(code_hash: str) -> dict | None:
+    """Pairing request by code hash; None when unknown."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT request_id::text, code_hash, device_id, status,
+                   patient_id::text, created_at, expires_at,
+                   confirmed_at, consumed_at
+            FROM ciq_pairing_requests
+            WHERE code_hash = %s
+            """,
+            (code_hash,),
+        )
+        row = cur.fetchone()
+    return dict(zip(_PAIRING_REQUEST_COLS, row)) if row else None
+
+
+def confirm_ciq_pairing(
+    code_hash: str, patient_id: str, display_name: str | None, now: datetime
+) -> dict:
+    """Atomically bind a pending code to the patient and their watch.
+
+    Returns {"status": "not_found"|"expired"|"conflict"} or
+    {"status": "confirmed", "device_id": ..., "watch": <watch object>}.
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT request_id::text, device_id, status, patient_id::text,
+                   expires_at
+            FROM ciq_pairing_requests
+            WHERE code_hash = %s
+            FOR UPDATE
+            """,
+            (code_hash,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return {"status": "not_found"}
+        request_id, device_id, status, owner_id, expires_at = row
+        if status == "consumed":
+            return {"status": "conflict"}
+        if expires_at <= now:
+            return {"status": "expired"}
+        if status == "confirmed":
+            if owner_id != patient_id:
+                return {"status": "conflict"}
+            cur.execute(
+                """
+                SELECT ws.watch_id::text
+                FROM watch_sources ws
+                JOIN devices d ON d.device_id = ws.device_id
+                WHERE ws.device_id = %s AND d.patient_id = %s::uuid
+                """,
+                (device_id, patient_id),
+            )
+            watch_row = cur.fetchone()
+            if watch_row is None:
+                return {"status": "conflict"}
+            watch = _watch_rows(cur, watch_id=watch_row[0])
+            return {
+                "status": "confirmed",
+                "device_id": device_id,
+                "watch": watch[0],
+            }
+        cur.execute(
+            """
+            INSERT INTO devices (device_id, patient_id, display_name)
+            VALUES (%s, %s::uuid, %s)
+            ON CONFLICT (device_id) DO NOTHING
+            """,
+            (device_id, patient_id, "Connect IQ"),
+        )
+        cur.execute(
+            "SELECT patient_id::text FROM devices WHERE device_id = %s",
+            (device_id,),
+        )
+        if cur.fetchone()[0] != patient_id:
+            return {"status": "conflict"}
+        watch_id = _attach_watch_source(cur, patient_id, "connect_iq", device_id)
+        if display_name:
+            cur.execute(
+                """
+                UPDATE watches SET display_name = %s
+                WHERE watch_id = %s::uuid AND display_name IS NULL
+                """,
+                (display_name, watch_id),
+            )
+        extended = max(
+            expires_at,
+            now + timedelta(seconds=CIQ_PAIRING_CONFIRM_EXTEND_SECONDS),
+        )
+        cur.execute(
+            """
+            UPDATE ciq_pairing_requests
+            SET status = 'confirmed', patient_id = %s::uuid,
+                confirmed_at = %s, expires_at = %s
+            WHERE request_id = %s::uuid
+            """,
+            (patient_id, now, extended, request_id),
+        )
+        watch = _watch_rows(cur, watch_id=watch_id)
+        return {"status": "confirmed", "device_id": device_id, "watch": watch[0]}
+
+
+def consume_ciq_pairing_request(
+    code_hash: str, token_hash: str, now: datetime
+) -> dict:
+    """Single-use claim: mark confirmed rows consumed and store the token hash.
+
+    Returns {"status": "not_found"|"expired"|"consumed"|"pending"|"claimed",
+    "device_id": ...} (device_id present only when claimed).
+    """
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT request_id::text, device_id, status, expires_at
+            FROM ciq_pairing_requests
+            WHERE code_hash = %s
+            FOR UPDATE
+            """,
+            (code_hash,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return {"status": "not_found"}
+        request_id, device_id, status, expires_at = row
+        if status == "consumed":
+            return {"status": "consumed"}
+        if expires_at <= now:
+            return {"status": "expired"}
+        if status == "pending":
+            return {"status": "pending"}
+        cur.execute(
+            """
+            UPDATE ciq_pairing_requests
+            SET status = 'consumed', consumed_at = %s
+            WHERE request_id = %s::uuid
+            """,
+            (now, request_id),
+        )
+        _upsert_ciq_device_token(cur, token_hash, device_id)
+        return {"status": "claimed", "device_id": device_id}
+
+
+def _upsert_ciq_device_token(cur, token_hash: str, device_id: str) -> None:
+    cur.execute(
+        """
+        INSERT INTO ciq_device_tokens (token_hash, device_id)
+        VALUES (%s, %s)
+        ON CONFLICT (device_id) DO UPDATE
+        SET token_hash = EXCLUDED.token_hash,
+            created_at = NOW(),
+            last_used_at = NULL,
+            revoked_at = NULL
+        """,
+        (token_hash, device_id),
+    )
+
+
+def insert_ciq_device_token(token_hash: str, device_id: str) -> None:
+    """Store a hashed device token for a registered device (upsert)."""
+    with connection() as conn, conn.cursor() as cur:
+        _upsert_ciq_device_token(cur, token_hash, device_id)
+
+
+def lookup_ciq_device_token(token_hash: str) -> dict | None:
+    """Live token's device_id + patient_id; None when unknown/revoked/deleted."""
+    with connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE ciq_device_tokens t
+            SET last_used_at = NOW()
+            FROM devices d
+            WHERE t.token_hash = %s
+              AND d.device_id = t.device_id
+              AND t.revoked_at IS NULL
+            RETURNING t.device_id, d.patient_id::text
+            """,
+            (token_hash,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return {"device_id": row[0], "patient_id": row[1]}
+
+
+def _delete_ciq_device_tokens(cur, device_id: str) -> int:
+    cur.execute(
+        "DELETE FROM ciq_device_tokens WHERE device_id = %s",
+        (device_id,),
+    )
+    return cur.rowcount
+
+
+def revoke_ciq_device_tokens(device_id: str) -> int:
+    """Delete any device tokens for device_id; idempotent."""
+    with connection() as conn, conn.cursor() as cur:
+        return _delete_ciq_device_tokens(cur, device_id)
 
 
 def upsert_garmin_key(
@@ -684,6 +1250,7 @@ def list_doctor_patients(doctor_id: str) -> list[dict]:
                 u.user_id::text, u.email, u.name,
                 u.age, u.weight_kg, u.height_cm, u.medical_history,
                 COALESCE(dev.devices, '[]'::json),
+                COALESCE(wch.watches, '[]'::json),
                 lr.ts, lr.spo2, lr.heart_rate,
                 ls.session_id::text, ls.started_at, ls.ended_at,
                 COALESCE(ls.total_readings, 0), COALESCE(ls.missing_readings, 0)
@@ -699,6 +1266,30 @@ def list_doctor_patients(doctor_id: str) -> list[dict]:
                 FROM devices d
                 WHERE d.patient_id = u.user_id
             ) dev ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT json_agg(
+                           json_build_object(
+                               'watch_id', w.watch_id::text,
+                               'display_name', w.display_name,
+                               'created_at', w.created_at,
+                               'sources', (
+                                   SELECT COALESCE(json_agg(
+                                              json_build_object(
+                                                  'kind', ws.kind,
+                                                  'device_id', ws.device_id,
+                                                  'display_name', d.display_name,
+                                                  'created_at', ws.created_at
+                                              ) ORDER BY ws.kind
+                                          ), '[]'::json)
+                                   FROM watch_sources ws
+                                   JOIN devices d ON d.device_id = ws.device_id
+                                   WHERE ws.watch_id = w.watch_id
+                               )
+                           ) ORDER BY w.created_at, w.watch_id
+                       ) AS watches
+                FROM watches w
+                WHERE w.patient_id = u.user_id
+            ) wch ON TRUE
             LEFT JOIN LATERAL (
                 SELECT r.ts, r.spo2, r.heart_rate
                 FROM readings r
@@ -723,7 +1314,7 @@ def list_doctor_patients(doctor_id: str) -> list[dict]:
         rows = cur.fetchall()
     patients = []
     for (uid, email, name, age, weight, height, history,
-         devices, r_ts, spo2, hr,
+         devices, watches, r_ts, spo2, hr,
          s_id, started_at, ended_at, total, missing) in rows:
         patients.append({
             "id": uid,
@@ -736,6 +1327,7 @@ def list_doctor_patients(doctor_id: str) -> list[dict]:
             "height": None if height is None else float(height),
             "medicalHistory": _history_records(history),
             "devices": devices,
+            "watches": watches,
             "last_reading": None if r_ts is None else {
                 "ts": r_ts,
                 "spo2": spo2,

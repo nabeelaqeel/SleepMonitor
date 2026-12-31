@@ -8,8 +8,8 @@ that bcrypt-verifies passwords and issues short-lived JWTs.
 > section has the terminal-by-terminal version (the API is Terminal 3).
 > Database schema details live in [`DATABASE.md`](DATABASE.md#users--login).
 
-**Last updated:** 2026-12-24
-**Branch:** `feature/patient-latest-load` (persisted latest-session load: `GET /readings/latest` + app seed on patient mount / Home focus; base `feature/watch-connect-ux`)
+**Last updated:** 2026-12-31
+**Branch:** `staging` (in-app Connect IQ pairing onboarding + unified watch/source device model; base `feature/patient-latest-load` — persisted latest-session load `GET /readings/latest` + app seed)
 
 ---
 
@@ -22,7 +22,7 @@ Expo app (app/auth/apiAuth.js)
 FastAPI  (api/main.py, host venv, :8000)
       │  bcrypt.checkpw(password, users.password_hash)
       ▼
-PostgreSQL :5432  (sleep_monitor.users, doctor_patients, garmin_keys)
+PostgreSQL :5432  (sleep_monitor.users, doctor_patients, devices, watches, watch_sources, garmin_keys, ciq_pairing_requests, ciq_device_tokens)
 ```
 
 The password is sent once per login as a JSON body; it is **never persisted**
@@ -38,10 +38,11 @@ hashed on first startup; everything else acts on it only through bcrypt.
 | File | Responsibility |
 |---|---|
 | `api/main.py` | FastAPI app — endpoints, CORS, lifespan setup, Garmin key encryption boundary |
-| `api/db.py` | `users`, devices, roster, `garmin_keys` access layer; idempotent migrations + demo-user seeding |
+| `api/db.py` | `users`, devices, unified watches/sources, roster, `garmin_keys`, CIQ pairing/token access layer; idempotent migrations + demo-user seeding |
+| `api/ciq.py` | Connect IQ bridge + watch pairing endpoints (`/ciq/pair/*`, `/ciq/reading`, `/ciq/session`), device-token auth |
 | `api/security.py` | bcrypt hash/verify, JWT create/decode |
 | `api/mqtt_auth.py` | Per-account MQTT credential derivation + broker ACL generation (stdlib only; imported by the sync script and Python services) |
-| `api/config.py` | Loads `.env.development` first; exposes `DATABASE_URL`, `JWT_SECRET` (enforced: ≥ 32 chars, no placeholders), `MQTT_AUTH_SECRET`, `GARMIN_KEY_ENC_KEY`, `SEED_DEMO_USERS`, `GOOGLE_CLIENT_ID` |
+| `api/config.py` | Loads `.env.development` first; exposes `DATABASE_URL`, `JWT_SECRET` (enforced: ≥ 32 chars, no placeholders), `MQTT_AUTH_SECRET`, `GARMIN_KEY_ENC_KEY`, `CIQ_PUBLIC_BASE_URL`, `SEED_DEMO_USERS`, `GOOGLE_CLIENT_ID` |
 
 ---
 
@@ -54,8 +55,10 @@ hashed on first startup; everything else acts on it only through bcrypt.
 # 2. JWT secret — inspects ONLY the JWT_SECRET assignment value: replaces it
 #    in place when empty or a known placeholder, appends when missing, and
 #    leaves every other value (and line) untouched. Safe to re-run.
-#    (MQTT_AUTH_SECRET + GARMIN_KEY_ENC_KEY are optional for local dev; on the
-#     container stack ./deploy/bootstrap.sh generates both and syncs the broker.)
+#    (MQTT_AUTH_SECRET + GARMIN_KEY_ENC_KEY are optional for local dev;
+#     CIQ_PUBLIC_BASE_URL is optional too — empty uses the request origin.
+#     On the container stack ./deploy/bootstrap.sh generates both secrets and
+#     syncs the broker.)
 JWT_CURRENT=$(grep '^JWT_SECRET=' .env.development | cut -d= -f2- | head -n1)
 if [ -z "$JWT_CURRENT" ] || \
    [ "$JWT_CURRENT" = "change_me_random_hex_at_least_32_characters_long" ] || \
@@ -80,9 +83,10 @@ docker compose --env-file .env.development up -d
 
 On startup the lifespan hook calls `ensure_setup()`: it adds the
 `password_hash` column when missing (`ADD COLUMN IF NOT EXISTS`), creates
-`devices` and `garmin_keys` when missing (`api/db.py:90-143`), and seeds
-bcrypt hashes for the demo users — **only when the stored hash is still
-empty**. Demo seeding is controlled by `SEED_DEMO_USERS` in
+`devices`, `watches`, `watch_sources`, `garmin_keys`, `ciq_pairing_requests`
+and `ciq_device_tokens` when missing and runs the idempotent legacy-watch
+backfill (`api/db.py:92-206,629-665`), and seeds bcrypt hashes for the demo
+users — **only when the stored hash is still empty**. Demo seeding is controlled by `SEED_DEMO_USERS` in
 `.env.development` (default `true`; set `false` beyond the demo deployment
 and provision accounts separately). Three consequences:
 
@@ -103,13 +107,18 @@ and provision accounts separately). Three consequences:
 | GET | `/auth/mqtt-credentials` (any role) | Caller's derived MQTT credential `{mqtt: {username, password} \| null}` or 401 |
 | GET | `/auth/verify` (Authorization: Bearer) | Decode/validate a JWT (claims echo or 401) |
 | DELETE | `/auth/my-doctor` (patient) | Remove every doctor link for the caller (idempotent) — `{unlinked: true}` or 401/403 |
-| GET | `/devices` (patient) | Caller's bound devices, oldest first — `{devices: [{device_id, patient_id, display_name, created_at}]}` or 401/403 |
-| POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller — `{device}` or 401/403/409/422 |
-| DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key |
+| GET | `/devices` (patient) | Caller's bound devices, oldest first, plus additive unified watch groups — `{devices: [{device_id, patient_id, display_name, created_at}], watches: [{watch_id, display_name, created_at, sources: [{kind, device_id, display_name, created_at}]}]}` or 401/403 |
+| POST | `/devices/bind` (patient) | Bind (or rename) a device to the caller (flat row, no watch source) — `{device}` or 401/403/409/422 |
+| DELETE | `/devices/{device_id}` (patient) | Remove one of the caller's own devices — `{removed: true, garmin_key_cleared}` or 401/403/404; deleting `garmin-<patient_uuid>` also clears the caller's Garmin key; also revokes CIQ device tokens and prunes an emptied watch |
 | GET | `/readings/latest` (patient) | Caller's newest reading-bearing session snapshot from Postgres — `{session: {...} \| null}` or 401/403 |
-| PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest and auto-bind their `garmin-<patient_uuid>` device row — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
+| PUT | `/garmin/key` (patient) | Save the caller's Garmin Personal API key encrypted at rest, auto-bind their `garmin-<patient_uuid>` device row and attach the `garmin_connect` watch source — `{configured, key_last4, expires_on, updated_at}` or 401/403/422/503 |
 | GET | `/garmin/status` (patient) | Garmin key/fetch status without the key — `{configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}` (`last_fetch_status` is `queued` right after a key save) or 401/403/503 |
 | DELETE | `/garmin/key` (patient) | Remove the stored Garmin key (idempotent) — `{configured: false}` or 401/403/503 |
+| POST | `/ciq/pair/request` (none — watch) | Mint a short watch pairing code — `{code: "XXXX-XXXX", expiresInSeconds: 600}` or 422/429 |
+| POST | `/ciq/pair/claim` (pairing code in body) | Watch polls its code; once confirmed returns `{status: "claimed", deviceId, token, endpoint, sessionEndpoint}` (single-use) or 202 pending / 404/410/429 |
+| POST | `/ciq/pair/confirm` (patient Bearer JWT) | Confirm the code shown on a watch — creates/attaches the watch + `devices` row + `connect_iq` source atomically, `{watch, deviceId}` or 401/403/404/409/410/422/429 |
+| POST | `/ciq/reading` (device token or patient JWT) | Watch row → classify + MQTT publish — `{ok, tier, qos}` or 401/403/422/429/503 |
+| POST | `/ciq/session` (device token or patient JWT) | Watch session start/end → MQTT publish — `{ok, event, qos}` or 401/403/422/503 |
 | GET | `/admin/users` (admin) | Every account — id, name, email, role, created_at |
 | POST | `/admin/users` (admin) | Provision an account with any role (admin included) |
 | POST | `/admin/users/{id}/reset-password` (admin) | Set a new password for any account |
@@ -136,12 +145,12 @@ Success (200):
 ```
 
 The `mqtt` block is the caller's own derived broker credential
-(`api/main.py:198-215`, `api/mqtt_auth.py:48-67`): username is
+(`api/main.py:210-227`, `api/mqtt_auth.py:48-67`): username is
 `p-<patient_uuid>` / `d-<doctor_uuid>` / `a-<admin_uuid>` and the password is
 unpadded base64url HMAC-SHA256(`MQTT_AUTH_SECRET`, username). When
 `MQTT_AUTH_SECRET` is unset (anonymous local dev) the block is **`null`** and
 the response shape stays stable. The same body is returned by
-`POST /auth/register` and `POST /auth/google` (`api/main.py:319,337,393`).
+`POST /auth/register` and `POST /auth/google` (`api/main.py:331,349,405`).
 
 Bad password (401): `{"detail":"Invalid email or password"}` — the same
 message is returned for an unknown email, so the endpoint does not leak
@@ -149,7 +158,7 @@ which accounts exist.
 
 ### `GET /auth/mqtt-credentials`
 
-Bearer, any role (`api/main.py:444-461`). Derives the credential from the
+Bearer, any role (`api/main.py:475-493`). Derives the credential from the
 token's `role` + `sub` claims — used by the app on session restore and after
 `MQTT_AUTH_SECRET` rotation; a token with an unusable role/sub gets 401.
 
@@ -171,7 +180,7 @@ never leaves the server; only the caller's derived credential is returned.
 
 Rows come from the server-side seed list (`api/db.py` `SEED_USERS`); a
 fresh volume also gets the identity rows from
-`postgres/init/01_schema.sql:160-164`. `patient2@sleep.com` (`Patient Two`)
+`postgres/init/01_schema.sql:212-216`. `patient2@sleep.com` (`Patient Two`)
 is the second patient for the dual-stream Garmin Venu 3 replay
 (`docs/DEMO_SETUP.md` §7.4): no physical profile (the doctor detail screen
 shows `—`) and seeded unlinked, so it appears in `GET /patients` only after
@@ -181,10 +190,10 @@ is stored in `users`.
 
 ### `DELETE /auth/my-doctor`
 
-Patient-only (`api/main.py:448-464`): doctor/admin callers get **403**
+Patient-only (`api/main.py:456-473`): doctor/admin callers get **403**
 `Only patients unlink from a doctor`, and a missing/expired bearer or a valid
 token whose `users` row was deleted gets **401** `Invalid or expired token`.
-Deletes **every** `doctor_patients` row for the caller (`api/db.py:420-432`) —
+Deletes **every** `doctor_patients` row for the caller (`api/db.py:483-495`) —
 a patient may be linked to several doctors and `GET /auth/my-doctor` only
 reports the newest, so no stale link survives. Idempotent: an unlinked patient
 or a repeat call still returns `200 {"unlinked": true}`. Other patients linked
@@ -200,7 +209,7 @@ Response (200): `{"unlinked": true}`.
 Broker ACLs are regenerated from `users` + `doctor_patients` by
 `deploy/sync-mqtt-auth.sh` (`docs/MQTT_SETUP.md:407-410`); the endpoint does
 not reload the broker — the same operational contract as
-`POST /auth/link-doctor` (`api/main.py:453-455`). Run the sync afterwards for
+`POST /auth/link-doctor` (`api/main.py:461-463`). Run the sync afterwards for
 the revoked link's ACL to drop. Covered by `tests/test_api_pairing.py:185-277`
 (round trip, double unlink, multi-doctor unlink, co-patients untouched, 403
 role gate, 401 bearer/deleted user row).
@@ -214,23 +223,23 @@ design [`design/real-use-hardening.md`](design/real-use-hardening.md) §C).
 Every `/garmin/*` endpoint requires a valid bearer (**401**), answers **403
 `Only patients …`** for doctor/admin callers, and answers **503
 `Garmin key storage not configured`** when `GARMIN_KEY_ENC_KEY` is unset or
-malformed (`api/main.py:259-276`).
+malformed (`api/main.py:271-288`).
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'` and `last_fetch_status='queued'` (a re-save re-queues; `updated_at` bumped, `last_fetch_night` preserved; `api/db.py:512-547`), then auto-binds the caller's `garmin-<patient_uuid>` device (`Garmin Connect`) |
+| `PUT` | `/garmin/key` | `{api_key: str (min 1, max 512), expires_on?: "YYYY-MM-DD"\|null}` | `200 {configured: true, key_last4, expires_on, updated_at}` — encrypts + upserts, sets `status='active'` and `last_fetch_status='queued'` (a re-save re-queues; `updated_at` bumped, `last_fetch_night` preserved; `api/db.py:1108-1143`), then auto-binds the caller's `garmin-<patient_uuid>` device (`Garmin Connect`) and attaches it as a `garmin_connect` watch source (`ensure_watch_source`, `api/main.py:633-635`) |
 | `GET` | `/garmin/status` | — | `200 {configured, key_last4, expires_on, updated_at, last_fetch_at, last_fetch_night, last_fetch_status}`; `last_fetch_status` may be `"queued"` after a key save; `configured: false` with nulls when no row exists |
 | `DELETE` | `/garmin/key` | — | `200 {configured: false}` (idempotent, deletes only the caller's row) |
 
 - The API key is encrypted with `cryptography.fernet.Fernet` using
   `GARMIN_KEY_ENC_KEY` (urlsafe-base64 32 bytes; `api/config.py:45-47`) and
-  stored in `garmin_keys.api_key_enc` (`api/db.py:512-546`). Only `key_last4`
+  stored in `garmin_keys.api_key_enc` (`api/db.py:1108-1143`). Only `key_last4`
   is kept for display; **the key is never returned, never logged, and never
   put in a URL** (`GET` deliberately never selects `api_key_enc`,
-  `api/db.py:549-590`). Validation failures (empty/oversized key, bad
-  `expires_on` date) are 422 (`api/main.py:183-185`, `tests/test_api_garmin.py`).
+  `api/db.py:1146-1187`). Validation failures (empty/oversized key, bad
+  `expires_on` date) are 422 (`api/main.py:195-197`, `tests/test_api_garmin.py`).
 - Each patient can touch only their own row (`claims["sub"]`); admin/doctor
-  have no endpoint to read any key (`api/main.py:560-608`).
+  have no endpoint to read any key (`api/main.py:612-651`).
 - The host job records outcomes on `last_fetch_at` / `last_fetch_night` /
   `last_fetch_status` (`queued` is set by `PUT /garmin/key`, then the worker
   writes `ok | no_data | auth_failed | rate_limited | adapter_refused:<Class> |
@@ -255,32 +264,167 @@ malformed (`api/main.py:259-276`).
 
 `GET /devices`, `POST /devices/bind` and `DELETE /devices/{device_id}` require
 a valid bearer (**401**) and are patient-only (**403** for doctor/admin)
-(`api/main.py:479-528`).
+(`api/main.py:510-563`).
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| `GET` | `/devices` | — | `200 {devices: [{device_id, patient_id, display_name, created_at}]}` — only the caller's devices, oldest first (`api/db.py:469-482`) |
-| `POST` | `/devices/bind` | `{device_id: str (1–100), display_name?: str (≤100)}` | `200 {device: {…}}`; same-patient re-bind only refreshes `display_name`; **409** when the device belongs to another patient (`api/db.py:423-466`) |
-| `DELETE` | `/devices/{device_id}` | — | `200 {removed: true, garmin_key_cleared: bool}`; **404** when the device is absent or owned by another patient — callers cannot distinguish the two |
+| `GET` | `/devices` | — | `200 {devices: [{device_id, patient_id, display_name, created_at}], watches: [watch object]}` — only the caller's devices, oldest first, plus additive watch groups (`api/main.py:527-537`, `api/db.py:705-758`) |
+| `POST` | `/devices/bind` | `{device_id: str (1–100), display_name?: str (≤100)}` | `200 {device: {…}}`; same-patient re-bind only refreshes `display_name`; **409** when the device belongs to another patient (`api/db.py:501-544`); no watch source is attached (legacy flat row → app “Other devices”) |
+| `DELETE` | `/devices/{device_id}` | — | `200 {removed: true, garmin_key_cleared: bool}`; **404** when the device is absent or owned by another patient — callers cannot distinguish the two; also deletes the device's CIQ token rows and prunes a watch left with no sources (`api/db.py:804-832`) |
 
+- **Watch grouping:** a `watch object` is
+  `{watch_id, display_name, created_at, sources: [{kind, device_id, display_name, created_at}]}`
+  (`api/db.py:705-752`); `kind` is `garmin_connect` or `connect_iq`
+  (`watch_sources.kind` check). `devices` stays byte-shape compatible for
+  existing clients; `watches` is presentation-only grouping and `devices` is
+  still the attribution map ingest resolves. See
+  [Connect IQ bridge & watch pairing](#connect-iq-bridge--watch-pairing) for
+  the pairing flow and `CIQ_PUBLIC_BASE_URL`.
 - **Garmin auto-device:** `PUT /garmin/key` also binds the caller's derived
   `garmin-<patient_uuid>` row with display name `Garmin Connect`
-  (`api/main.py:505-511,560-587`), so `GET /devices` lists the watch
-  immediately after a key save. If that `device_id` is already bound to
+  (`api/main.py:612-641`), so `GET /devices` lists the watch immediately
+  after a key save. It also attaches a `garmin_connect` source via
+  `ensure_watch_source` (`api/main.py:633-635`, `api/db.py:688-702`): to the
+  patient's oldest watch lacking that source, or a new watch when none
+  exists (idempotent on re-save). If that `device_id` is already bound to
   another patient the conflict is ignored — the other owner's row is left
-  untouched and the caller's key still saves
-  (`tests/test_api_garmin.py:191-243`).
+  untouched and the caller's key still saves.
 - **Removal side effect:** `DELETE /devices/{device_id}` deletes only the
-  caller's own row. When `device_id` is the caller's derived
-  `garmin-<patient_uuid>`, the caller's `garmin_keys` row is deleted in the
-  same transaction (`api/db.py:485-509`), so the nightly job stops and
-  `GET /garmin/status` answers `configured: false` (`api/main.py:514-528`);
-  deleting any other device leaves the key untouched. If the derived Garmin
-  row belongs to another patient, the request answers **404** and the caller's
-  key is kept.
-- Test coverage: `tests/test_api_devices.py` (8 cases) covers own-device
-  removal, Garmin key side-effect isolation, 404 for foreign/missing devices
-  and repeated deletion, 401 bearer gates, and 403 for doctor/admin.
+  caller's own row. For a Connect IQ device it deletes its
+  `ciq_device_tokens` rows in the same transaction (the FK cascade also
+  removes them); the watch's next upload gets **401** and the collector
+  clears its stored `ciq_*` credentials and re-pairs (`PAIRREVOKE`). When
+  `device_id` is the caller's derived `garmin-<patient_uuid>`, the caller's
+  `garmin_keys` row is deleted in the same transaction
+  (`api/db.py:804-832`), so the nightly job stops and `GET /garmin/status`
+  answers `configured: false` (`api/main.py:549-563`); deleting any other
+  device leaves the key untouched. If the derived Garmin row belongs to
+  another patient, the request answers **404** and the caller's key is kept.
+  Removing the last source of a watch deletes the watch row
+  (`_prune_empty_watches`, `api/db.py:768-779`).
+- **Legacy backfill:** on API start `ensure_setup()` attaches existing
+  `garmin-%` rows as `garmin_connect` and `venu3-ciq-001` as `connect_iq`
+  (same watch when the patient has one lacking that kind); all other
+  pre-existing rows stay unmapped and render as “Other devices”
+  (`api/db.py:629-665`). Re-running startup is a no-op.
+- Test coverage: `tests/test_api_devices.py`, `tests/test_api_garmin.py`
+  and `tests/test_api_patients.py` cover own-device removal, Garmin key
+  side-effect isolation, 404 for foreign/missing devices and repeated
+  deletion, 401/403 gates, additive `watches` on `GET /devices` and
+  `GET /patients`, Garmin source attach/idempotency, CIQ token revocation
+  and watch pruning, and the idempotent legacy backfill.
+
+---
+
+## Connect IQ bridge & watch pairing
+
+The optional Venu 3 live source (`connectiq/collector/`, `api/ciq.py`) is a
+**live vitals relay**: the watch never speaks MQTT, and the
+watch→phone→HTTPS leg is **outside the MQTT QoS evaluation** (QoS 2 delivery
+claims remain proven only on the synthetic corpus under
+`benchmark/README.md`). Rows carry `event = unlabeled` (no live apnea claim,
+no QoS guarantee on the watch leg); the recorded-night dual-stream replay
+remains the demo backbone/fallback
+(`docs/design/ciq-venu3-live-source.md`). Pairing changes only how the watch
+obtains credentials — nothing about the transport claims.
+
+### Pairing flow (in-app onboarding)
+
+1. **Watch requests a code** — unauthenticated `POST /ciq/pair/request` with
+   `{"client":"ciq-collector","version":1}`; the API mints a random 8-symbol
+   code (32-symbol alphabet minus `0/O/1/I/L`, 40 bits) and a reserved
+   server-minted `ciq-<uuid4>` device id, stores only `SHA-256(code)` with a
+   10-minute TTL, and returns `{"code":"XXXX-XXXX","expiresInSeconds":600}`
+   (`api/ciq.py:450-468`, `api/db.py:850-898`). The watch shows the code and
+   polls every 5 s.
+2. **Patient confirms in the app** — `POST /ciq/pair/confirm` (patient
+   `Authorization: Bearer` JWT only) with `{"code","display_name"?}`. In one
+   transaction the API creates the `devices` row (display name `Connect IQ`),
+   attaches a `connect_iq` `watch_sources` row to the patient's unified watch
+   (reusing a watch lacking that source, else creating one; `display_name`
+   only fills a NULL watch name and is otherwise ignored), marks the request
+   `confirmed` and extends `expires_at` to at least `confirmed_at + 5 min`
+   (`api/ciq.py:516-543`, `api/db.py:924-1009`). Repeat confirm by the same
+   patient while unconsumed is idempotent `200`.
+3. **Watch claims** — its next `POST /ciq/pair/claim` returns
+   `{"status":"claimed","deviceId":"ciq-...","token":"smon_ciq_v1_...","endpoint":"<base>/ciq/reading","sessionEndpoint":"<base>/ciq/session"}`
+   once; the row is marked `consumed` atomically so a replay is `410`
+   (`api/ciq.py:471-513`, `api/db.py:1012-1049`). The watch persists the
+   token, device id and endpoints in `Application.Storage` (`ciq_token`,
+   `ciq_device_id`, `ciq_endpoint`, `ciq_session_endpoint`) and starts
+   uploading with the device token (`connectiq/collector/README.md`).
+
+`endpoint`/`sessionEndpoint` are built from the optional
+`CIQ_PUBLIC_BASE_URL` env (`api/config.py:58`; committed empty in
+`.env.example:31`) when set, else from the
+incoming request origin (`<scheme>://<host>`, `_public_base_url`,
+`api/ciq.py:425-429`), so a staging tunnel or a production domain works
+without rebuilding the watch. The watch's `apiBase` app property must point at
+the same HTTPS host for `/ciq/pair/*` (`connectiq/collector/README.md` §7).
+
+### Pairing endpoints
+
+All watch-facing `/ciq/pair/*` endpoints parse the raw JSON body regardless of
+`Content-Type` (`_parse_json_body`, `api/ciq.py:153-173`).
+
+| Method | Path | Auth | Request | Response / status codes |
+|---|---|---|---|---|
+| `POST` | `/ciq/pair/request` | none (watch) | `{"client":"ciq-collector","version":1}` (`deviceLabel` accepted, ignored) | `200 {"code":"XXXX-XXXX","expiresInSeconds":600}`; `422` bad body; `429` rate limit (`5/min` per client source) or global pending cap (`200` pending requests; expired pending rows pruned opportunistically) |
+| `POST` | `/ciq/pair/claim` | pairing code in body (single-use bearer secret) | `{"code":"XXXX-XXXX"}` (normalized: case-insensitive, hyphens/spaces stripped) | `200 {"status":"claimed","deviceId":"ciq-<uuid4>","token":"smon_ciq_v1_<43 base64url chars>","endpoint":"<base>/ciq/reading","sessionEndpoint":"<base>/ciq/session"}` when confirmed; `202 {"status":"pending","retryAfterSeconds":5}` while pending; `404` unknown/malformed code; `410 {"status":"expired"\|"consumed"}`; `429` polled faster than `5 s` per code or `20` failed lookups/min per source; `422` bad body |
+| `POST` | `/ciq/pair/confirm` | patient `Authorization: Bearer` JWT only | `{"code":"XXXX-XXXX","display_name"?}` (`display_name` ≤ 100) | `200 {"watch": <watch object>, "deviceId":"ciq-..."}` (atomic watch + `devices` + `connect_iq` source create); idempotent `200` for the same patient while not consumed; `401` missing/invalid token; `403` non-patient; `404` unknown code; `410` expired; `409` confirmed by another patient or consumed; `422` bad code/name; `429` `10/min` per patient |
+
+### Device-token auth on `/ciq/reading` and `/ciq/session`
+
+- A claimed device token is `smon_ciq_v1_` + 32 random bytes base64url
+  unpadded (43 chars, `api/ciq.py:224,383-386`); the API stores only
+  `SHA-256(token)` hex in `ciq_device_tokens` (`api/db.py:1052-1091`).
+- Both endpoints accept the token in the JSON body `token` field (the watch
+  cannot send custom headers alongside a POST body, see
+  `connectiq/collector/README.md`) or as `Authorization: Bearer <token>`
+  (`_ciq_token_from_request`, `api/ciq.py:184-202`). A token that is not
+  prefixed `smon_ciq_v1_` takes the legacy patient-JWT path unchanged
+  (`_authenticate_ciq`, `api/ciq.py:227-244`): patient role required, device
+  must be bound to the patient (`403` otherwise). The 12 h patient-JWT path
+  is **transitional** staging compatibility (`.SET` provisioning) and is not
+  used by the paired flow.
+- A device token resolves `token_hash → live, non-revoked row →
+  devices.patient_id`; its `deviceId` must match the token's device (`403`
+  mismatch), and an invalid/revoked/deleted token returns `401`
+  (`api/db.py:1073-1091`). A device token is **not a JWT** and cannot call
+  any non-CIQ endpoint (`/auth/*`, `/devices*`, `/readings/latest`,
+  `/patients`, `/admin/*`). The legacy patient JWT keeps its existing role
+  gate on these same endpoints.
+- The row still classifies server-side via `publisher/tier_rules.py` and
+  publishes at `TIER_QOS`; the per-device rate limit remains ~1 row/min
+  (`55 s` in-process, `api/ciq.py:99-100`; `429` does not consume the
+  window). Broker failure stays `503`.
+
+### Security notes
+
+- **Hashed secrets only.** `ciq_pairing_requests.code_hash` and
+  `ciq_device_tokens.token_hash` store SHA-256 hex; plaintext codes/tokens
+  are never stored, are returned only once (code at request, token at claim),
+  and are never logged — watch logs carry only state/status
+  (`connectiq/collector/README.md`), server logs only generic messages.
+- **Bounded pairing.** Code = 8 symbols from the shared 32-symbol alphabet
+  (40 bits), 10-minute TTL, single-use claim, confirm requires the patient's
+  JWT, and confirm extends the claim window to ≥ `confirmed_at + 5 min`. Rate
+  limits: request `5/min` per client source + global pending cap `200`; claim
+  `5 s` minimum poll per code + `20` failed lookups/min per source; confirm
+  `10/min` per patient. All buckets are in-process, assuming one API process
+  (the DB `status`/TTL is the durable guard) (`api/ciq.py:340-351,393-422`).
+- **Residual pairing-hijack risk.** A code shown on the wrist could in
+  principle be confirmed by another patient first; short TTL, single-use,
+  rate limits and wrist-only display bound it. Accepted for the FYP scope.
+- **Long-lived device tokens.** No expiry or rotation UI; revocation is
+  removing the source/device in the app (or deleting the patient account,
+  which cascades). A token is scoped to one `device_id` and only `/ciq/*`.
+- Test coverage: `tests/test_ciq_pairing.py` (offline + DB-backed) covers code
+  format/normalization, hashing-only storage, TTL/extension, request
+  validation/limits/pending cap, claim pending/200-once/404/410/429, confirm
+  auth gates/404/410/409/idempotency, atomic watch+device+source creation and
+  `CIQ_PUBLIC_BASE_URL`; `tests/test_ciq_bridge.py` covers device-token auth,
+  revocation, device-mismatch 403 and the unchanged legacy JWT path.
 
 ---
 
@@ -291,8 +435,8 @@ reading-bearing session — the app uses it to show the last batch night after
 reopening without the replay publisher running (`docs/ARCHITECTURE.md`). It
 requires a valid bearer (**401** when missing or invalid) and is patient-only:
 doctor/admin callers get **403** `Only patients view their latest readings`
-(`api/main.py:562-576`). The query layer is `latest_patient_session()`
-(`api/db.py:821-916`).
+(`api/main.py:596-609`). The query layer is `latest_patient_session()`
+(`api/db.py:1443-1538`).
 
 ```bash
 curl -s http://localhost:8000/readings/latest \
@@ -301,15 +445,15 @@ curl -s http://localhost:8000/readings/latest \
 
 | Aspect | Contract |
 |---|---|
-| Selection | Newest `sessions` row by `started_at DESC, session_id DESC` where `sessions.patient_id = caller` **and** at least one matching `readings` row has `readings.patient_id = caller` — zero-reading sessions are skipped (`api/db.py:838-852`) |
-| No data | `200 {"session": null}` (`api/db.py:853-855`) |
-| Session fields | `sessionId`, `deviceId`, `startedAt`, `endedAt`, `totalReadings`, `stats`, `latest`, `readings` (`api/db.py:901-916`) |
-| Timestamps | `startedAt` / `endedAt` / `ts` are UTC ISO-8601 strings (`endedAt` may be `null`); `publishedAt` is epoch milliseconds (`int`) or `null` (`api/db.py:772-782`) |
-| `stats` | `{critical, important, normal, background, total}` counted from persisted `readings` only; `total` is their sum and equals `totalReadings`. Background-stats messages are never stored in `readings`, so this intentionally differs from the publisher's live `stats` (`api/db.py:828-830,858-871`) |
-| `readings` | Newest **500** `seq` rows in `seq ASC` order; each entry has `seq, ts, publishedAt, tier, spo2, heartRate, hrv, motion, topic, reason` (`api/db.py:790-818,873-900`) |
-| `latest` | Highest-`seq` persisted reading of the session, same entry shape as a `readings` item (`api/db.py:914`) |
-| `topic` / `reason` | From the matching `alerts` row when present (`session_id` + `seq` + `patient_id`), else `topic = patient/<caller>/sleep/<tier.lower()>` (`background` when `tier` is null) and `reason = ""` (`api/db.py:804-817,879-882`) |
-| Scoping | Every query filters `patient_id = caller`; a newer session carrying only another patient's readings is never selected and cross-patient rows never appear in a body (`api/db.py:840-847,865-866,883-884`) |
+| Selection | Newest `sessions` row by `started_at DESC, session_id DESC` where `sessions.patient_id = caller` **and** at least one matching `readings` row has `readings.patient_id = caller` — zero-reading sessions are skipped (`api/db.py:1458-1474`) |
+| No data | `200 {"session": null}` (`api/db.py:1475-1477`) |
+| Session fields | `sessionId`, `deviceId`, `startedAt`, `endedAt`, `totalReadings`, `stats`, `latest`, `readings` (`api/db.py:1523-1538`) |
+| Timestamps | `startedAt` / `endedAt` / `ts` are UTC ISO-8601 strings (`endedAt` may be `null`); `publishedAt` is epoch milliseconds (`int`) or `null` (`api/db.py:1394-1404`) |
+| `stats` | `{critical, important, normal, background, total}` counted from persisted `readings` only; `total` is their sum and equals `totalReadings`. Background-stats messages are never stored in `readings`, so this intentionally differs from the publisher's live `stats` (`api/db.py:1450-1452,1479-1493`) |
+| `readings` | Newest **500** `seq` rows in `seq ASC` order; each entry has `seq, ts, publishedAt, tier, spo2, heartRate, hrv, motion, topic, reason` (`api/db.py:1412-1440,1495-1522`) |
+| `latest` | Highest-`seq` persisted reading of the session, same entry shape as a `readings` item (`api/db.py:1536`) |
+| `topic` / `reason` | From the matching `alerts` row when present (`session_id` + `seq` + `patient_id`), else `topic = patient/<caller>/sleep/<tier.lower()>` (`background` when `tier` is null) and `reason = ""` (`api/db.py:1436-1439,1500-1504`) |
+| Scoping | Every query filters `patient_id = caller`; a newer session carrying only another patient's readings is never selected and cross-patient rows never appear in a body (`api/db.py:1462-1469,1479-1480,1505-1506`) |
 
 Stats aggregate **all** persisted readings of the session, not just the capped
 500-row page (`tests/test_api_readings.py:307-357`). The endpoint reads
@@ -320,7 +464,8 @@ stats.
   401 bearer gate, 403 for doctor/admin, `{"session": null}`, response
   shape/ordering/stats/alert-topic override, newest-by-`started_at` with
   empty-session skip and cross-patient isolation, and the newest-500 cap with
-  full stats. Full sweep: 489 passed (`tests/ benchmark/tests/ ai/tests/ -q`).
+  full stats. Full sweep (2026-12-31): 713 passed / 0 skipped
+  (`tests/ benchmark/tests/ ai/tests/ -q`).
 
 ---
 
@@ -389,8 +534,8 @@ login. 200 `{"user":{id,email,name,role}}`, 404 unknown/malformed
 
 ### `DELETE /admin/users/{user_id}`
 
-Hard-deletes the account (`api/main.py:723-744` → `delete_user`,
-`api/db.py:986-1005`): `DELETE FROM users … RETURNING` removes the `users`
+Hard-deletes the account (`api/main.py:735-757` → `delete_user`,
+`api/db.py:1593-1612`): `DELETE FROM users … RETURNING` removes the `users`
 row and every dependent row cascades from the schema
 (`postgres/init/01_schema.sql`): `doctor_patients`, `devices`, `sessions` and
 their `readings`, `alerts` and `session_stats` (the `patient_id` /
@@ -468,8 +613,9 @@ that means end-to-end.
 |---|---|
 | `app/auth/apiAuth.js` | `login()` POSTs `/auth/login` (plain HTTP refused for non-LAN hosts); resolves with the DB user, `null` on 401, throws on network/server errors so the screen shows a distinct message. It also stores the returned `mqtt` credential block in SecureStore (`mqtt_credentials`) or clears it when `null` (`apiAuth.js:40-54,114-155`). `getStoredUser()` restores a session only when the stored JWT is present **and unexpired** (client-side `exp` check); anything stale is cleared |
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` on session restore / after rotation; refreshes the stored credential (`apiAuth.js:388-397`). `App.js` loads the cached credential first, then refreshes best-effort (offline restore keeps cached creds, `app/App.js:101-119`) |
-| Device / Garmin calls | `fetchDevices()` / `bindDevice()` / `deleteDevice()` (`apiAuth.js:411-437`) and `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` (`apiAuth.js:459-483`) via `authedFetch`, used by `app/screens/DeviceScreen.js:67-311,425-608` |
-| `fetchLatestReadings()` | `GET /readings/latest` via `authedFetch` (`apiAuth.js:417-420`); returns `{session}` (`session` null when the patient has no readings). Called by `SleepContext.refreshLatestReading()` on patient provider mount and `HomeScreen` `useFocusEffect` (`app/context/SleepContext.js:286-313,673-676`; `app/screens/HomeScreen.js:41-45`) to seed the last persisted session (`docs/ARCHITECTURE.md`) |
+| Device / Garmin calls | `fetchDevices()` (returns `{devices, watches}`; `watches` defaults to `[]` against an older API), `bindDevice()`, `deleteDevice()` (`apiAuth.js:413-445`) and `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` (`apiAuth.js:487-510`) via `authedFetch`, used by `app/screens/DeviceScreen.js` (one card per watch with source rows, “Other devices” for unmapped rows, connect cards visible once devices load) |
+| Connect IQ pairing call | `confirmCiqPairing(code, displayName?)` → `POST /ciq/pair/confirm` via `authedFetch` (`apiAuth.js:447-457`); 404/409/410/429 details surface verbatim in the DeviceScreen error banner; success shows “Watch paired — waiting for the watch to claim” and reloads `fetchDevices()` |
+| `fetchLatestReadings()` | `GET /readings/latest` via `authedFetch` (`apiAuth.js:419-421`); returns `{session}` (`session` null when the patient has no readings). Called by `SleepContext.refreshLatestReading()` on patient provider mount and `HomeScreen` `useFocusEffect` (`app/context/SleepContext.js:286-313,673-676`; `app/screens/HomeScreen.js:41-45`) to seed the last persisted session (`docs/ARCHITECTURE.md`) |
 | `app/.env.development` | `EXPO_PUBLIC_API_URL=http://<LAN-IP>:8000` — same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP`, so **restart `npx expo start`** after changing it. No MQTT user/password keys: broker credentials come from the login/refresh path |
 | User storage / token storage | User object (`current_user`, AsyncStorage — non-sensitive). JWT (`auth_token`, `expo-secure-store` → iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build). MQTT credential JSON (`mqtt_credentials`, same SecureStore/AsyncStorage rule; `apiAuth.js:18-30`) |
 | `logout()` | Clears the AsyncStorage user, deletes the secure-store token **and** the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
@@ -487,6 +633,8 @@ so role-based navigation and all screens are untouched.
 | **Password (at rest)** | One-way **hash** — not encryption; never reversible | **bcrypt** — 60-char `$2b$12$` format: `2b` = algorithm version, `12` = cost factor (2¹² = 4,096 rounds), 16-byte random salt generated per user and embedded in the hash | `users.password_hash` |
 | **MQTT broker credential** | Derived, never stored — HMAC-SHA256 of the username with the server secret `MQTT_AUTH_SECRET` (unpadded base64url, 43 chars) | **HMAC-SHA256**; username `p-<uuid>` / `d-<uuid>` / `a-<uuid>` or `svc-ingest` / `svc-echo` / `svc-ai` (`api/mqtt_auth.py:22-57`) | Login/register/Google response `mqtt` block + `GET /auth/mqtt-credentials`; broker sync writes `mosquitto/passwd` |
 | **Garmin API key (at rest)** | **Encrypted** (reversible, needed by the nightly job) — never returned after save | **Fernet** (AES-128-CBC + HMAC-SHA256, authenticated) with `GARMIN_KEY_ENC_KEY`; only `key_last4` stored in clear (`api/db.py:512-600`) | `garmin_keys.api_key_enc` |
+| **Connect IQ pairing code (at rest)** | One-way **hash** only; plaintext shown once on the watch, TTL 10 min, single-use | **SHA-256** hex of the normalized 8-symbol code (`api/db.py:840-898`) | `ciq_pairing_requests.code_hash` |
+| **Connect IQ device token (at rest)** | One-way **hash** only; 256-bit random bearer returned once at claim | **SHA-256** hex of `smon_ciq_v1_<43 base64url chars>`; lookup resolves to `devices.patient_id` (`api/db.py:1052-1091`) | `ciq_device_tokens.token_hash` |
 | **JWT (transit)** | **Signed** so it cannot be forged (signed, not encrypted — payload is readable, tampering is impossible) | **HS256** = HMAC-SHA256, secret from `JWT_SECRET`, 12h expiry | Auth response header/body |
 | **Login exchange (transit)** | bcrypt verify happens server-side; the hash never leaves the server. The app sends the plaintext password once per login and **refuses plain HTTP to non-LAN hosts** (`assertSecureEndpoint` in `apiAuth.js`) — HTTPS hostnames are validated by the RN networking stack's certificate checks | (plain HTTP only to loopback/LAN hosts — dev) | app ↔ `:8000` |
 
@@ -507,8 +655,10 @@ of them until re-login + re-sync.
 Summary claims: **passwords are bcrypt-hashed (cost 12, per-user salts) in
 `users.password_hash`,** **sessions are HS256-signed 12-hour JWTs kept in
 device secure storage,** **broker credentials are HMAC-derived per account and
-never stored in the database,** and **Garmin Personal API keys are Fernet-
-encrypted at rest and never returned.** The hash never crosses the network; no
+never stored in the database,** **Garmin Personal API keys are Fernet-
+encrypted at rest and never returned,** and **Connect IQ pairing codes and
+device tokens are stored as SHA-256 hashes only** (each returned once, never
+logged). The hash never crosses the network; no
 plaintext account password is ever persisted — in the database, the app, or
 storage caches. The only plaintext copy of the demo password anywhere in the
 repository is the server-side seed literal in `api/db.py`, which exists so the
@@ -532,7 +682,12 @@ startup.
 | `/garmin/key` or `/garmin/status` returns 503 | `GARMIN_KEY_ENC_KEY` missing or not a valid Fernet key in `.env.development` (recreate the API container). Re-running `./deploy/bootstrap.sh` appends a generated key if absent |
 | `/garmin/*` returns 403 | Caller is not a `patient` — doctor/admin have no Garmin key access by design |
 | Saved Garmin key stops working | HTTP 401/403 from Garmin marked `status='invalid'`; patient re-saves the key in My Device → Garmin Connect (resets to `active`). A lost/changed `GARMIN_KEY_ENC_KEY` also requires re-saving |
-| Garmin Connect card not visible on My Device | Both connect-option cards render only when `GET /devices` returns an empty list (`app/screens/DeviceScreen.js:310-311,423-608`) — remove the listed device(s) first; removing the Garmin device also clears the saved key |
+| Garmin Connect card not visible on My Device | It is hidden only until `GET /devices` loads (`showConnectOptions = devicesLoaded`, `app/screens/DeviceScreen.js:418`); existing watches do not hide it. If devices fail to load, pull to refresh |
+| Watch shows `PAIR ERR` / log `PAIRERR apiBase` | The watch's `apiBase` app property is empty — set it with a pairing-only `.SET` (`deploy/ciq-provision.py --api-base https://<host> --push`, no login/credentials; writes `apiBase` with explicit empty legacy properties) or the Garmin Connect settings page, then relaunch the watch app |
+| Watch keeps using the old `venu3-ciq-001`/JWT instead of pairing | Persisted `.SET` properties override the new empty defaults and the collector still has token + deviceId + endpoint — delete `GARMIN/APPS/SETTINGS/SleepCollector.SET` (or clear the old properties) and set `apiBase` so the collector enters pairing mode (`connectiq/collector/README.md` §7) |
+| Watch log shows `PAIRREVOKE` and a new code | Its source/device was removed in the app (token deleted) or the token is invalid — expected: the collector clears its stored `ciq_*` credentials and re-pairs; confirm the new code in the app |
+| `/ciq/pair/claim` returns 429 | Polled faster than 5 s per code, or 20 failed lookups/min from that source; the watch honors `retryAfterSeconds`. `/ciq/pair/request` 429 = 5/min per source or 200 pending requests |
+| Claimed `endpoint` host is wrong | Set `CIQ_PUBLIC_BASE_URL` to the public HTTPS base in `.env.development` (empty = request origin, which behind a proxy/tunnel may be the internal host) and recreate the API container |
 | `DELETE /devices/{device_id}` returns 404 | The device is absent or bound to another patient (callers cannot distinguish the two). Deleting the caller's `garmin-<patient_uuid>` row also clears their Garmin key and returns `garmin_key_cleared: true` |
 
 ---
@@ -558,9 +713,12 @@ startup.
   limited to dev via Expo Go / the LAN-HTTP exception in
   `assertSecureEndpoint`).
 * **No login rate limiting.** Per-account and per-source-IP throttling was
-  deliberately not added — no established throttling mechanism exists in
-  this codebase yet, and the audience is one user on a private LAN.
-  `slowapi` (or an nginx `limit_req`) is the natural next step.
+  deliberately not added for `/auth/*` — no established throttling mechanism
+  exists in this codebase yet, and the audience is one user on a private LAN.
+  `slowapi` (or an nginx `limit_req`) is the natural next step. The Connect
+  IQ pairing endpoints have in-process buckets only (single API process
+  assumption; DB `status`/TTL is the durable guard), so multi-worker
+  deployments would weaken the per-source limits.
 * **Symmetric secret-only auth.** HS256 keeps the same secret on server(s);
   RS256/ES256 (asymmetric) suits multi-service deployments — plausible
   post-thesis work, not needed for one API.
@@ -580,12 +738,30 @@ startup.
   stored keys undecryptable (patients re-save); a malformed/unset key disables
   `/garmin/*` with 503 while login stays unaffected. `expires_on` is advisory
   only — the real invalidation signal is HTTP 401/403 from Garmin.
-* **Garmin card visibility depends on an empty device list.** The Garmin
-  Connect card (save/replace/remove key) renders only when `GET /devices`
-  returns no rows (`app/screens/DeviceScreen.js:316-317,431`); once the
-  auto-created `garmin-<patient_uuid>` row is listed, the patient removes that
-  device row (which also clears the key in the same transaction) and re-saves.
-  `PUT`/`DELETE /garmin/key` remain available independently via the API.
+* **Connect IQ pairing is compile-tested, not yet accepted on-device.** The
+  API endpoints, app form and collector state machine are covered by pytest
+  plus Monkey C compilation; on-device acceptance (code legibility, claim
+  polling through Garmin Connect Mobile, 401 → re-pair after source removal)
+  is pending owner-side (design note §7).
+* **Device tokens are long-lived with no rotation UI.** A watch token stays
+  valid until the patient removes the source/device in the app (or the
+  account is deleted); losing the watch relies on that manual removal.
+  Re-pairing replaces the token row (`ON CONFLICT (device_id) DO UPDATE`).
+* **Legacy patient-JWT-on-watch path is transitional.** `.SET` provisioning
+  (`deploy/ciq-provision.py --base-url … --device-id venu3-ciq-001` +
+  `/devices/bind`) and the 12 h JWT body/Bearer auth still work for staging
+  compatibility, but the paired flow is the production path and
+  `venu3-ciq-001` is never minted by it. Standalone
+  `deploy/ciq-provision.py --api-base URL` writes a pairing-only `.SET`
+  (`apiBase` set, legacy properties explicitly empty) and needs no
+  login/credentials; combined with `--base-url`/`--endpoint` it also writes
+  the legacy properties. The collector boots to collecting only when token,
+  deviceId and endpoint are all non-empty (`sessionEndpoint` optional) —
+  otherwise it pairs.
+* **Pairing-hijack residual risk.** A displayed code confirmed by another
+  patient first would bind the watch to that account; bounded by the 10-min
+  TTL, single-use claim, rate limits and wrist-only display (accepted for the
+  FYP scope).
 * **No MQTT-level audit trail.** The broker enforces per-account ACLs but the
   API does not log which credential published what; attribution relies on the
   topic namespace + ingest DB rows.

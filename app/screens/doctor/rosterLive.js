@@ -21,6 +21,8 @@ export function mapRosterPatient(row) {
     lastReadingTs: row.last_reading ? row.last_reading.ts : null,
     lastSession: row.last_session || null,
     devices: row.devices || [],
+    // Additive watch grouping for the detail chips; older APIs omit it.
+    watches: row.watches || [],
     // Roster carries no physical metrics — detail screen renders '—' for them.
     age: row.age,
     weight: row.weight,

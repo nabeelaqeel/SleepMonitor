@@ -3,8 +3,8 @@
 How MQTT readings are persisted to PostgreSQL, and how end-to-end QoS
 delivery is measured.
 
-**Last updated:** 2026-12-23
-**Branch:** `feature/real-use` (per-patient MQTT namespace + `garmin_keys`; base doc from `feature/db-backed-login`)
+**Last updated:** 2026-12-31
+**Branch:** `staging` (unified watch/source model + Connect IQ pairing tables; base `feature/real-use` per-patient MQTT namespace + `garmin_keys`)
 
 ---
 
@@ -45,7 +45,7 @@ Mosquitto broker  :1883                │  persistent session
 ingest/worker.py  ─── queue.Queue ────►│  Paho network thread enqueues
       │                                │  single writer thread drains
       ▼                                │
-PostgreSQL  :5432  (sessions, readings, alerts, session_stats; garmin_keys)
+PostgreSQL  :5432  (sessions, readings, alerts, session_stats; devices, watches, watch_sources; garmin_keys; ciq_pairing_requests, ciq_device_tokens)
 ```
 
 The topic patient UUID is authoritative for attribution (`ingest/worker.py:287-319`);
@@ -127,6 +127,7 @@ since the DB-backed login work — the auth API in `api/`).
 | `MQTT_AUTH_SECRET` | api, worker, publisher, echo, ai | Per-account broker credential secret (`api/config.py:41-43`; `api/mqtt_auth.py:48-57`). Empty = anonymous local dev; on the container stack it derives `p-<uuid>` / `d-<uuid>` / `a-<uuid>` / `svc-*` passwords and the sync script writes `mosquitto/passwd` + `mosquitto/acl` (`docs/MQTT_SETUP.md` §6) |
 | `MQTT_USER` / `MQTT_PASSWORD` | worker, publisher, echo, ai | **Optional ad-hoc override only** — normally unset (accounts derive their own credentials from `MQTT_AUTH_SECRET`); empty for the anonymous local broker |
 | `GARMIN_KEY_ENC_KEY` | api, host Garmin job | Fernet key (urlsafe-base64 32 bytes) encrypting `garmin_keys.api_key_enc` (`api/config.py:45-47`). Unset/invalid → `/garmin/*` answers 503; login unaffected |
+| `CIQ_PUBLIC_BASE_URL` | api | Optional public HTTPS base returned by `POST /ciq/pair/claim` as `endpoint`/`sessionEndpoint` (`api/config.py:58`; committed empty in `.env.example:31`). Empty falls back to the incoming request origin — set it for a staging tunnel or production domain so the claimed endpoints are stable |
 | `INGEST_CLIENT_ID` | worker | Fixed client ID required to resume the persistent session |
 | `SESSION_EXPIRY` | worker | MQTTv5 `SessionExpiryInterval` (seconds) — how long the broker queues QoS 1/2 while the worker is down |
 | `FLUSH_INTERVAL` / `FLUSH_MAX` | worker | Batch flush trigger (seconds / rows) |
@@ -175,7 +176,7 @@ The `users` table backs the app's login screen (full service guide:
 The `users` table is also the FK parent of everything the ingest pipeline
 writes: `sessions`, `readings`, and `alerts` all reference `users(user_id)`
 with `ON DELETE CASCADE`, and `doctor_patients` links the seeded doctor
-(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:166-167`);
+(`…0001`) to the seeded patient (`…0002`) by default (`01_schema.sql:218-219`);
 `patient2@sleep.com` (`…0004`) starts unlinked and is added by
 `POST /auth/link-doctor`.
 
@@ -203,22 +204,73 @@ plus JWT issuance, in [`AUTH_API.md`](AUTH_API.md)).
 ### Devices & Garmin keys
 
 `devices` is the same `device_id` → `patient_id` registry
-(`01_schema.sql:56-61`, `api/db.py:118-127`; one patient may own several
+(`01_schema.sql:56-61`, `api/db.py:120-129`; one patient may own several
 devices). `POST /devices/bind` refuses cross-patient rebinds with 409
-(`api/db.py:423-466`), `GET /devices` lists only the caller's rows
-oldest-first (`api/db.py:469-482`), and `DELETE /devices/{device_id}` removes
-a caller-owned row — deleting the caller's derived `garmin-<patient_uuid>` row
-also deletes their `garmin_keys` row in the same transaction
-(`api/main.py:514-528`, `api/db.py:485-509`). `PUT /garmin/key` auto-binds the
-caller's `garmin-<patient_uuid>` device (`Garmin Connect`) so the watch is
-listed immediately; a conflicting row owned by another patient is left
-untouched and the key still saves (`api/main.py:505-511,560-587`). Ingest uses
-the registry as a cross-check only; the MQTT topic namespace identifies the
-patient (`docs/DATA_MODEL.md`).
+(`api/db.py:501-544`), `GET /devices` lists only the caller's rows
+oldest-first plus the additive `watches` grouping (`api/db.py:705-758`), and
+`DELETE /devices/{device_id}` removes a caller-owned row — deleting the
+caller's derived `garmin-<patient_uuid>` row also deletes their `garmin_keys`
+row in the same transaction, and deleting a Connect IQ device revokes its
+device tokens and prunes an emptied watch (`api/main.py:549-563`,
+`api/db.py:804-832`). `PUT /garmin/key` auto-binds the caller's
+`garmin-<patient_uuid>` device (`Garmin Connect`) so the watch is listed
+immediately and attaches it as a `garmin_connect` watch source; a conflicting
+row owned by another patient is left untouched and the key still saves
+(`api/main.py:612-641`). Ingest uses the registry as a cross-check only; the
+MQTT topic namespace identifies the patient (`docs/DATA_MODEL.md`).
 
-`garmin_keys` is the one additive pilot table for per-patient Garmin Personal
-API keys (`postgres/init/01_schema.sql:140-155`; mirror migration in
-`api/db.py:128-143` with `CREATE TABLE IF NOT EXISTS`, so existing databases
+### Unified watch / source model and Connect IQ pairing
+
+Four additive tables (`postgres/init/01_schema.sql:63-84,180-207`; mirrored
+with `CREATE TABLE IF NOT EXISTS` in `api/db.py:130-155,173-206` so existing
+databases upgrade on API start). `devices` keeps its exact shape and
+`ingest/` is untouched — `watches`/`watch_sources` are read/written only by
+the API.
+
+| Table | Columns / keys | Notes |
+|---|---|---|
+| `watches` | `watch_id` UUID PK default `uuid_generate_v4()`, `patient_id` UUID NOT NULL FK `users(user_id)` `ON DELETE CASCADE`, `display_name` VARCHAR(100), `created_at` TIMESTAMPTZ | One row per physical watch; `idx_watches_patient` on `patient_id` (`01_schema.sql:74`). `display_name` stays NULL unless the patient supplies one at pairing (the app renders “My watch”). |
+| `watch_sources` | `watch_id` UUID NOT NULL FK `watches(watch_id)` `ON DELETE CASCADE`, `kind` VARCHAR(20) NOT NULL `CHECK (kind IN ('garmin_connect', 'connect_iq'))`, `device_id` VARCHAR(100) NOT NULL **UNIQUE** FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ; PK `(watch_id, kind)` | One ingestion `device_id` per source kind per watch; deleting the `devices` row cascades the source row. |
+| `ciq_pairing_requests` | `request_id` UUID PK default `uuid_generate_v4()`, `code_hash` CHAR(64) NOT NULL UNIQUE, `device_id` VARCHAR(100) NOT NULL UNIQUE, `status` VARCHAR(16) NOT NULL default `'pending'` `CHECK (status IN ('pending', 'confirmed', 'consumed'))`, `patient_id` UUID FK `users(user_id)` `ON DELETE CASCADE`, `created_at`, `expires_at` NOT NULL, `confirmed_at`, `consumed_at` | Only `SHA-256(code)` is stored; `device_id` is the reserved `ciq-<uuid4>` (the `devices` row is created at confirm). `idx_ciq_pairing_expires` on `expires_at` (`01_schema.sql:196-197`); expired pending rows are pruned opportunistically when a new code is minted (`api/db.py:850-898`). |
+| `ciq_device_tokens` | `token_hash` CHAR(64) PK, `device_id` VARCHAR(100) NOT NULL UNIQUE FK `devices(device_id)` `ON DELETE CASCADE`, `created_at` TIMESTAMPTZ, `last_used_at` TIMESTAMPTZ, `revoked_at` TIMESTAMPTZ | One long-lived device-scoped token per device (`smon_ciq_v1_…`, stored only as SHA-256 hex); lookup touches `last_used_at` and requires a live `devices` row and `revoked_at IS NULL` (`api/db.py:1073-1091`). |
+
+**Backfill (idempotent, runs on every API start after DDL).**
+`ensure_setup()` calls `_backfill_watches` (`api/db.py:156,629-665`), which
+takes transaction-scoped advisory locks and only touches `devices` rows that
+have no `watch_sources` row yet:
+
+1. `devices.device_id LIKE 'garmin-%'` → attach as `garmin_connect` to the
+   patient's oldest watch lacking that source, else create a watch;
+2. the known legacy CIQ id `venu3-ciq-001` → attach as `connect_iq` the same
+   way (Garmin rows are processed first, so a patient holding both gets one
+   watch with two sources);
+3. every other pre-existing row (`sleepband-001`, `venu3-001`, custom binds)
+   stays unmapped — the app renders them under “Other devices”;
+4. re-running startup is a no-op (NOT EXISTS + unique keys).
+
+**Attach / detach paths.** `PUT /garmin/key` calls
+`ensure_watch_source(patient_id, "garmin_connect", garmin-<uuid>)`
+(`api/main.py:633-635`, `api/db.py:688-702`); `POST /ciq/pair/confirm`
+creates the `devices` row (display name `Connect IQ`), the `connect_iq`
+source and the watch atomically (`api/db.py:924-1009`); `DELETE
+/devices/{device_id}` deletes the device's CIQ token rows and prunes any
+watch left with no sources (`api/db.py:804-832,768-779`). `POST /devices/bind`
+still creates a flat `devices` row with no watch source. The new pairing flow
+never mints `venu3-ciq-001`: each pairing request reserves a unique
+`ciq-<uuid4>` (`api/db.py:850-898`); the old id remains only as a legacy
+staging backfill/fallback.
+
+**Queries stay additive.** `GET /devices` returns the flat `devices` array
+unchanged plus `watches` (`api/main.py:527-537`); `GET /patients` keeps every
+existing roster field including flat `devices` and adds per-patient `watches`
+(`api/db.py:1269-1292,1330`). `ingest/db.py:ensure_registry()` and
+`ingest/worker.py` attribution are unchanged — `devices` remains the flat
+attribution map, and `watches`/`watch_sources` are API-only presentation
+grouping.
+
+`garmin_keys` is the pilot table for per-patient Garmin Personal API keys
+(`postgres/init/01_schema.sql:167-178`; mirror migration in
+`api/db.py:157-172` with `CREATE TABLE IF NOT EXISTS`, so existing databases
 upgrade on API start):
 
 | Column | Type | Notes |
@@ -230,15 +282,15 @@ upgrade on API start):
 | `status` | VARCHAR(16) NOT NULL, default `'active'` | `CHECK (status IN ('active', 'invalid'))` — `invalid` only after HTTP 401/403 from Garmin; re-saving the key resets to `active` |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last key save |
 | `last_fetch_at` / `last_fetch_night` | TIMESTAMPTZ / DATE | Last nightly job attempt and its sleep calendar date |
-| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:512-547`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:135-150,270-286,289-443`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`; `docs/DEMO_SETUP.md` §6.2). The three morning `--all` retries select only due rows via `list_due_keys(night)` (`status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`; `garmin/patient_job.py:70-71,207-223,607-608`): rows already `ok` for that night are skipped, `no_data`/failures/other nights retry, and an empty due set prints `no due garmin_keys rows for <night> — nothing to do` exit 0 (`:613-618`). |
+| `last_fetch_status` | VARCHAR(120) | Bounded code: `queued` (set on save/re-save by `PUT /garmin/key`, `api/db.py:1108-1143`), then `ok`, `no_data`, `auth_failed`, `rate_limited`, `adapter_refused:<Class>`, `publish_failed` (`garmin/patient_job.py:135-150,270-286,289-443`). The every-minute host worker consumes `queued` via `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`; `docs/DEMO_SETUP.md` §6.2). The three morning `--all` retries select only due rows via `list_due_keys(night)` (`status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')`; `garmin/patient_job.py:70-71,207-223,607-608`): rows already `ok` for that night are skipped, `no_data`/failures/other nights retry, and an empty due set prints `no due garmin_keys rows for <night> — nothing to do` exit 0 (`:613-618`). |
 
 The API's `/garmin/key|status` endpoints are patient-only and return only
-`key_last4` + status fields (`api/main.py:560-608`, `api/db.py:512-600`); the
+`key_last4` + status fields (`api/main.py:612-651`, `api/db.py:1108-1207`); the
 plaintext key exists only inside the PUT request (encrypted immediately) and
 inside the nightly host job (decrypted in memory just before the token
 exchange, `garmin/patient_job.py:116-132`). Secrets env names:
 `MQTT_AUTH_SECRET` and `GARMIN_KEY_ENC_KEY` (`api/config.py:41-47`,
-`.env.example:42-46,81-84`).
+`.env.example:45-49,89-92`).
 
 ---
 
@@ -434,9 +486,9 @@ of urgent data under an unreliable consumer.
 | `ingest/worker.py` | new | MQTT → Postgres ingest worker |
 | `ingest/db.py` | new | Idempotent Postgres access layer |
 | `ingest/requirements.txt` | new | `paho-mqtt`, `psycopg2-binary`, `python-dotenv` |
-| `postgres/init/01_schema.sql` | modified | `seq`, `published_at`, unique keys, delivery columns |
+| `postgres/init/01_schema.sql` | modified | `seq`, `published_at`, unique keys, delivery columns; additive `watches`/`watch_sources`/`ciq_pairing_requests`/`ciq_device_tokens` |
 | `publisher/publisher.py` | modified | Session lifecycle, `seq`/`publishedAt`, VERSION2, LWT |
-| `api/` | new | Auth backend: `main.py` (FastAPI), `db.py` (users access + seeding), `security.py` (bcrypt + JWT), `config.py` (env) |
+| `api/` | new | Auth backend: `main.py` (FastAPI), `ciq.py` (Connect IQ bridge + pairing), `db.py` (users/devices/watches/pairing access + seeding), `security.py` (bcrypt + JWT), `config.py` (env) |
 | `.gitignore` | modified | `.venv-dev/`, `__pycache__/`, `*.py[cod]` |
 
 ---

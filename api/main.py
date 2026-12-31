@@ -34,6 +34,9 @@ Endpoints:
     GET  /admin/qos-sessions  → recent QoS delivery stats (admin) | 401 | 403
     POST /ciq/reading         → watch row → classify + MQTT publish | 401 | 403 | 422 | 429 | 503
     POST /ciq/session         → watch session start/end → MQTT publish | 401 | 403 | 422 | 503
+    POST /ciq/pair/request    → watch requests a pairing code (no auth) | 422 | 429
+    POST /ciq/pair/claim      → watch polls/claims its device token | 404 | 410 | 422 | 429
+    POST /ciq/pair/confirm    → patient confirms a watch pairing code | 401 | 403 | 404 | 409 | 410 | 422 | 429
 
 Login flow: bcrypt-verify against users.password_hash, then issue a HS256
 JWT (12h). The password hash never leaves the server. /auth/google is
@@ -72,6 +75,7 @@ from api.db import (
     delete_garmin_key,
     delete_user,
     ensure_setup,
+    ensure_watch_source,
     find_user_by_pairing_code,
     get_doctor_of_patient,
     get_garmin_key_status,
@@ -85,6 +89,7 @@ from api.db import (
     list_doctor_patients,
     list_recent_qos_sessions,
     list_users,
+    list_watches,
     unlink_doctor,
     update_user_name,
     update_user_password,
@@ -524,11 +529,15 @@ def bind_my_device(req: BindDeviceRequest, authorization: str = Header(default="
 
 @app.get("/devices")
 def list_my_devices(authorization: str = Header(default="")):
-    """List the devices bound to the calling patient."""
+    """List the calling patient's bound devices and unified watch groups."""
     claims = require_bearer(authorization)
     if claims.get("role") != "patient":
         raise HTTPException(status_code=403, detail="Only patients list their devices")
-    return {"devices": list_devices(str(claims["sub"]))}
+    patient_id = str(claims["sub"])
+    return {
+        "devices": list_devices(patient_id),
+        "watches": list_watches(patient_id),
+    }
 
 
 _GARMIN_DEVICE_PREFIX = "garmin-"
@@ -624,7 +633,9 @@ def save_garmin_key(req: GarminKeyRequest, authorization: str = Header(default="
     )
     # Auto-register the Garmin device row before the nightly job runs; a row
     # owned by another patient is left untouched and the key still saves.
-    bind_device(patient_id, _garmin_device_id(patient_id), _GARMIN_DEVICE_DISPLAY_NAME)
+    garmin_device_id = _garmin_device_id(patient_id)
+    if bind_device(patient_id, garmin_device_id, _GARMIN_DEVICE_DISPLAY_NAME):
+        ensure_watch_source(patient_id, "garmin_connect", garmin_device_id)
     return {
         "configured": True,
         "key_last4": row["key_last4"],

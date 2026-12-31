@@ -22,6 +22,7 @@ import {
   fetchGarminStatus,
   saveGarminKey,
   deleteGarminKey,
+  confirmCiqPairing,
 } from '../auth/apiAuth';
 
 // Mirrors the last known doctor so the card paints on remounts; a successful
@@ -110,8 +111,62 @@ function DeviceRow({ device, removing, removeDisabled, error, onRemove }) {
   );
 }
 
+function WatchSourceRow({
+  source, garminStatus, removing, removeDisabled, error, onRemove,
+}) {
+  const isGarmin = source.kind === 'garmin_connect';
+  const label = isGarmin
+    ? 'Garmin Connect — nightly recorded'
+    : source.kind === 'connect_iq'
+      ? 'Connect IQ — live relay'
+      : source.kind;
+  const garminConfigured = isGarmin && garminStatus && garminStatus.configured;
+  return (
+    <View style={styles.deviceRow}>
+      <View style={styles.deviceIcon}>
+        <MaterialCommunityIcons
+          name={isGarmin ? 'watch-variant' : 'access-point'}
+          size={22}
+          color="#818cf8"
+        />
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={styles.deviceName}>{label}</Text>
+        <Text style={styles.deviceMeta}>
+          {source.device_id}
+          {garminConfigured && (
+            <>
+              {' · '}
+              <Text style={{ color: garminFetchStatusColor(garminStatus.last_fetch_status) }}>
+                {formatGarminFetchStatus(garminStatus.last_fetch_status)}
+              </Text>
+            </>
+          )}
+        </Text>
+        {!!error && (
+          <View style={styles.rowError}>
+            <MaterialCommunityIcons name="alert-circle-outline" size={12} color="#f87171" />
+            <Text style={styles.rowErrorText}>{error}</Text>
+          </View>
+        )}
+      </View>
+      <TouchableOpacity
+        style={[styles.rowRemoveButton, removeDisabled && styles.buttonDisabled]}
+        onPress={() => onRemove(source.device_id)}
+        disabled={removeDisabled}
+        activeOpacity={0.8}
+      >
+        {removing
+          ? <ActivityIndicator size="small" color="#f87171" />
+          : <Text style={styles.rowRemoveText}>Remove</Text>}
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 export default function DeviceScreen() {
   const [devices, setDevices]     = useState([]);
+  const [watches, setWatches]     = useState([]);
   const [devicesLoaded, setDevicesLoaded] = useState(false);
   const [loading, setLoading]     = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -123,8 +178,9 @@ export default function DeviceScreen() {
   const [deviceId, setDeviceId]       = useState('');
   const [displayName, setDisplayName] = useState('');
   const [pairCode, setPairCode]       = useState('');
+  const [ciqCode, setCiqCode]         = useState('');
   const [linkedDoctor, setLinkedDoctor] = useState(null);
-  const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | 'unlink' | ''
+  const [formBusy, setFormBusy]       = useState(''); // 'bind' | 'link' | 'unlink' | 'ciq' | ''
 
   const [garminStatus, setGarminStatus] = useState(null);
   const [garminLoading, setGarminLoading] = useState(true);
@@ -138,8 +194,9 @@ export default function DeviceScreen() {
     if (!silent) setError('');
     if (silent) setRefreshing(true); else setLoading(true);
     try {
-      const list = await fetchDevices();
+      const { devices: list, watches: watchList } = await fetchDevices();
       setDevices(list);
+      setWatches(watchList);
       setDevicesLoaded(true);
       setRemoveErrors({});
       setError('');
@@ -210,6 +267,28 @@ export default function DeviceScreen() {
     }
   }
 
+  async function handlePairCiq() {
+    setError('');
+    setNotice('');
+    const code = ciqCode.trim();
+    if (!code) {
+      setError('Enter the pairing code shown on the watch');
+      return;
+    }
+    setFormBusy('ciq');
+    try {
+      await confirmCiqPairing(code);
+      setCiqCode('');
+      setNotice('Watch paired — waiting for the watch to claim');
+      await load({ silent: true });
+    } catch (err) {
+      // 404/409/410/429 surface verbatim.
+      setError(err.message || 'Could not pair watch');
+    } finally {
+      setFormBusy('');
+    }
+  }
+
   async function handleLink() {
     setError('');
     setNotice('');
@@ -270,7 +349,7 @@ export default function DeviceScreen() {
       setGarminKey('');
       setGarminExpiry('');
       setGarminNotice('Garmin key saved');
-      // PUT /garmin/key auto-creates the Garmin device; reload so cards hide.
+      // Reload so the watch card picks up the newly attached Garmin source.
       await load({ silent: true });
       await loadGarminStatus({ silent: true });
     } catch (err) {
@@ -335,8 +414,14 @@ export default function DeviceScreen() {
     );
   }
 
-  // Option cards only when the API confirmed an empty device list.
-  const showConnectOptions = devicesLoaded && devices.length === 0;
+  // Connect cards stay available once devices loaded, even when a watch exists.
+  const showConnectOptions = devicesLoaded;
+  const hasWatches = watches.length > 0;
+  const watchDeviceIds = new Set();
+  watches.forEach(w => (w.sources || []).forEach(s => watchDeviceIds.add(s.device_id)));
+  const otherDevices = hasWatches
+    ? devices.filter(d => !watchDeviceIds.has(d.device_id))
+    : devices;
 
   return (
     <ScrollView
@@ -429,38 +514,78 @@ export default function DeviceScreen() {
         )}
       </View>
 
-      {/* ── Bound devices ── */}
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>My Devices</Text>
-        {devices.length === 0 ? (
-          <View style={styles.emptyWrap}>
-            <MaterialCommunityIcons
-              name={devicesLoaded ? 'watch-off' : 'alert-circle-outline'}
-              size={30}
-              color="#333"
-            />
-            <Text style={styles.emptyText}>
-              {devicesLoaded ? 'No watch connected' : 'Devices unavailable'}
-            </Text>
-            <Text style={styles.emptyHint}>
-              {devicesLoaded
-                ? 'Connect a watch using one of the options below.'
-                : 'Pull to refresh to try loading your devices again.'}
-            </Text>
-          </View>
-        ) : (
-          devices.map(d => (
-            <DeviceRow
-              key={d.device_id}
-              device={d}
-              removing={removingId === d.device_id}
-              removeDisabled={removingId !== ''}
-              error={removeErrors[d.device_id]}
-              onRemove={handleRemoveDevice}
-            />
-          ))
-        )}
-      </View>
+      {/* ── Unified watch cards, else legacy flat device list ── */}
+      {hasWatches ? (
+        <>
+          {watches.map(watch => (
+            <View key={watch.watch_id} style={styles.card}>
+              <Text style={styles.cardTitle}>{watch.display_name || 'My watch'}</Text>
+              {(watch.sources || []).length === 0 ? (
+                <Text style={styles.cardHint}>No sources attached to this watch.</Text>
+              ) : (
+                watch.sources.map(source => (
+                  <WatchSourceRow
+                    key={`${watch.watch_id}-${source.kind}`}
+                    source={source}
+                    garminStatus={garminStatus}
+                    removing={removingId === source.device_id}
+                    removeDisabled={removingId !== ''}
+                    error={removeErrors[source.device_id]}
+                    onRemove={handleRemoveDevice}
+                  />
+                ))
+              )}
+            </View>
+          ))}
+          {otherDevices.length > 0 && (
+            <View style={styles.card}>
+              <Text style={styles.cardTitle}>Other devices</Text>
+              {otherDevices.map(d => (
+                <DeviceRow
+                  key={d.device_id}
+                  device={d}
+                  removing={removingId === d.device_id}
+                  removeDisabled={removingId !== ''}
+                  error={removeErrors[d.device_id]}
+                  onRemove={handleRemoveDevice}
+                />
+              ))}
+            </View>
+          )}
+        </>
+      ) : (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>My Devices</Text>
+          {devices.length === 0 ? (
+            <View style={styles.emptyWrap}>
+              <MaterialCommunityIcons
+                name={devicesLoaded ? 'watch-off' : 'alert-circle-outline'}
+                size={30}
+                color="#333"
+              />
+              <Text style={styles.emptyText}>
+                {devicesLoaded ? 'No watch connected' : 'Devices unavailable'}
+              </Text>
+              <Text style={styles.emptyHint}>
+                {devicesLoaded
+                  ? 'Connect a watch using one of the options below.'
+                  : 'Pull to refresh to try loading your devices again.'}
+              </Text>
+            </View>
+          ) : (
+            devices.map(d => (
+              <DeviceRow
+                key={d.device_id}
+                device={d}
+                removing={removingId === d.device_id}
+                removeDisabled={removingId !== ''}
+                error={removeErrors[d.device_id]}
+                onRemove={handleRemoveDevice}
+              />
+            ))
+          )}
+        </View>
+      )}
 
       {showConnectOptions && (
         <>
@@ -598,6 +723,40 @@ export default function DeviceScreen() {
                   : <Text style={styles.removeButtonText}>Remove</Text>}
               </TouchableOpacity>
             </View>
+          </View>
+
+          {/* ── Connect IQ watch pairing ── */}
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Add Connect IQ watch</Text>
+            <Text style={styles.cardHint}>
+              Open Sleep Collector on the watch and enter the code shown on its screen.
+            </Text>
+            <View style={styles.inputGroup}>
+              <Text style={styles.label}>Pairing code</Text>
+              <View style={styles.inputWrap}>
+                <MaterialCommunityIcons name="key-outline" size={18} color="#555" style={styles.inputIcon} />
+                <TextInput
+                  style={styles.input}
+                  placeholder="XXXX-XXXX"
+                  placeholderTextColor="#444"
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  value={ciqCode}
+                  onChangeText={setCiqCode}
+                  editable={formBusy === ''}
+                />
+              </View>
+            </View>
+            <TouchableOpacity
+              style={[styles.button, formBusy === 'ciq' && styles.buttonDisabled]}
+              onPress={handlePairCiq}
+              disabled={formBusy !== ''}
+              activeOpacity={0.8}
+            >
+              {formBusy === 'ciq'
+                ? <ActivityIndicator color="#fff" size="small" />
+                : <Text style={styles.buttonText}>Pair watch</Text>}
+            </TouchableOpacity>
           </View>
 
           {/* ── Bind form ── */}

@@ -60,6 +60,29 @@ CREATE TABLE devices (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- ── Unified watch / source model ───────────────────────────────
+-- One physical watch per patient; each ingestion device_id attaches to
+-- a watch as a source kind. `devices` stays the flat attribution map the
+-- ingest worker resolves.
+CREATE TABLE IF NOT EXISTS watches (
+    watch_id     UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    patient_id   UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    display_name VARCHAR(100),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_watches_patient ON watches (patient_id);
+
+CREATE TABLE IF NOT EXISTS watch_sources (
+    watch_id   UUID NOT NULL REFERENCES watches(watch_id) ON DELETE CASCADE,
+    kind       VARCHAR(20) NOT NULL
+               CHECK (kind IN ('garmin_connect', 'connect_iq')),
+    device_id  VARCHAR(100) NOT NULL UNIQUE
+               REFERENCES devices(device_id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (watch_id, kind)
+);
+
 -- ── Sleep sessions ─────────────────────────────────────────────
 CREATE TABLE sessions (
     session_id  UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -152,6 +175,35 @@ CREATE TABLE IF NOT EXISTS garmin_keys (
     last_fetch_at     TIMESTAMPTZ,
     last_fetch_night  DATE,
     last_fetch_status VARCHAR(120)                    -- bounded code, e.g. ok | no_data | auth_failed
+);
+
+-- ── Connect IQ pairing requests + device tokens ───────────────
+-- Watch pairing stores only the SHA-256 hash of the displayed code;
+-- device_id is reserved here and becomes a devices row on confirm.
+CREATE TABLE IF NOT EXISTS ciq_pairing_requests (
+    request_id   UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    code_hash    CHAR(64) NOT NULL UNIQUE,
+    device_id    VARCHAR(100) NOT NULL UNIQUE,
+    status       VARCHAR(16) NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'confirmed', 'consumed')),
+    patient_id   UUID REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at   TIMESTAMPTZ NOT NULL,
+    confirmed_at TIMESTAMPTZ,
+    consumed_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_ciq_pairing_expires
+    ON ciq_pairing_requests (expires_at);
+
+-- Long-lived device-scoped tokens (only SHA-256 stored), one per device.
+CREATE TABLE IF NOT EXISTS ciq_device_tokens (
+    token_hash   CHAR(64) PRIMARY KEY,
+    device_id    VARCHAR(100) NOT NULL UNIQUE
+                 REFERENCES devices(device_id) ON DELETE CASCADE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_used_at TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ
 );
 
 -- ── Seed data for local development ───────────────────────────

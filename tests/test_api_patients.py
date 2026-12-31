@@ -218,9 +218,10 @@ def test_roster_shows_linked_patient_with_data_and_zero_data_patient(roster_pg):
     assert set(by_id) == {patient_a, patient_b}
 
     pa = by_id[patient_a]
-    assert set(pa) == {"id", "email", "name", "devices", "last_reading", "last_session",
-                       "age", "weight", "height", "medicalHistory"}
+    assert set(pa) == {"id", "email", "name", "devices", "watches", "last_reading",
+                       "last_session", "age", "weight", "height", "medicalHistory"}
     assert pa["devices"] == [{"device_id": device_id, "display_name": "Ali's watch"}]
+    assert pa["watches"] == []
     assert set(pa["last_reading"]) == {"ts", "spo2", "heart_rate"}
     # latest by ts wins over the older reading
     assert pa["last_reading"]["spo2"] == 97.0
@@ -246,6 +247,39 @@ def test_roster_shows_linked_patient_with_data_and_zero_data_patient(roster_pg):
     assert pb["weight"] is None
     assert pb["height"] is None
     assert pb["medicalHistory"] == []
+
+
+def test_roster_includes_additive_watches_without_changing_devices(roster_pg):
+    doc_headers, doctor_id, _ = register_and_login(roster_pg, "doctor")
+    _, patient_id, _ = register_and_login(roster_pg, "patient")
+    link(roster_pg, doctor_id, patient_id)
+
+    garmin_device = bind_device(roster_pg, patient_id, "Garmin Connect")
+    watch_id = api.db.ensure_watch_source(patient_id, "garmin_connect", garmin_device)
+    assert watch_id is not None
+    roster_pg.execute(
+        "UPDATE watches SET display_name = %s WHERE watch_id = %s::uuid",
+        ("My watch", watch_id),
+    )
+    legacy_device = bind_device(roster_pg, patient_id, "Legacy band")
+
+    r = roster(doc_headers)
+    assert r.status_code == 200
+    entry = next(p for p in r.json()["patients"] if p["id"] == patient_id)
+    assert [d["device_id"] for d in entry["devices"]] == [garmin_device, legacy_device]
+    assert len(entry["watches"]) == 1
+    watch = entry["watches"][0]
+    assert set(watch) == {"watch_id", "display_name", "created_at", "sources"}
+    assert watch["watch_id"] == watch_id
+    assert watch["display_name"] == "My watch"
+    assert watch["created_at"]
+    assert len(watch["sources"]) == 1
+    source = watch["sources"][0]
+    assert set(source) == {"kind", "device_id", "display_name", "created_at"}
+    assert source["kind"] == "garmin_connect"
+    assert source["device_id"] == garmin_device
+    assert source["display_name"] == "Garmin Connect"
+    assert source["created_at"]
 
 
 def test_ensure_setup_idempotent(roster_pg):

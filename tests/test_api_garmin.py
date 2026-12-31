@@ -219,6 +219,95 @@ def test_put_auto_registers_garmin_device(pg, garmin_key):
     assert len(client.get("/devices", headers=_auth(token)).json()["devices"]) == 1
 
 
+def test_put_attaches_garmin_source_creating_watch(pg, garmin_key):
+    patient_id, token = _make_user(pg, "patient")
+    first = client.put(
+        "/garmin/key", json={"api_key": "garmin-watch-key-1111"}, headers=_auth(token)
+    )
+    assert first.status_code == 200
+    assert set(first.json()) == {"configured", "key_last4", "expires_on", "updated_at"}
+
+    body = client.get("/devices", headers=_auth(token)).json()
+    assert len(body["watches"]) == 1
+    watch = body["watches"][0]
+    assert watch["display_name"] is None
+    assert watch["sources"] == [{
+        "kind": "garmin_connect",
+        "device_id": f"garmin-{patient_id}",
+        "display_name": "Garmin Connect",
+        "created_at": watch["sources"][0]["created_at"],
+    }]
+
+    again = client.put(
+        "/garmin/key", json={"api_key": "garmin-watch-key-2222"}, headers=_auth(token)
+    )
+    assert again.status_code == 200
+    after = client.get("/devices", headers=_auth(token)).json()
+    assert len(after["watches"]) == 1
+    assert after["watches"][0]["watch_id"] == watch["watch_id"]
+    assert len(after["watches"][0]["sources"]) == 1
+
+
+def test_put_attaches_garmin_source_to_existing_ciq_watch(pg, garmin_key):
+    patient_id, token = _make_user(pg, "patient")
+    ciq_id = f"ciq-test-{patient_id[:8]}"
+    assert client.post(
+        "/devices/bind", json={"device_id": ciq_id, "display_name": "CIQ"},
+        headers=_auth(token),
+    ).status_code == 200
+    watch_id = api.db.ensure_watch_source(patient_id, "connect_iq", ciq_id)
+    assert watch_id is not None
+
+    r = client.put(
+        "/garmin/key", json={"api_key": "sole-watch-key-3333"}, headers=_auth(token)
+    )
+    assert r.status_code == 200
+    watches = client.get("/devices", headers=_auth(token)).json()["watches"]
+    assert len(watches) == 1
+    assert watches[0]["watch_id"] == watch_id
+    assert [s["kind"] for s in watches[0]["sources"]] == [
+        "connect_iq", "garmin_connect",
+    ]
+    assert {s["device_id"] for s in watches[0]["sources"]} == {
+        ciq_id, f"garmin-{patient_id}",
+    }
+
+
+def test_put_attaches_garmin_source_to_oldest_watch_without_it(pg, garmin_key):
+    patient_id, token = _make_user(pg, "patient")
+    headers = _auth(token)
+    ciq_a = f"ciq-a-{patient_id[:8]}"
+    ciq_b = f"ciq-b-{patient_id[:8]}"
+    for ciq_id in (ciq_a, ciq_b):
+        assert client.post(
+            "/devices/bind", json={"device_id": ciq_id}, headers=headers
+        ).status_code == 200
+    first_watch = api.db.create_watch(patient_id, "First watch")
+    second_watch = api.db.create_watch(patient_id, "Second watch")
+    pg.execute(
+        "INSERT INTO watch_sources (watch_id, kind, device_id) "
+        "VALUES (%s::uuid, 'connect_iq', %s)",
+        (first_watch["watch_id"], ciq_a),
+    )
+    pg.execute(
+        "INSERT INTO watch_sources (watch_id, kind, device_id) "
+        "VALUES (%s::uuid, 'connect_iq', %s)",
+        (second_watch["watch_id"], ciq_b),
+    )
+
+    r = client.put(
+        "/garmin/key", json={"api_key": "multi-watch-key-4444"}, headers=headers
+    )
+    assert r.status_code == 200
+    garmin_id = f"garmin-{patient_id}"
+    assert pg.query(
+        "SELECT watch_id::text FROM watch_sources WHERE device_id = %s",
+        (garmin_id,),
+    ) == [(first_watch["watch_id"],)]
+    watches = client.get("/devices", headers=headers).json()["watches"]
+    assert len(watches) == 2
+
+
 def test_put_does_not_steal_conflicting_garmin_device(pg, garmin_key):
     patient_id, token = _make_user(pg, "patient")
     other_id, _ = _make_user(pg, "patient")
@@ -241,7 +330,9 @@ def test_put_does_not_steal_conflicting_garmin_device(pg, garmin_key):
         "SELECT patient_id::text, display_name FROM devices WHERE device_id = %s",
         (device_id,),
     ) == [(other_id, "Other Garmin")]
-    assert client.get("/devices", headers=_auth(token)).json()["devices"] == []
+    listed = client.get("/devices", headers=_auth(token)).json()
+    assert listed["devices"] == []
+    assert listed["watches"] == []
 
 
 @pytest.mark.parametrize("previous_status", ["ok", "auth_failed"])

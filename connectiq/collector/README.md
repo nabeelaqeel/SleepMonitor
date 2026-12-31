@@ -1,9 +1,11 @@
-# Connect IQ Stage 1 collector — Venu 3 live-source watch-app
+# Connect IQ collector — Venu 3 live-source watch-app (pairing + Stage 1)
 
 Monkey C foreground watch-app for **Stage 1** of
-[`docs/design/ciq-venu3-live-source.md`](../../docs/design/ciq-venu3-live-source.md).
-`connectiq/spike/` is the Stage 0 archive; this package (`connectiq/collector/`)
-is the Stage 1 collector.
+[`docs/design/ciq-venu3-live-source.md`](../../docs/design/ciq-venu3-live-source.md),
+plus the in-app pairing state machine from
+[`docs/design/ciq-in-app-onboarding-and-unified-devices.md`](../../docs/design/ciq-in-app-onboarding-and-unified-devices.md)
+(§5.5). `connectiq/spike/` is the Stage 0 archive; this package
+(`connectiq/collector/`) is the Stage 1 collector.
 
 What it does:
 
@@ -40,15 +42,30 @@ What it does:
   Dictionary parameters / JSON Content-Type header transport and
   retry/backoff queue as rows; `sessionId` is the raw watch id, which the
   bridge maps to the UUID stored in `sessions.session_id`.
-- Token (optional, Stage 2 auth placeholder) comes from the `token` app
-  property and is persisted in `Application.Storage` when it changes; when
-  non-empty it is added to the row and session payload Dictionaries as a
-  `"token"` key (serialized in the JSON body).
+- Pairing state machine (in-app onboarding): boots into **COLLECTING** when a
+  token, device id **and endpoint** are all present (`Application.Storage`
+  `ciq_*` keys first, else the legacy `.SET` app properties; `sessionEndpoint`
+  stays optional); any missing piece → **PAIR_REQUEST** → POST
+  `<apiBase>/ciq/pair/request` (retry 30 s on failure) → **PAIR_WAIT** shows
+  the code `XXXX-XXXX` + countdown and polls `<apiBase>/ciq/pair/claim` every
+  5 s (202 pending; 429 honors `retryAfterSeconds`; 404/410 or local expiry
+  requests a new code). A claimed response persists `ciq_token`,
+  `ciq_device_id`, `ciq_endpoint`, `ciq_session_endpoint` and starts
+  collecting. Any upload `401` clears the `ciq_*` Storage keys + pending queue
+  and re-enters pairing (`PAIRREVOKE`).
+- Token/auth: the paired flow holds the claimed device-scoped token
+  (`smon_ciq_v1_…`, returned once) and device id (`ciq-<uuid4>`); it is added
+  to the row and session payload Dictionaries as a `"token"` key (serialized
+  in the JSON body). Legacy `.SET` provisioning (`token` = 12 h patient JWT,
+  `deviceId` = `venu3-ciq-001`) still works as a per-key fallback when the
+  matching `ciq_*` Storage key is empty. **No `"token"` Storage mirror**
+  anymore — only the four `ciq_*` Storage keys are written/read.
 
 **Transport honesty:** the watch never speaks MQTT. The only network path is
 `makeWebRequest` (HTTPS, one at a time) through the phone; this leg is outside
 the MQTT QoS evaluation. Rows are a live vitals relay into the existing
-pipeline (Stage 2 bridge).
+pipeline (Stage 2 bridge). Pairing changes only how the watch obtains
+credentials — no transport claim changes.
 
 ## Files
 
@@ -57,9 +74,9 @@ pipeline (Stage 2 bridge).
 | `manifest.xml` | Watch-app manifest: `venu3`, `minSdkVersion 3.2.0`, permissions `Sensor`, `SensorHistory`, `Communications`, new app id, entry `CollectorApp`. |
 | `monkey.jungle` | Build config: manifest, strict typecheck, `source/` + `resources/`. |
 | `source/CollectorApp.mc` | `AppBase`: logs `COLLECTOR start`, guard-enables onboard HR (`Sensor.enableSensorType(Sensor.SENSOR_ONBOARD_HEARTRATE)`), registers the sensor-data listener (`:period => 1`, `:heartBeatIntervals => {:enabled => true}`, `:accelerometer => {:enabled => true, :sampleRate => 25}`), forwards callbacks; `onStop` calls the session-end flush and unregisters. |
-| `source/CollectorView.mc` | 1-min aggregation, row/session payload Dictionaries, SpO2 history read, pending queue, sequential uploader (parameters Dictionary + JSON `Content-Type` header) with retry, 30-s timer tick, foreground UI, compact device-log lines. |
+| `source/CollectorView.mc` | Pairing state machine (COLLECTING / PAIR_REQUEST / PAIR_WAIT, `ciq_*` Storage keys vs legacy property fallback, 401 → re-pair), 1-min aggregation, row/session payload Dictionaries, SpO2 history read, pending queue, sequential uploader (parameters Dictionary + JSON `Content-Type` header) with retry, 30-s collecting timer / 1-s pairing timer, foreground UI (collecting + pairing screens), compact device-log lines. |
 | `source/CollectorDelegate.mc` | `BehaviorDelegate`: `onSelect` (upper-right short press / screen tap on Venu 3) triggers an immediate flush attempt; default Back exits. |
-| `resources/resources.xml` | App properties `endpoint` (default `https://postman-echo.com/post`), `sessionEndpoint` (default empty = session events off), `token` (default empty) and `deviceId` (default `venu3-ciq-001`), app name, launcher icon, settings entries. |
+| `resources/resources.xml` | App properties `apiBase` (pairing API base URL, default empty), `endpoint` (default `https://postman-echo.com/post`, legacy), `sessionEndpoint` (default empty = session events off), `token` (default empty, legacy), `deviceId` (default now empty — pairing mints `ciq-<uuid4>`), app name, launcher icon, settings entries. |
 | `resources/images/launcher_icon.png` | Launcher icon (copy of the spike's icon). |
 
 ## 1. Build
@@ -105,20 +122,47 @@ The developer key is supplied with `-y` (the CIQ 9.3.1 jungle grammar has no
 
 ### App properties / settings
 
-- `endpoint` default is `https://postman-echo.com/post` for Stage 1 stub
-  testing. To capture rows, point it at an HTTPS echo/bin you control (plain
-  HTTP is unusable from the watch; the request is proxied via Garmin Connect
-  Mobile).
-- `sessionEndpoint` default is empty (session start/end events disabled). Set
-  it to `https://<host>/ciq/session` to have the collector emit the session
-  lifecycle events on the same queue as rows.
-- `token` default is empty (Stage 2 auth placeholder). When set non-empty it
-  is included in each row and session JSON as `"token":"..."` and persisted in
-  `Application.Storage` when changed. Never commit a token.
+- `apiBase` (default **empty**) is the pairing API base URL — the collector
+  calls `<apiBase>/ciq/pair/request` and `<apiBase>/ciq/pair/claim` (trailing
+  slash stripped; plain HTTP is unusable from the watch, it must be the
+  HTTPS host reachable through Garmin Connect Mobile). With `apiBase` empty
+  the watch shows `PAIR ERR` and logs `PAIRERR apiBase`, retrying every 30 s.
+  Set it via `deploy/ciq-provision.py --api-base URL` or the Garmin Connect
+  settings page. The claim response also returns `endpoint`/`sessionEndpoint`;
+  if those are absent the collector falls back to
+  `<apiBase>/ciq/reading` + `<apiBase>/ciq/session`.
+- `endpoint` default is `https://postman-echo.com/post` (legacy Stage 1 stub
+  testing; paired watches use the claimed endpoint instead). To capture legacy
+  rows, point it at an HTTPS echo/bin you control.
+- `sessionEndpoint` default is empty (legacy session start/end events
+  disabled). Paired watches use the claimed session endpoint. For legacy
+  provisioning set it to `https://<host>/ciq/session`.
+- `token` default is empty (legacy staging `.SET` provisioning: a 12 h
+  patient JWT). When non-empty and no `ciq_token` Storage key exists it is
+  included in each row and session JSON as `"token":"..."`. Never commit a
+  token. It is no longer mirrored into `Application.Storage`.
+- `deviceId` default is now **empty** (was `venu3-ciq-001`). The paired flow
+  uses the server-minted `ciq-<uuid4>` returned by the claim; `venu3-ciq-001`
+  is only the legacy staging value (`deploy/ciq-provision.py --device-id
+  venu3-ciq-001`) and is backfilled as a legacy source (`docs/DATABASE.md`).
+- **Boot precedence:** `Application.Storage` keys `ciq_token`,
+  `ciq_device_id`, `ciq_endpoint`, `ciq_session_endpoint` (written on a
+  successful claim) win over the app properties `token`, `deviceId`,
+  `endpoint`, `sessionEndpoint` (per-key fallback). Collecting starts only
+  when **token, deviceId and endpoint are all non-empty**; if any of the three
+  is missing the app enters pairing mode instead of stalling on rows with no
+  endpoint (`sessionEndpoint` remains optional).
 - App properties persist across sideload upgrades in
   `GARMIN/APPS/SETTINGS/SleepCollector.SET`; a changed default in
   `resources.xml` only applies after deleting that file (or setting the
-  property). Delete it if the old endpoint sticks.
+  property). **Moving an existing `.SET`-provisioned watch to pairing:**
+  delete `GARMIN/APPS/SETTINGS/SleepCollector.SET` (or clear its old
+  `venu3-ciq-001`/JWT values) and set `apiBase`, otherwise the persisted
+  legacy `token`+`deviceId` override the new empty defaults and the watch
+  keeps the legacy path. An upload `401` (expired/revoked legacy JWT) also
+  clears the in-memory credentials and enters pairing, but the `.SET` values
+  reload on the next launch until paired (paired `ciq_*` Storage keys then
+  take precedence).
 
 ## 3. Controls
 
@@ -131,8 +175,10 @@ The developer key is supplied with `-y` (the CIQ 9.3.1 jungle grammar has no
 
 ## 4. Stage 1 acceptance run (≥30 min foreground + tether-drop test)
 
-The watch must stay foreground (screen may dim) and on the wrist; do not
-switch apps or re-wake it manually. Phone must stay online for the upload
+The watch must already be collecting before this run: either paired in-app
+(§7, shows the pairing screen until the code is confirmed in SleepMonitor and
+claimed) or legacy `.SET`-provisioned. The watch must stay foreground (screen
+may dim) and on the wrist; do not switch apps or re-wake it manually. Phone must stay online for the upload
 leg. The default `postman-echo.com` echo returns 200 but does not keep rows;
 use an HTTPS bin/bridge endpoint you control if you need to inspect the
 received row JSON (keep raw payloads local-only — they contain biometrics).
@@ -205,30 +251,58 @@ sel flush
 - `WAITSPO2 t=<s>s` — skipped minute (no SpO2 sample ever read)
 - `DROP seq=<n>` — ring buffer full, oldest row dropped
 - `SESSIONEND sent=<n> pending=<n>`
+- `PAIRREQ exp=<seconds>` — pairing code received (server TTL, `expiresInSeconds`)
+- `PAIRCLM code=<c>` — claim poll result (`202` pending, `200` claimed,
+  `404`/`410` → new code, `429` rate-limited / polled too fast)
+- `PAIRED` — claimed credentials persisted; collecting starts
+- `PAIREXP` — code expired locally or claim returned `404`/`410`; new code
+- `PAIRREVOKE` — upload `401`: stored `ciq_*` credentials cleared, pending
+  rows dropped, pairing restarts
+- `PAIRERR apiBase` — `apiBase` property empty (retry 30 s);
+  `PAIRERR req=<c>` — pair-request failed (response code, `-1` network, retry
+  30 s); `PAIRERR claim=<c>` — claim network/non-200 error with 10 s → 30 s
+  backoff
+
+Pairing never logs the code or the token — only status/response codes.
+Pairing screen lines (`_drawPairing`, while not collecting):
+
+```
+SLEEP COLLECTOR
+PAIR WATCH
+CODE XXXX-XXXX      (CODE -- before the first code)
+expires M:SS        (--:-- before the first code)
+enter in app
+waiting...          (state line: waiting... | PAIR ERR | CODE EXPIRED)
+```
+
+The collecting screen is unchanged from the 7-line list above.
 
 Each row/session payload Dictionary is serialized by `makeWebRequest` to the
 JSON bodies below (`Content-Type: application/json`, sent via the `parameters`
 argument — see the CIQ 6.0.3 `:body` limitation above).
 
-Row JSON body (wire contract for Stage 2):
+Row JSON body (wire contract for Stage 2 / the bridge; shown for the paired
+flow with a server-minted `ciq-<uuid4>` device id and a device token):
 
 ```json
-{"sessionId":"ciq-<...>","deviceId":"venu3-ciq-001","seq":1,"elapsedSec":60,"spo2":96.0,"hr":62.4,"hrv":48.3,"motion":0.12,"event":"unlabeled"}
+{"sessionId":"ciq-<...>","deviceId":"ciq-<uuid4>","seq":1,"elapsedSec":60,"spo2":96.0,"hr":62.4,"hrv":48.3,"motion":0.12,"event":"unlabeled","token":"smon_ciq_v1_<43 chars>"}
 ```
 
-with `,"token":"<token>"` appended before the closing brace when the `token`
-property is non-empty.
+with `,"token":"<token>"` appended before the closing brace when the token is
+non-empty. The legacy `.SET` staging flow uses `deviceId=venu3-ciq-001` and a
+12 h patient JWT as `token` (transitional; the paired flow is the production
+path).
 
-Session event JSON bodies (wire contract for `/ciq/session`):
+Session event JSON bodies (wire contract for `/ciq/session`, paired flow):
 
 ```json
-{"sessionId":"ciq-<...>","deviceId":"venu3-ciq-001","event":"start"}
-{"sessionId":"ciq-<...>","deviceId":"venu3-ciq-001","event":"end","totalReadings":30}
+{"sessionId":"ciq-<...>","deviceId":"ciq-<uuid4>","event":"start","token":"smon_ciq_v1_<43 chars>"}
+{"sessionId":"ciq-<...>","deviceId":"ciq-<uuid4>","event":"end","totalReadings":30,"token":"smon_ciq_v1_<43 chars>"}
 ```
 
-with `,"token":"<token>"` appended before the closing brace when the `token`
-property is non-empty (`totalReadings` is rows produced this session). The
-bridge maps `sessionId` to a UUID and attaches `startedAt`/`endedAt`.
+with `,"token":"<token>"` appended before the closing brace when the token is
+non-empty (`totalReadings` is rows produced this session). The bridge maps
+`sessionId` to a UUID and attaches `startedAt`/`endedAt`.
 
 ## 5. Stage 1 acceptance checklist
 
@@ -271,38 +345,87 @@ Not yet verified on the physical watch:
   `content-length: 0`; do not reintroduce `:body` here. Confirm the bridge
   receives non-empty JSON rows on device.
 - SpO2 history `.data` unit/scale on-device (expected percent, e.g. 96.0).
+- **Pairing state machine on hardware (compile-tested only):** the pairing
+  changes compile clean with CIQ 9.3.1, but the pairing transport has not
+  been run on the physical watch yet — confirm `/ciq/pair/request` +
+  5 s `/ciq/pair/claim` polling through Garmin Connect Mobile, the
+  `PAIRREQ` → `PAIRCLM code=202` → `PAIRCLM code=200` → `PAIRED` log sequence,
+  the `401` → `PAIRREVOKE` re-pair path, and `PAIRERR apiBase` when the
+  property is empty.
+- **Pairing screen legibility:** the pairing lines (`PAIR WATCH`,
+  `CODE XXXX-XXXX`, `expires M:SS`, `enter in app`, state line) use the same
+  `FONT_XTINY` layout as the collecting screen; wrist-distance legibility and
+  countdown rendering are unverified on the Venu 3.
 
-## 7. Provisioning (token via SET — no rebuild)
+## 7. Provisioning (app properties via SET — no rebuild)
 
-The normal collector PRG is token-free: `endpoint`, `sessionEndpoint`,
-`deviceId` and `token` are read from app properties at launch
+The collector PRG is token-free: `apiBase`, `endpoint`, `sessionEndpoint`,
+`deviceId` and `token` are read as app properties at launch
 (`Properties.getValue`), so nothing deployment-specific is baked into the
 binary and the same `SleepCollector.prg` works for any patient/endpoint. (No
 separate E2E PRG with compiled-in URL/token is needed — changing values never
 requires a Monkey C rebuild or re-sideload.)
 
-The watch stores app properties in
-`GARMIN/Apps/SETTINGS/SleepCollector.SET`. `deploy/ciq-provision.py` logs in
-via `POST /auth/login` for a fresh patient JWT (12 h TTL), writes the four
-string properties into that file, and with `--push` uploads it over MTP via
-`mtp-sendfile <file> /GARMIN/Apps/SETTINGS`:
+There are two ways a watch gets credentials:
 
-```sh
-deploy/ciq-provision.py --api-url http://103.40.205.212:8000 --email patient2@sleep.com --password … \
-   --base-url https://<tunnel>.trycloudflare.com --device-id venu3-ciq-001 --push
-```
+1. **In-app pairing (production flow).** On a fresh watch (no paired `ciq_*`
+   Storage keys and no legacy token + deviceId + endpoint properties) the app
+   requests a code from `apiBase`, displays it, and the patient enters it in
+   SleepMonitor → My Device → Add Connect IQ watch. The watch then claims a
+   device token + its server-minted `ciq-<uuid4>` device id + endpoints and
+   persists them in `Application.Storage` (`ciq_token`, `ciq_device_id`,
+   `ciq_endpoint`, `ciq_session_endpoint`); those keys take precedence over
+   `.SET` properties afterwards. `apiBase` must be set (see below) — empty
+   shows `PAIR ERR` / logs `PAIRERR apiBase`.
+2. **Legacy staging `.SET` provisioning (unchanged, transitional).**
+   `deploy/ciq-provision.py` logs in via `POST /auth/login` for a fresh
+   patient JWT (12 h TTL), writes the string properties into
+   `GARMIN/Apps/SETTINGS/SleepCollector.SET`, and with `--push` uploads it
+   over MTP via `mtp-sendfile <file> /GARMIN/Apps/SETTINGS`:
 
-- `--base-url U` derives `endpoint=<U>/ciq/reading` and
-  `sessionEndpoint=<U>/ciq/session`; use `--endpoint URL
-  [--session-endpoint URL]` for explicit URLs.
-- `--token TOKEN` skips login and embeds an existing token; `--out PATH`
-  writes the `SleepCollector.SET` to a chosen path (default: a temp dir).
-- `--show FILE` decodes an existing `.SET` and prints `key=value` with the
-  token redacted.
-- **Relaunch the watch app afterwards** (exit, then reopen) so it reads the
-  new properties. The token expires after 12 h — re-run the script (with
-  `--push`) to refresh it; the device must be bound to the token's patient
-  (`POST /devices/bind`).
+   ```sh
+   deploy/ciq-provision.py --api-url http://103.40.205.212:8000 --email patient2@sleep.com --password … \
+      --base-url https://<tunnel>.trycloudflare.com --device-id venu3-ciq-001 --push
+   ```
+
+   - The five properties are `apiBase`, `endpoint`, `sessionEndpoint`,
+     `deviceId` and `token`. The default `--device-id` is unchanged
+     (`venu3-ciq-001`, legacy staging fallback — do not use it to provision
+     production watches; pairing mints a unique `ciq-<uuid4>`).
+   - **`--api-base URL`** writes the `apiBase` property (trailing slash
+     stripped; printed by `--show`). **Standalone** (`--api-base` without
+     `--base-url`/`--endpoint`) writes a **pairing-only `.SET`** —
+     `apiBase` set and `endpoint`, `sessionEndpoint`, `deviceId`, `token`
+     explicitly empty (overriding defaults) — and needs **no login or
+     credentials** (`--token`/`--device-id` are ignored in that mode):
+
+     ```sh
+     deploy/ciq-provision.py --api-base https://<host> --push
+     ```
+
+     The watch then boots straight into pairing. Combined with
+     `--base-url`/`--endpoint`, the script writes both the pairing base and
+     the legacy properties (legacy provisioning unchanged); such a watch
+     keeps collecting via the legacy properties until an upload `401` (JWT
+     expiry or source removal) moves it to pairing.
+   - `--base-url U` derives `endpoint=<U>/ciq/reading` and
+     `sessionEndpoint=<U>/ciq/session`; use `--endpoint URL
+     [--session-endpoint URL]` for explicit URLs.
+   - `--token TOKEN` skips login and embeds an existing token; `--out PATH`
+     writes the `SleepCollector.SET` to a chosen path (default: a temp dir).
+   - `--show FILE` decodes an existing `.SET` and prints `key=value` with the
+     token redacted (`apiBase=…` is printed when present).
+   - **Relaunch the watch app afterwards** (exit, then reopen) so it reads the
+     new properties. The legacy JWT expires after 12 h — re-run the script
+     (with `--push`) to refresh it; the device must be bound to the token's
+     patient (`POST /devices/bind`).
+
+**Deleting `.SET` moves a watch to pairing.** Removing
+`GARMIN/APPS/SETTINGS/SleepCollector.SET` clears the persisted legacy
+properties (`token`, `deviceId` and `apiBase` all revert to their
+`resources.xml` defaults — `apiBase` empty); set `apiBase` again with a
+standalone `--api-base https://<host>` pairing-only `.SET` (above) or the
+Garmin Connect settings page, and the collector enters pairing mode.
 
 ## 8. Sleep labelling (post-hoc)
 

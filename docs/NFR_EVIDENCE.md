@@ -3,7 +3,8 @@
 Citable evidence note for two FYP non-functional requirement clauses. Every
 number below is recomputed from the raw CSVs and reports cited beside it
 (delivery corpus recomputed 2026-11-20; soak artifacts recomputed 2026-12-23;
-test suite re-verified 2026-12-23; the Connect IQ note added 2026-12-31 cites
+test suite re-verified 2026-12-23 and again 2026-12-31 — 713 passed / 0
+skipped; the Connect IQ note added 2026-12-31 cites
 `docs/design/ciq-venu3-live-source.md`). Nothing
 here quotes the retired `evaluation.py` simulation figures — v1-era numbers
 live only in `docs/BENCHMARK_V1_HISTORY.md` at tag `benchmark-v1-frozen`.
@@ -128,10 +129,19 @@ unconditionally.
 ## 4. Enforcement
 
 The evidence is pinned by tests, not just recorded. Suite status re-verified
-2026-12-23 (pre-hardening sweep on `staging`): **239 passed / 0 failed / 0 skipped** in 37 s across `tests/`,
+2026-12-31 (`staging`, in-app Connect IQ onboarding + unified watch/source
+model milestone, including the pairing-only `--api-base` `.SET` and collector
+boot guard): **713 passed / 0 failed / 0 skipped** in 64 s across `tests/`,
 `benchmark/tests/`, `ai/tests/`
 (`.venv-dev/bin/python -m pytest tests/ benchmark/tests/ ai/tests/ -q`, local
-Postgres up — includes the 44 new tests in `tests/test_garmin_adapter.py` and
+Postgres up; `ruff check api ingest publisher garmin tests` → all checks
+passed; Monkey C collector build `BUILD SUCCESSFUL` with the CIQ 9.3.1 SDK).
+That sweep includes the new `tests/test_ciq_pairing.py` (28 tests) and
+extended `tests/test_ciq_bridge.py`, `tests/test_api_devices.py`,
+`tests/test_api_garmin.py`, `tests/test_api_patients.py` and
+`tests/test_ciq_provision.py`. The 2026-12-23 pre-hardening sweep on `staging`
+was **239 passed / 0 failed / 0 skipped** in 37 s with the same command
+(includes the 44 new tests in `tests/test_garmin_adapter.py` and
 `tests/test_dual_stream.py`). The pilot-hardening branch (`feature/real-use`)
 sweep on 2026-12-23: **428 passed / 0 failed / 0 skipped** in 42 s with the same
 command — adds `tests/test_mqtt_auth.py`, `tests/test_mqtt_sync.py`,
@@ -160,7 +170,7 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
 - The guarantee was tested under netem impairment and broker outages of
   severity p25/p50/p75 with persistent sessions — i.e. a broker that comes
   back. It does **not** cover broker downtime beyond the session expiry
-  window (`persistent_client_expiration 2h`, `docs/DATABASE.md:306`), a
+  window (`persistent_client_expiration 2h`, `docs/DATABASE.md:378`), a
   disk-full broker, or disk loss of the queued messages.
 - Evaluation and benchmark scope is **single-stream on the synthetic
   corpus**: one publisher, one `DEVICE_ID`, `data/sleep_data_realistic.csv`.
@@ -207,6 +217,28 @@ rather than silently skipping — a fresh clone cannot pass without the corpus.
   is made, and the recorded-night dual-stream replay remains the demo
   backbone/fallback. The offline bridge tests (`tests/test_ciq_bridge.py`)
   do not change the §1–§4 corpora.
+- **Connect IQ in-app pairing + unified watch/source model is a product
+  milestone, not new NFR evidence.** The pairing endpoints, device-token auth
+  (SHA-256-hashed `smon_ciq_v1_…` tokens), unified `watches`/`watch_sources`
+  tables with idempotent legacy backfill and the app/collector wiring are
+  covered by the 2026-12-31 sweep above (`tests/test_ciq_pairing.py`,
+  extended `tests/test_ciq_bridge.py` / `test_api_devices.py` /
+  `test_api_garmin.py` / `test_api_patients.py` / `test_ciq_provision.py`).
+  The Monkey C collector build is compile-verified only; **on-device pairing
+  acceptance is still pending owner-side** (fresh watch → code → app confirm →
+  claim → device-token upload → source removal → 401/re-pair), so no
+  on-device or overnight claim is added here. Pairing changes only how the
+  watch obtains credentials: the watch never speaks MQTT, the
+  watch→phone→HTTPS leg stays **outside the MQTT QoS evaluation**
+  (`event = unlabeled`, no live apnea claim, no QoS guarantee on the watch
+  leg), and the recorded-night dual-stream replay remains the demo
+  backbone/fallback.
+- **The in-app pairing flow also does not alter the evaluation sensor scope.**
+  The sensor remains simulated (`data/generate_data.py` →
+  `data/sleep_data_realistic.csv`, transmitted via `publisher/`); the
+  Connect IQ live relay and the recorded Garmin replay are additive demo
+  paths only. No Garmin/vendor API change and no ESP32/embedded work is part
+  of the pairing milestone.
 - **Pilot hardening is not part of the measured NFR claims above.** Per-account
   MQTT credential derivation + broker ACLs (`api/mqtt_auth.py`,
   `deploy/sync-mqtt-auth.sh`, `mosquitto/acl`) and the namespaced topics are

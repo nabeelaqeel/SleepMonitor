@@ -53,6 +53,10 @@ DEMO_SEEDING_ENABLED = os.getenv("SEED_DEMO_USERS", "true").strip().lower() in (
     "1", "true", "yes",
 )
 
+# Public HTTPS base returned by the watch pairing claim endpoint; empty falls
+# back to the incoming request's origin (staging tunnel or production domain).
+CIQ_PUBLIC_BASE_URL = os.getenv("CIQ_PUBLIC_BASE_URL", "").strip().rstrip("/")
+
 # Google sign-in is opt-in: unset keeps the LAN demo fully offline —
 # /auth/google then answers 503 instead of ever touching Google's servers.
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()

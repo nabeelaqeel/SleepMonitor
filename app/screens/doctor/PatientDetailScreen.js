@@ -132,6 +132,10 @@ export default function PatientDetailScreen({ route }) {
   // Chip shows only the UUID tail; the clipboard below always gets the full value.
   const idShort   = patient.id ? `ID …${patient.id.slice(-4)}` : null;
   const reportPatientId = patient.id || patient.patientId || null;
+  // One chip per unified watch; fall back to flat device rows against an older API.
+  const watchChips = (patient.watches || []).length > 0
+    ? patient.watches.map(w => ({ key: w.watch_id, label: w.display_name || 'Watch' }))
+    : (patient.devices || []).map(d => ({ key: d.device_id, label: d.display_name || d.device_id }));
 
   // Reuses the patient-side session report; it can only cover this patient if
   // they streamed during this app run, so the row stays disabled otherwise.
@@ -281,13 +285,13 @@ export default function PatientDetailScreen({ route }) {
         </View>
       </View>
 
-      {/* Bound devices — registry state, not inferred from readings */}
-      {(patient.devices || []).length > 0 && (
+      {/* Bound devices — one chip per unified watch, else flat device rows */}
+      {watchChips.length > 0 && (
         <View style={styles.deviceChips}>
-          {patient.devices.map(d => (
-            <View key={d.device_id} style={styles.deviceChip}>
+          {watchChips.map(chip => (
+            <View key={chip.key} style={styles.deviceChip}>
               <MaterialCommunityIcons name="watch-variant" size={13} color="#818cf8" />
-              <Text style={styles.deviceChipText}>{d.display_name || d.device_id}</Text>
+              <Text style={styles.deviceChipText}>{chip.label}</Text>
             </View>
           ))}
         </View>

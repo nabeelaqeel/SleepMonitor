@@ -2,9 +2,10 @@
 """Provision the Connect IQ SleepCollector.SET app-properties file.
 
 Logs in to the auth API (or reuses --token), encodes endpoint /
-sessionEndpoint / deviceId / token into the watch's binary .SET format and
-optionally pushes it to the watch over MTP, so the normal token-free PRG
-picks up fresh values at launch without a Monkey C rebuild.
+sessionEndpoint / deviceId / token (and optional apiBase) into the watch's
+binary .SET format and optionally pushes it to the watch over MTP, so the
+normal token-free PRG picks up fresh values at launch without a Monkey C
+rebuild.
 """
 
 from __future__ import annotations
@@ -298,6 +299,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--api-base",
+        help=(
+            "Pairing API base URL: also writes the apiBase app property "
+            "(watch app pairs against <api-base> when credentials are absent)"
+        ),
+    )
+    parser.add_argument(
         "--endpoint", help="Explicit endpoint URL (alternative to --base-url)"
     )
     parser.add_argument(
@@ -331,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _resolve_urls(args: argparse.Namespace) -> tuple[str, str]:
     if args.base_url and args.endpoint:
         raise CliError("use either --base-url or --endpoint, not both")
-    if args.session_endpoint and args.base_url:
+    if args.session_endpoint and not args.endpoint:
         raise CliError("--session-endpoint is only valid with --endpoint")
     if args.base_url:
         base = args.base_url.rstrip("/")
@@ -340,7 +348,10 @@ def _resolve_urls(args: argparse.Namespace) -> tuple[str, str]:
         return base + "/ciq/reading", base + "/ciq/session"
     if args.endpoint:
         return args.endpoint, args.session_endpoint or ""
-    raise CliError("one of --base-url or --endpoint is required")
+    if args.api_base:
+        # Pairing-only provisioning needs just apiBase; legacy endpoints stay empty.
+        return "", ""
+    raise CliError("one of --base-url, --endpoint or --api-base is required")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -351,37 +362,58 @@ def main(argv: list[str] | None = None) -> int:
             show_set(args.show)
             return 0
 
+        api_base = None
+        if args.api_base is not None:
+            api_base = args.api_base.strip().rstrip("/")
+            if not api_base:
+                raise CliError("--api-base must not be empty")
+        pairing_only = bool(api_base) and not args.base_url and not args.endpoint
         endpoint, session_endpoint = _resolve_urls(args)
-        if not args.device_id:
-            raise CliError("--device-id must not be empty")
 
-        if args.token is not None:
-            if not args.token:
-                raise CliError("--token must not be empty")
-            token = args.token
+        if pairing_only:
+            # Pairing-only SET must boot the watch into PAIR_REQUEST, so clear
+            # every legacy property instead of inheriting defaults/credentials.
+            device_id = ""
+            token = ""
+            props = {
+                "endpoint": "",
+                "sessionEndpoint": "",
+                "deviceId": "",
+                "apiBase": api_base,
+                "token": "",
+            }
         else:
-            missing = [
-                flag
-                for flag, value in (
-                    ("--api-url", args.api_url),
-                    ("--email", args.email),
-                    ("--password", args.password),
-                )
-                if not value
-            ]
-            if missing:
-                raise CliError(
-                    "missing " + ", ".join(missing)
-                    + " (or pass --token to skip login)"
-                )
-            token = login(args.api_url, args.email, args.password)
-
-        props = {
-            "endpoint": endpoint,
-            "sessionEndpoint": session_endpoint,
-            "deviceId": args.device_id,
-            "token": token,
-        }
+            if not args.device_id:
+                raise CliError("--device-id must not be empty")
+            device_id = args.device_id
+            if args.token is not None:
+                if not args.token:
+                    raise CliError("--token must not be empty")
+                token = args.token
+            else:
+                missing = [
+                    flag
+                    for flag, value in (
+                        ("--api-url", args.api_url),
+                        ("--email", args.email),
+                        ("--password", args.password),
+                    )
+                    if not value
+                ]
+                if missing:
+                    raise CliError(
+                        "missing " + ", ".join(missing)
+                        + " (or pass --token to skip login)"
+                    )
+                token = login(args.api_url, args.email, args.password)
+            props = {
+                "endpoint": endpoint,
+                "sessionEndpoint": session_endpoint,
+                "deviceId": device_id,
+            }
+            if api_base:
+                props["apiBase"] = api_base
+            props["token"] = token
         data = encode_set(props)
         out_path = args.out
         if not out_path:
@@ -400,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"endpoint={props['endpoint']}")
         print(f"sessionEndpoint={props['sessionEndpoint']}")
         print(f"deviceId={props['deviceId']}")
+        if api_base:
+            print(f"apiBase={api_base}")
         print(f"token={token_summary(token)}")
 
         if args.push:

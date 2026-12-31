@@ -214,7 +214,7 @@ contract is in `docs/AUTH_API.md`; the snapshot has `sessionId`, `deviceId`,
 snapshot's `stats` (and `totalReadings`) reflects saved `readings` rows — it is
 not the publisher's live cumulative `stats` and can be lower. `readings` is
 capped at the newest 500 `seq`s while `stats` aggregates every persisted
-reading of the session (`api/db.py:828-830,858-890`). On arrival, a newer live
+reading of the session (`api/db.py:1450-1452,1479-1509`). On arrival, a newer live
 MQTT message replaces `currentData`/`sessionStats`/timeline/eventLog through
 the normal update flow; the seed is a best-effort restore (failed/401 fetch
 keeps live-only behaviour) and never touches doctor/admin, `deviceSnapshots`,
@@ -338,7 +338,7 @@ python -m garmin.adapter --input data/garmin/<night>.json --output data/garmin/<
 > The job has two host-cron modes: `--queued` (every minute, `flock`) selects
 > rows with `status='active' AND last_fetch_status='queued'`
 > (`garmin/patient_job.py:225-237,501-508,605-606`) — the flag set by
-> `PUT /garmin/key` on save/re-save (`api/db.py:512-547`) — and `--all` runs
+> `PUT /garmin/key` on save/re-save (`api/db.py:1108-1143`) — and `--all` runs
 > at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur` (three morning retries
 > converted to server-local cron hours; `docs/DEMO_SETUP.md` §6.2) over only
 > due rows: `list_due_keys(night)` selects `status='active' AND
@@ -401,19 +401,33 @@ minute, spo2, hr, hrv, motion, event
   `sleepband-001` for the synthetic stream, `venu3-001` for the
   `watch-up.sh` Garmin replay (bound via `POST /devices/bind`), or
   `garmin-<full-uuid>` auto-created by `PUT /garmin/key` for the nightly job
-  path (`api/main.py:505-528,560-587`). `DELETE /devices/{device_id}` removes
-  a caller-owned row; deleting the caller's `garmin-<full-uuid>` also clears
-  their Garmin key. The registry cross-checks attribution while the topic
-  patient is authoritative (`ingest/worker.py:287-319`).
+  path (`api/main.py:612-641`). `DELETE /devices/{device_id}` removes a
+  caller-owned row; deleting the caller's `garmin-<full-uuid>` also clears
+  their Garmin key, and deleting a Connect IQ device revokes its device token
+  and prunes an emptied watch (`api/db.py:804-832`). The registry cross-checks
+  attribution while the topic patient is authoritative
+  (`ingest/worker.py:287-319`).
+- **Unified watch / source grouping (presentation only).** `GET /devices`
+  keeps the flat `devices` array and adds `watches`:
+  `[{watch_id, display_name, created_at, sources: [{kind, device_id,
+  display_name, created_at}]}]` with `kind ∈ {garmin_connect, connect_iq}`;
+  `GET /patients` adds the same per roster row (`api/db.py:705-758,
+  1269-1292,1330`). For patient2 this groups `garmin-<uuid>` and
+  `venu3-ciq-001` under one watch (startup backfill, `api/db.py:629-665`);
+  other legacy rows (`sleepband-001`, `venu3-001`, manual binds) stay
+  unmapped (“Other devices”). Ingest never reads `watches`/`watch_sources` —
+  `devices` remains the attribution map (`docs/DATABASE.md`). New Connect IQ
+  pairings mint a unique server-side `ciq-<uuid4>` device id per watch; the
+  shared `venu3-ciq-001` is legacy staging only.
 - Two concurrent publishers produce two independent `sessions` rows (distinct
   `patient_id`/`device_id`), each keyed by its own `sessionId`; readings,
   alerts and `session_stats` are per session, and the app keeps per-session
   delivery accounting (`networkStatsBySession`) and per-patient state
-  (`patientStates`). No ingest or schema change is involved
+  (`patientStates`). Ingest and the `devices` attribution map are unchanged
   (`tests/test_dual_stream.py`). The launcher `deploy/watch-up.sh` starts both
   watch containers from `deploy/watches.conf` (`docs/DEMO_SETUP.md` §7.4).
 - Per-patient Garmin nights fetched by the job (`--queued` within ~1 min of a
-  key save via `last_fetch_status='queued'`, `api/db.py:512-547`, or a morning
+  key save via `last_fetch_status='queued'`, `api/db.py:1108-1143`, or a morning
   `--all` retry) live under gitignored
   `data/garmin/patients/<uuid>/<night>.json|.csv` and publish as device
   `garmin-<full-uuid>` (`garmin/patient_job.py:111-113,289-443`); the replayed
@@ -427,19 +441,38 @@ Optional additive live path (`docs/design/ciq-venu3-live-source.md`):
 `connectiq/collector/` on the Venu 3 posts one row per minute as JSON to
 `POST /ciq/reading` (plus `POST /ciq/session` for start/end). The bridge
 (`api/ciq.py`) parses the raw JSON body regardless of `Content-Type`,
-authenticates the patient (token in the body or `Authorization` header),
-requires the device to be bound to that patient, rate-limits ~1/min/device,
-maps the watch `sessionId` (`ciq-…`) deterministically to a UUID
-(`uuid5(NAMESPACE_URL, "sleepmonitor-ciq:" + raw)`) and publishes the same
-payload schema as the publisher above — `stats` omitted (ingest derives),
-`event = unlabeled`, no apnea labels.
+authenticates the caller with a **device token** (`smon_ciq_v1_…`, returned
+once by the pairing claim; `deviceId` must match the token's device) or the
+legacy patient JWT (body `token` or `Authorization` header — transitional
+staging path), rate-limits ~1/min/device, maps the watch `sessionId`
+(`ciq-…`) deterministically to a UUID (`uuid5(NAMESPACE_URL,
+"sleepmonitor-ciq:" + raw)`) and publishes the same payload schema as the
+publisher above — `stats` omitted (ingest derives), `event = unlabeled`, no
+apnea labels.
+
+**Paired flow (in-app onboarding).** A fresh watch has no credentials and
+pairs through the API (`docs/AUTH_API.md` §Connect IQ bridge & watch pairing):
+
+| Endpoint | Auth | Body → response |
+|---|---|---|
+| `POST /ciq/pair/request` | none (watch) | `{client:"ciq-collector", version:1}` → `{code:"XXXX-XXXX", expiresInSeconds:600}` |
+| `POST /ciq/pair/claim` | code in body | `{code}` → `202 {status:"pending", retryAfterSeconds:5}` while pending; `200 {status:"claimed", deviceId:"ciq-<uuid4>", token:"smon_ciq_v1_...", endpoint, sessionEndpoint}` once (single-use); `404` unknown, `410` expired/consumed |
+| `POST /ciq/pair/confirm` | patient Bearer JWT (app) | `{code, display_name?}` → `{watch, deviceId}` — creates the `devices` row, `connect_iq` source and watch atomically |
+
+The watch persists the claimed credentials in `Application.Storage`
+(`ciq_token`, `ciq_device_id`, `ciq_endpoint`, `ciq_session_endpoint`),
+which take precedence over the legacy `.SET` app properties (`token`,
+`deviceId`, `endpoint`, `sessionEndpoint`). Collecting requires token,
+deviceId and endpoint all non-empty (`sessionEndpoint` optional); any missing
+piece sends the watch to pairing. Pairing changes only how the watch obtains
+credentials — no transport claim changes.
 
 Watch row → bridge wire fields (`connectiq/collector/README.md`):
 
 | Field | Type | Notes |
 |---|---|---|
 | `sessionId` | string | Raw watch id (`ciq-…`); mapped to UUID by the bridge |
-| `deviceId` | string | Bound device id (demo: `venu3-ciq-001`) |
+| `deviceId` | string | Device id bound to the token: server-minted `ciq-<uuid4>` in the paired flow (unique per watch); `venu3-ciq-001` is the legacy `.SET` staging fallback only |
 | `seq` | number | Monotonic per-session counter starting at 1 |
 | `elapsedSec` | number | Watch elapsed seconds at row time (not published) |
 | `spo2` | number | SpO2 % — hourly watch history, held across minutes (no SpO2 gain) |
@@ -447,7 +480,7 @@ Watch row → bridge wire fields (`connectiq/collector/README.md`):
 | `hrv` | number | RMSSD from the minute's R-R intervals (ms) |
 | `motion` | number | Accelerometer epoch — recorded, **ignored by the tier rules** |
 | `event` | string | Always `unlabeled` (validated literal; no apnea labels) |
-| `token` | string | Optional body bearer token (never committed) |
+| `token` | string | Device token (`smon_ciq_v1_…`) from the pairing claim, or legacy patient JWT (staging); sent in the JSON body, never committed |
 
 Session events carry `sessionId`, `deviceId`, `event: start|end`, optional
 `totalReadings`/`reason` and publish to `patient/<uuid>/session/{start,end}`
@@ -455,8 +488,10 @@ at QoS 1. This is a **live vitals relay**: the watch→phone→HTTPS leg is
 **outside the MQTT QoS evaluation** (QoS 2 delivery claims remain proven only
 on the synthetic corpus per `benchmark/README.md`); SpO2 stays hourly, motion
 is recorded but not classified, and the recorded-night dual-stream replay
-remains the demo backbone/fallback. No schema or ingest change — the bridge
-publishes the existing payload contract.
+remains the demo backbone/fallback. Ingest and the `devices` shape are
+unchanged — the additive `watches`/`watch_sources` and CIQ pairing/token
+tables are API-side only (`docs/DATABASE.md`), and the bridge publishes the
+existing payload contract.
 
 ---
 

@@ -203,6 +203,108 @@ def test_cli_explicit_endpoint_urls(tmp_path):
     assert props["sessionEndpoint"] == "https://bridge.example/ciq/session"
 
 
+def test_cli_api_base_writes_property_and_show_outputs_it(tmp_path, capsys):
+    out = tmp_path / "SleepCollector.SET"
+    token = _make_jwt()
+
+    rc = provision.main(
+        [
+            "--token",
+            token,
+            "--base-url",
+            "https://bridge.example/",
+            "--api-base",
+            "https://api.example/",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert rc == 0
+    props = provision.decode_set(out.read_bytes())
+    assert props == {
+        "endpoint": "https://bridge.example/ciq/reading",
+        "sessionEndpoint": "https://bridge.example/ciq/session",
+        "deviceId": "venu3-ciq-001",
+        "apiBase": "https://api.example",
+        "token": token,
+    }
+    stdout = capsys.readouterr().out
+    assert "apiBase=https://api.example" in stdout
+    assert token not in stdout
+
+    rc = provision.main(["--show", str(out)])
+    assert rc == 0
+    shown = capsys.readouterr().out
+    assert "apiBase=https://api.example" in shown
+    assert f"token=eyJ…{token[-4:]}" in shown
+    assert token not in shown
+
+
+def test_cli_api_base_only_provisions_pairing_only_set(tmp_path, capsys):
+    out = tmp_path / "SleepCollector.SET"
+
+    rc = provision.main(
+        [
+            "--api-base",
+            "https://api.example/",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert rc == 0
+    assert provision.decode_set(out.read_bytes()) == {
+        "endpoint": "",
+        "sessionEndpoint": "",
+        "deviceId": "",
+        "apiBase": "https://api.example",
+        "token": "",
+    }
+    assert "apiBase=https://api.example" in capsys.readouterr().out
+
+
+def test_cli_api_base_only_ignores_legacy_token_and_device_id(tmp_path):
+    out = tmp_path / "SleepCollector.SET"
+    token = _make_jwt()
+
+    rc = provision.main(
+        [
+            "--api-base",
+            "https://api.example",
+            "--token",
+            token,
+            "--device-id",
+            "venu3-ciq-001",
+            "--out",
+            str(out),
+        ]
+    )
+
+    assert rc == 0
+    props = provision.decode_set(out.read_bytes())
+    assert props["apiBase"] == "https://api.example"
+    assert props["endpoint"] == ""
+    assert props["sessionEndpoint"] == ""
+    assert props["deviceId"] == ""
+    assert props["token"] == ""
+
+
+def test_cli_api_base_empty_rejected(capsys):
+    rc = provision.main(
+        [
+            "--token",
+            _make_jwt(),
+            "--base-url",
+            "https://bridge.example",
+            "--api-base",
+            " / ",
+        ]
+    )
+    assert rc == 2
+    assert "--api-base" in capsys.readouterr().err
+
+
 def test_cli_explicit_endpoint_without_session_endpoint_defaults_empty(tmp_path):
     out = tmp_path / "SleepCollector.SET"
 

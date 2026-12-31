@@ -27,9 +27,11 @@ the bridge keeps no cross-request session state.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 import uuid
@@ -41,9 +43,20 @@ from typing import Annotated, Literal, TypeVar
 import paho.mqtt.client as mqtt
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from api.db import get_device
+from api import config
+from api.db import (
+    CIQ_PAIRING_TTL_SECONDS,
+    confirm_ciq_pairing,
+    consume_ciq_pairing_request,
+    create_ciq_pairing_request,
+    get_ciq_pairing_request,
+    get_device,
+    lookup_ciq_device_token,
+    sha256_hex,
+)
 from api.mqtt_auth import credentials_for_user
 from api.security import decode_token
 
@@ -168,13 +181,7 @@ async def _session_request(request: Request) -> CiqSessionRequest:
     return await _parse_json_body(request, CiqSessionRequest)
 
 
-def _require_patient_token(body_token: str | None, authorization: str) -> dict:
-    """Authenticate from the body `token` or a Bearer header.
-
-    The Venu 3 cannot send custom headers alongside a POST body (Stage 0), so
-    the collector puts the bearer token in the JSON body; Authorization:
-    Bearer remains supported for tests and non-watch clients.
-    """
+def _ciq_token_from_request(body_token: str | None, authorization: str) -> str:
     token = (body_token or "").strip()
     if not token:
         if authorization.lower().startswith("bearer "):
@@ -192,7 +199,17 @@ def _require_patient_token(body_token: str | None, authorization: str) -> dict:
                 "an Authorization: Bearer <token> header"
             ),
         )
-    claims = decode_token(token)
+    return token
+
+
+def _require_patient_token(body_token: str | None, authorization: str) -> dict:
+    """Authenticate from the body `token` or a Bearer header.
+
+    The Venu 3 cannot send custom headers alongside a POST body (Stage 0), so
+    the collector puts the bearer token in the JSON body; Authorization:
+    Bearer remains supported for tests and non-watch clients.
+    """
+    claims = decode_token(_ciq_token_from_request(body_token, authorization))
     if claims is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     if claims.get("role") != "patient":
@@ -202,6 +219,29 @@ def _require_patient_token(body_token: str | None, authorization: str) -> dict:
     if not str(claims.get("sub") or "").strip():
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     return claims
+
+
+CIQ_DEVICE_TOKEN_PREFIX = "smon_ciq_v1_"
+
+
+def _authenticate_ciq(
+    body_token: str | None, authorization: str, device_id: str
+) -> str:
+    """Resolve a device token or fall back to the existing patient-JWT path."""
+    token = _ciq_token_from_request(body_token, authorization)
+    if token.startswith(CIQ_DEVICE_TOKEN_PREFIX):
+        device = lookup_ciq_device_token(sha256_hex(token))
+        if device is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired token")
+        if device["device_id"] != device_id:
+            raise HTTPException(
+                status_code=403, detail="Device token does not match deviceId"
+            )
+        return str(device["patient_id"])
+    claims = _require_patient_token(token, "")
+    patient_id = str(claims["sub"])
+    _require_bound_device(patient_id, device_id)
+    return patient_id
 
 
 def _require_bound_device(patient_id: str, device_id: str) -> None:
@@ -297,15 +337,219 @@ def _publish(patient_id: str, topic: str, payload: dict, qos: int) -> None:
         ) from None
 
 
+PAIR_REQUEST_LIMIT = 5
+PAIR_CLAIM_FAILED_LIMIT = 20
+PAIR_CLAIM_MIN_POLL_SECONDS = 5.0
+PAIR_CONFIRM_LIMIT = 10
+PAIR_RATE_WINDOW_SECONDS = 60.0
+
+_PAIR_CODE_ALPHABET = frozenset("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")
+
+_pair_request_hits: dict[str, list[float]] = {}
+_pair_claim_failed_hits: dict[str, list[float]] = {}
+_pair_claim_poll_at: dict[str, float] = {}
+_pair_confirm_hits: dict[str, list[float]] = {}
+
+
+class CiqPairRequest(BaseModel):
+    client: Literal["ciq-collector"]
+    version: Literal[1]
+    # Accepted for forward compatibility, never trusted or stored.
+    deviceLabel: str | None = Field(default=None, max_length=100)
+
+
+class CiqPairClaimRequest(BaseModel):
+    code: str = Field(max_length=64)
+
+
+class CiqPairConfirmRequest(BaseModel):
+    code: str = Field(max_length=64)
+    display_name: str | None = Field(default=None, max_length=100)
+
+
+def _utc_now() -> datetime:
+    """Injectable wall clock for pairing TTL checks (tests monkeypatch it)."""
+    return datetime.now(UTC)
+
+
+def _normalize_pairing_code(code: str) -> str | None:
+    """Uppercase 8-symbol code with hyphens/spaces stripped; None if malformed."""
+    cleaned = "".join(ch for ch in code.upper() if ch not in "- \t\r\n")
+    if len(cleaned) != 8 or any(ch not in _PAIR_CODE_ALPHABET for ch in cleaned):
+        return None
+    return cleaned
+
+
+def generate_ciq_device_token() -> str:
+    """Long-lived device token: prefix + 32 random bytes base64url unpadded."""
+    raw = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+    return f"{CIQ_DEVICE_TOKEN_PREFIX}{raw}"
+
+
+def _client_source(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _recent_hits(bucket: dict[str, list[float]], key: str) -> list[float]:
+    now = _now()
+    hits = [t for t in bucket.get(key, []) if now - t < PAIR_RATE_WINDOW_SECONDS]
+    bucket[key] = hits
+    return hits
+
+
+def _enforce_rate_limit(
+    bucket: dict[str, list[float]], key: str, limit: int, detail: str
+) -> None:
+    hits = _recent_hits(bucket, key)
+    if len(hits) >= limit:
+        raise HTTPException(status_code=429, detail=detail)
+    hits.append(_now())
+
+
+def _unknown_pairing_code(source: str) -> HTTPException:
+    hits = _recent_hits(_pair_claim_failed_hits, source)
+    if len(hits) >= PAIR_CLAIM_FAILED_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many invalid pairing codes")
+    hits.append(_now())
+    return HTTPException(status_code=404, detail="Unknown pairing code")
+
+
+def _enforce_poll_pause(code_hash: str) -> None:
+    now = _now()
+    last = _pair_claim_poll_at.get(code_hash)
+    if last is not None and now - last < PAIR_CLAIM_MIN_POLL_SECONDS:
+        raise HTTPException(status_code=429, detail="Polling too fast")
+    _pair_claim_poll_at[code_hash] = now
+
+
+def _public_base_url(request: Request) -> str:
+    configured = config.CIQ_PUBLIC_BASE_URL.rstrip("/")
+    if configured:
+        return configured
+    return str(request.base_url).rstrip("/")
+
+
+def _require_patient_bearer(authorization: str) -> str:
+    """Patient JWT gate for the app-facing confirm endpoint."""
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization: Bearer <token> header required",
+        )
+    claims = decode_token(authorization[7:].strip())
+    if claims is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    if claims.get("role") != "patient":
+        raise HTTPException(status_code=403, detail="Only patients pair watches")
+    patient_id = str(claims.get("sub") or "").strip()
+    if not patient_id:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return patient_id
+
+
+@router.post("/ciq/pair/request")
+async def ciq_pair_request(request: Request):
+    """Mint a short pairing code for an unconfigured watch (unauthenticated)."""
+    await _parse_json_body(request, CiqPairRequest)
+    _enforce_rate_limit(
+        _pair_request_hits,
+        _client_source(request),
+        PAIR_REQUEST_LIMIT,
+        "Too many pairing requests — retry later",
+    )
+    created = create_ciq_pairing_request(_utc_now())
+    if created is None:
+        raise HTTPException(
+            status_code=429, detail="Too many pending pairing requests"
+        )
+    return {
+        "code": created["code"],
+        "expiresInSeconds": CIQ_PAIRING_TTL_SECONDS,
+    }
+
+
+@router.post("/ciq/pair/claim")
+async def ciq_pair_claim(request: Request):
+    """Watch polls its pairing code; confirmed rows yield the token once."""
+    req = await _parse_json_body(request, CiqPairClaimRequest)
+    source = _client_source(request)
+    code = _normalize_pairing_code(req.code)
+    if code is None:
+        raise _unknown_pairing_code(source)
+    code_hash = sha256_hex(code)
+    row = get_ciq_pairing_request(code_hash)
+    if row is None:
+        raise _unknown_pairing_code(source)
+    now = _utc_now()
+    if row["status"] == "consumed":
+        return JSONResponse(status_code=410, content={"status": "consumed"})
+    if row["expires_at"] <= now:
+        return JSONResponse(status_code=410, content={"status": "expired"})
+    _enforce_poll_pause(code_hash)
+    if row["status"] == "pending":
+        return JSONResponse(
+            status_code=202,
+            content={"status": "pending", "retryAfterSeconds": 5},
+        )
+    token = generate_ciq_device_token()
+    result = consume_ciq_pairing_request(code_hash, sha256_hex(token), now)
+    status = result["status"]
+    if status == "not_found":
+        raise _unknown_pairing_code(source)
+    if status in ("expired", "consumed"):
+        return JSONResponse(status_code=410, content={"status": status})
+    if status == "pending":
+        return JSONResponse(
+            status_code=202,
+            content={"status": "pending", "retryAfterSeconds": 5},
+        )
+    base = _public_base_url(request)
+    return {
+        "status": "claimed",
+        "deviceId": result["device_id"],
+        "token": token,
+        "endpoint": f"{base}/ciq/reading",
+        "sessionEndpoint": f"{base}/ciq/session",
+    }
+
+
+@router.post("/ciq/pair/confirm")
+async def ciq_pair_confirm(request: Request, authorization: str = Header(default="")):
+    """Logged-in patient confirms the code shown on their watch."""
+    patient_id = _require_patient_bearer(authorization)
+    _enforce_rate_limit(
+        _pair_confirm_hits,
+        patient_id,
+        PAIR_CONFIRM_LIMIT,
+        "Too many pairing confirmations — retry later",
+    )
+    req = await _parse_json_body(request, CiqPairConfirmRequest)
+    code = _normalize_pairing_code(req.code)
+    if code is None:
+        raise HTTPException(status_code=422, detail="Invalid pairing code")
+    display_name = (req.display_name or "").strip() or None
+    result = confirm_ciq_pairing(
+        sha256_hex(code), patient_id, display_name, _utc_now()
+    )
+    status = result["status"]
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="Unknown pairing code")
+    if status == "expired":
+        raise HTTPException(status_code=410, detail="Pairing code expired")
+    if status == "conflict":
+        raise HTTPException(
+            status_code=409, detail="Pairing code already confirmed"
+        )
+    return {"watch": result["watch"], "deviceId": result["device_id"]}
+
+
 @router.post("/ciq/reading")
 def ciq_reading(
     req: Annotated[CiqReadingRequest, Depends(_reading_request)],
     authorization: str = Header(default=""),
 ):
     """Validate one watch row, classify it, and publish it to the broker."""
-    claims = _require_patient_token(req.token, authorization)
-    patient_id = str(claims["sub"])
-    _require_bound_device(patient_id, req.deviceId)
+    patient_id = _authenticate_ciq(req.token, authorization, req.deviceId)
     _check_rate_limit(req.deviceId)
 
     tier, reason, qos = classify(req.spo2, req.hr, req.hrv, req.motion)
@@ -337,9 +581,7 @@ def ciq_session(
     authorization: str = Header(default=""),
 ):
     """Publish a session start/end event with the publisher's lifecycle shape."""
-    claims = _require_patient_token(req.token, authorization)
-    patient_id = str(claims["sub"])
-    _require_bound_device(patient_id, req.deviceId)
+    patient_id = _authenticate_ciq(req.token, authorization, req.deviceId)
 
     topic = _patient_topic(patient_id, "session", req.event)
     payload: dict = {

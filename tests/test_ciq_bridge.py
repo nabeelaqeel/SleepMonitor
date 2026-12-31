@@ -8,6 +8,7 @@ FastAPI lifespan never touches Postgres.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 from jose import jwt as jose_jwt
 
 import api.ciq
+import api.db
 from api.config import JWT_SECRET
 from api.main import app
 from api.mqtt_auth import derive_password
@@ -346,6 +348,123 @@ def test_header_bearer_accepted_for_non_watch_clients(devices, published):
     r = post_reading(reading_body(), headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200
     assert len(published) == 1
+
+
+# ── Device tokens (new pairing flow) ────────────────────────────
+
+DEVICE_TOKEN = "smon_ciq_v1_" + "A" * 43
+
+
+@pytest.fixture
+def device_tokens(monkeypatch):
+    tokens = {
+        hashlib.sha256(DEVICE_TOKEN.encode()).hexdigest(): {
+            "device_id": DEVICE_ID,
+            "patient_id": PATIENT_ID,
+        },
+    }
+    monkeypatch.setattr(
+        api.ciq,
+        "lookup_ciq_device_token",
+        lambda token_hash: tokens.get(token_hash),
+    )
+    return tokens
+
+
+def test_device_token_accepted_for_reading_and_session(
+    devices, published, device_tokens
+):
+    reading = post_reading(reading_body(token=DEVICE_TOKEN, seq=1))
+    assert reading.status_code == 200
+    assert reading.json() == {"ok": True, "tier": "Normal", "qos": 0}
+    assert published[0]["patient_id"] == PATIENT_ID
+    assert published[0]["payload"]["deviceId"] == DEVICE_ID
+
+    session = post_session(session_body(token=DEVICE_TOKEN))
+    assert session.status_code == 200
+    assert session.json() == {"ok": True, "event": "start", "qos": 1}
+    assert published[1]["patient_id"] == PATIENT_ID
+    assert published[1]["topic"] == f"patient/{PATIENT_ID}/session/start"
+
+
+def test_device_token_bearer_header_accepted(
+    devices, published, device_tokens
+):
+    r = post_reading(
+        reading_body(), headers={"Authorization": f"Bearer {DEVICE_TOKEN}"}
+    )
+    assert r.status_code == 200
+    assert len(published) == 1
+
+
+def test_device_token_device_id_mismatch_403(
+    devices, published, device_tokens
+):
+    r = post_reading(
+        reading_body(token=DEVICE_TOKEN, deviceId="other-watch")
+    )
+    assert r.status_code == 403
+    assert published == []
+    s = post_session(
+        session_body(token=DEVICE_TOKEN, deviceId="other-watch")
+    )
+    assert s.status_code == 403
+    assert published == []
+
+
+def test_device_token_invalid_or_revoked_401(
+    devices, published, device_tokens
+):
+    bad = post_reading(reading_body(token="smon_ciq_v1_" + "B" * 43))
+    assert bad.status_code == 401
+    assert bad.json()["detail"] == "Invalid or expired token"
+    device_tokens.clear()
+    revoked = post_reading(reading_body(token=DEVICE_TOKEN))
+    assert revoked.status_code == 401
+    session = post_session(session_body(token=DEVICE_TOKEN))
+    assert session.status_code == 401
+    assert published == []
+
+
+def test_device_token_rejected_by_non_ciq_endpoints(device_tokens):
+    headers = {"Authorization": f"Bearer {DEVICE_TOKEN}"}
+    for path in ("/devices", "/garmin/status", "/patients", "/auth/verify"):
+        r = client.get(path, headers=headers)
+        assert r.status_code == 401
+
+
+def test_device_token_revoked_in_db_401(pg, monkeypatch):
+    email = pg.unique_email("ciq-revoke")
+    user = api.db.create_user(email, "Revoke Patient", "patient", "")
+    assert user is not None
+    patient_id = str(user["user_id"])
+    device_id = f"ciq-{uuid.uuid4()}"
+    token = "smon_ciq_v1_" + "C" * 43
+    api.db.bind_device(patient_id, device_id, "Connect IQ")
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        api.ciq,
+        "publish_mqtt",
+        lambda patient, topic, payload, qos: sent.append({"topic": topic}),
+    )
+    try:
+        api.db.insert_ciq_device_token(api.db.sha256_hex(token), device_id)
+        body = reading_body(token=token, deviceId=device_id)
+        assert post_reading(body).status_code == 200
+        assert len(sent) == 1
+        pg.execute(
+            "UPDATE ciq_device_tokens SET revoked_at = NOW() "
+            "WHERE device_id = %s",
+            (device_id,),
+        )
+        assert post_reading(body).status_code == 401
+        session = post_session(
+            session_body(token=token, deviceId=device_id)
+        )
+        assert session.status_code == 401
+        assert len(sent) == 1
+    finally:
+        pg.execute("DELETE FROM devices WHERE device_id = %s", (device_id,))
 
 
 # ── Device binding (403) ────────────────────────────────────────

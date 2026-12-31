@@ -408,10 +408,11 @@ export async function fetchAlertHistory() {
   return body.alerts || [];
 }
 
-/** GET /devices (patient) — bound watches, oldest first. */
+/** GET /devices (patient) — flat device rows plus unified watch groups, oldest
+ *  first; `watches` normalizes to [] against an older API. */
 export async function fetchDevices() {
   const body = await authedFetch('/devices', { fallback: 'Could not load devices' });
-  return body.devices || [];
+  return { devices: body.devices || [], watches: body.watches || [] };
 }
 
 /** GET /readings/latest (patient) — last persisted session for the caller; body.session is null when none. */
@@ -438,6 +439,18 @@ export async function deleteDevice(deviceId) {
   return authedFetch(`/devices/${encodeURIComponent(deviceId)}`, {
     method: 'DELETE',
     fallback: 'Could not remove device',
+  });
+}
+
+/** POST /ciq/pair/confirm (patient) — confirms the code shown on a Connect IQ
+ *  watch; returns {watch, deviceId}. 404/409/410/429 surface verbatim. */
+export async function confirmCiqPairing(code, displayName) {
+  const payload = { code };
+  if (displayName && displayName.trim()) payload.display_name = displayName.trim();
+  return authedFetch('/ciq/pair/confirm', {
+    method: 'POST',
+    body: payload,
+    fallback: 'Could not pair watch',
   });
 }
 

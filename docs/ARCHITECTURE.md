@@ -100,13 +100,13 @@ onMessage(topic, data)
 ### Persisted latest-session seed (patient only)
 
 Patient mode has a second, non-live data source: the last persisted session
-from Postgres via `GET /readings/latest` (`api/main.py:562-576`,
-`api/db.py:821-916`). `SleepProvider` calls `refreshLatestReading()` on mount
+from Postgres via `GET /readings/latest` (`api/main.py:596-609`,
+`api/db.py:1443-1538`). `SleepProvider` calls `refreshLatestReading()` on mount
 when `activeRole === 'patient'` (`app/context/SleepContext.js:673-676`), and
 `HomeScreen` calls it on every focus (`app/screens/HomeScreen.js:41-45`); the
 function is exposed through context (`app/context/SleepContext.js:767`).
 
-- `fetchLatestReadings()` (`app/auth/apiAuth.js:417-420`) → body `{session}`;
+- `fetchLatestReadings()` (`app/auth/apiAuth.js:419-421`) → body `{session}`;
   `null`/request failure is a no-op (`try/catch` keeps live-only behaviour).
   A per-provider in-flight ref (`latestReadingInFlightRef`,
   `app/context/SleepContext.js:258,286-313`) drops overlapping calls, and the
@@ -181,8 +181,48 @@ Every context consumer re-renders on every MQTT message. At the demo scale (two 
 | Piece | Role |
 |---|---|
 | Watch launcher (`deploy/watches.conf`, `deploy/watch-up.sh`, `deploy/watch-down.sh`) | One config line per simulated watch (`device_id \| patient_id \| csv_path \| loop \| interval`) starts one detached `sleep-pub-<device>` container on the compose stack with `PATIENT_ID` = the patient's account UUID. A non-baked CSV (Garmin night) is host-local and bind-mounted read-only at `/data/watch.csv` (`deploy/watch-up.sh:171-193,217-238`). The publisher derives the patient credential from `PATIENT_ID` + `MQTT_AUTH_SECRET` — no credential editing per watch |
-| Garmin pull (`garmin/patient_job.py`, host cron) | Three CLI modes select `garmin_keys` rows. `--queued` (host cron every minute, `flock`) selects `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`) — the flag `PUT /garmin/key` sets on save/re-save (`api/db.py:512-547`) — so a new key fetches the current night within ~1 min (if Garmin has no night yet it records `no_data`; a morning `--all` retry picks it up). `--all` (host cron at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur`, converted to server-local hours, `flock`) is date-idempotent: `list_due_keys(night)` selects `status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')` (`:70-71,207-223,493-500,607-608`), so retries skip rows already `ok` for the date and retry `no_data`/failures/other nights; no due rows prints `no due garmin_keys rows for <night> — nothing to do` and exits 0 (`:613-618`). `--patient-id` selects one row regardless of status (`:599-604`). For each row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`queued \| ok \| no_data \| auth_failed \| rate_limited \| adapter_refused:<Class> \| publish_failed`; `garmin/patient_job.py:135-150,270-286,289-443`) |
-| Garmin Connect card (`app/screens/DeviceScreen.js:431-565`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:459-483`); `PUT /garmin/key` sets `last_fetch_status='queued'` (`api/db.py:512-547`) and also auto-binds the caller's `garmin-<patient_uuid>` device row (`api/main.py:505-511,560-587`). The server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status; `queued` renders as **Fetch queued** (`DeviceScreen.js:30-37,50-64`). The Garmin card and the simulated-band bind form render only while `GET /devices` returns an empty list (`DeviceScreen.js:316-317,429-613`) |
+| Garmin pull (`garmin/patient_job.py`, host cron) | Three CLI modes select `garmin_keys` rows. `--queued` (host cron every minute, `flock`) selects `status='active' AND last_fetch_status='queued'` (`garmin/patient_job.py:225-237,501-508,605-606`) — the flag `PUT /garmin/key` sets on save/re-save (`api/db.py:1108-1143`) — so a new key fetches the current night within ~1 min (if Garmin has no night yet it records `no_data`; a morning `--all` retry picks it up). `--all` (host cron at 07:17, 09:17 and 12:17 `Asia/Kuala_Lumpur`, converted to server-local hours, `flock`) is date-idempotent: `list_due_keys(night)` selects `status='active' AND (last_fetch_night IS DISTINCT FROM <night> OR last_fetch_status IS DISTINCT FROM 'ok')` (`:70-71,207-223,493-500,607-608`), so retries skip rows already `ok` for the date and retry `no_data`/failures/other nights; no due rows prints `no due garmin_keys rows for <night> — nothing to do` and exits 0 (`:613-618`). `--patient-id` selects one row regardless of status (`:599-604`). For each row: decrypt the patient's Personal API key → fetch raw (gitignored `data/garmin/raw/<uuid>/<night>/`) → adapt to fixture/CSV (`data/garmin/patients/<uuid>/<night>.json\|.csv`, `event=unlabeled`) → upsert device `garmin-<full-uuid>` → run the unchanged publisher **once** as `p-<uuid>` (`LOOP_CSV=false`) → the night's readings flow through `patient/<uuid>/sleep/<tier>` into the same ingest/app path; outcome recorded in `garmin_keys.last_fetch_*` (`queued \| ok \| no_data \| auth_failed \| rate_limited \| adapter_refused:<Class> \| publish_failed`; `garmin/patient_job.py:135-150,270-286,289-443`) |
+| Garmin Connect card (`app/screens/DeviceScreen.js:594-726`) | Patient saves/deletes their own key via `PUT /garmin/key` / `DELETE /garmin/key` (`app/auth/apiAuth.js:487-510`); `PUT /garmin/key` sets `last_fetch_status='queued'` (`api/db.py:1108-1143`), auto-binds the caller's `garmin-<patient_uuid>` device row and attaches the `garmin_connect` watch source (`api/main.py:612-641`). The server encrypts it with Fernet (`GARMIN_KEY_ENC_KEY`) and the card only ever receives `key_last4` + fetch status; `queued` renders as **Fetch queued** (`DeviceScreen.js:30-37,50-64`). Connect cards (Garmin, Connect IQ pairing, simulated band) render once `GET /devices` has loaded (`showConnectOptions = devicesLoaded`, `DeviceScreen.js:418`) — an existing watch does not hide them |
+| Connect IQ pairing + watch/source model | Watch `POST /ciq/pair/request` (unauthenticated) → `{code, expiresInSeconds}`; app `POST /ciq/pair/confirm` (patient JWT, `confirmCiqPairing`, `apiAuth.js:447-457`) → atomic `devices` row (`ciq-<uuid4>`, display `Connect IQ`) + `connect_iq` source on the patient's watch; watch polls `POST /ciq/pair/claim` (202 pending / 200 claimed token+deviceId+endpoints once) and stores `ciq_token`/`ciq_device_id`/`ciq_endpoint`/`ciq_session_endpoint` in `Application.Storage` (`connectiq/collector/source/CollectorView.mc:27-40,685-892`). Rows/sessions then authenticate with the device token (`smon_ciq_v1_…`, body `token` or Bearer; `api/ciq.py:227-244`); legacy patient-JWT `.SET` provisioning remains transitional. `GET /devices` returns flat `devices` + additive `watches` (`api/main.py:527-537`, `api/db.py:705-758`); `GET /patients` adds per-patient `watches` (`api/db.py:1269-1292,1330`); `DELETE /devices/{id}` revokes CIQ tokens and prunes an emptied watch (`api/db.py:804-832`). Additive `watches`/`watch_sources` schema + idempotent legacy backfill; `devices` is still the flat attribution map and `ingest/` is unchanged (`docs/DATABASE.md`) |
+
+### Connect IQ pairing path and watch/source model
+
+```
+Watch (CollectorView.mc)              API (api/ciq.py)                 SleepMonitor app
+  │ POST /ciq/pair/request ──────────▶ mint 8-char code, reserve ciq-<uuid4>,
+  │◀─ 200 {code, expiresInSeconds}     store SHA-256(code), TTL 10 min
+  │ show code, poll every 5 s ───────▶ 202 pending
+  │                                    │◀─ POST /ciq/pair/confirm ───── patient JWT
+  │                                    │   atomic: devices row + connect_iq
+  │                                    │   source on watch (+ watch if none)
+  │ POST /ciq/pair/claim ─────────────▶ 200 {deviceId, token, endpoint,
+  │◀─ claimed once (single-use)        │      sessionEndpoint}
+  │ persist ciq_* Storage; collect ──▶ POST /ciq/reading|session with device token
+```
+
+- The watch never speaks MQTT; the watch→phone→HTTPS leg is **outside the
+  MQTT QoS evaluation** and remains a **live vitals relay** (`event =
+  unlabeled`, no live apnea claim, no QoS guarantee on the watch leg); the
+  recorded-night dual-stream replay remains the demo backbone/fallback
+  (`docs/design/ciq-venu3-live-source.md`). Pairing changes only how the
+  watch obtains credentials.
+- A watch is one `watches` row with `garmin_connect` / `connect_iq` sources;
+  `devices` keeps its shape and the ingest worker resolves attribution from
+  it unchanged. `PUT /garmin/key` attaches the `garmin_connect` source to the
+  oldest watch lacking one (creating a watch if none); the startup backfill
+  attaches existing `garmin-%` and `venu3-ciq-001` rows idempotently
+  (`api/db.py:629-665`). Doctor detail renders one chip per watch from
+  `watches`, falling back to flat `devices` (`PatientDetailScreen.js:136-141`);
+  roster live mapping still reads flat `patient.devices`
+  (`rosterLive.js:11-32`).
+- No token expiry/rotation UI: removing the source in the app
+  (`DELETE /devices/{device_id}`) revokes the token; the collector's upload
+  `401` path clears its `ciq_*` Storage and re-enters pairing (`PAIRREVOKE`,
+  `CollectorView.mc:742-749`). Legacy `.SET` properties are per-key fallbacks
+  used only when the matching `ciq_*` Storage key is empty
+  (`CollectorView.mc:587-609`). The collector boots to COLLECTING only when
+  token, device id **and endpoint** are all non-empty (`sessionEndpoint`
+  optional); any missing piece starts pairing (`CollectorView.mc:105-120`).
 
 ---
 
@@ -195,7 +235,7 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 1. `LoginScreen` awaits `login(email, password)` from `apiAuth.js`.
 2. That POSTs `{email, password}` to `${EXPO_PUBLIC_API_URL}/auth/login` — set in `app/.env.development` with the same Metro inlining rules as `EXPO_PUBLIC_BROKER_IP` (restart Metro after changing it). The API binds `0.0.0.0:8000`, so devices reach it over the LAN: `.venv-dev/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000`.
 3. The FastAPI service (`api/main.py`) bcrypt-verifies against `users.password_hash` and issues a 12-hour HS256 JWT. The hash never leaves the server; unknown email and wrong password return the same 401 message (no user enumeration).
-4. The response also carries `mqtt: {username, password}` — that account's derived broker credential when `MQTT_AUTH_SECRET` is set, `null` on the anonymous local dev stack (`api/main.py:198-215`). The app stores the user in AsyncStorage (`current_user`), the JWT in `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build) under `auth_token`, and the MQTT credential JSON under `mqtt_credentials`; `logout()` clears all three. Restoring a session also requires the stored JWT to be present and unexpired — stale pairs are wiped; `App.js` then refreshes the credential best-effort via `GET /auth/mqtt-credentials` (`app/App.js:101-119`).
+4. The response also carries `mqtt: {username, password}` — that account's derived broker credential when `MQTT_AUTH_SECRET` is set, `null` on the anonymous local dev stack (`api/main.py:210-227`). The app stores the user in AsyncStorage (`current_user`), the JWT in `expo-secure-store` (iOS Keychain / Android Keystore; AsyncStorage fallback on web, where SecureStore has no build) under `auth_token`, and the MQTT credential JSON under `mqtt_credentials`; `logout()` clears all three. Restoring a session also requires the stored JWT to be present and unexpired — stale pairs are wiped; `App.js` then refreshes the credential best-effort via `GET /auth/mqtt-credentials` (`app/App.js:101-119`).
 
 | Function | Behaviour |
 |---|---|
@@ -204,9 +244,10 @@ Real HTTP login backed by the database (replaced the former client-side `mockAut
 | `getStoredUser()` | Checks AsyncStorage + the stored JWT's `exp` — the session is restored only when the token exists and is unexpired; anything stale clears both (Force re-login) |
 | `storeMqttCredentials(creds)` / `getStoredMqttCredentials()` | Persist/read the per-account MQTT credential in SecureStore (AsyncStorage fallback on web); `null`/invalid clears it (`apiAuth.js:32-54`) |
 | `fetchMqttCredentials()` | `GET /auth/mqtt-credentials` — refreshes the caller's credential after restore/secret rotation and updates storage (`apiAuth.js:388-397`) |
-| `fetchDevices()` / `bindDevice(deviceId, displayName?)` / `deleteDevice(deviceId)` | Patient device registry endpoints (`apiAuth.js:411-437`): `GET /devices`, `POST /devices/bind`, `DELETE /devices/{id}` (deleting the caller's Garmin device also clears the key), used by the My Device screen |
-| `fetchLatestReadings()` | `GET /readings/latest` (`apiAuth.js:417-420`) — patient's newest persisted session snapshot (`{session}` or `{session: null}`); used by `SleepContext.refreshLatestReading()` on patient provider mount / Home focus (`SleepContext.js:286-313,673-676`; `HomeScreen.js:41-45`) |
-| `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:459-483`), used by the My Device screen |
+| `fetchDevices()` / `bindDevice(deviceId, displayName?)` / `deleteDevice(deviceId)` | Patient device registry endpoints (`apiAuth.js:413-445`): `GET /devices` → `{devices, watches}` (`watches` normalizes to `[]` against an older API), `POST /devices/bind` (flat legacy row, no watch source), `DELETE /devices/{id}` (deleting the caller's Garmin device also clears the key; deleting a CIQ device revokes its token), used by the My Device screen |
+| `confirmCiqPairing(code, displayName?)` | `POST /ciq/pair/confirm` (`apiAuth.js:447-457`) — patient confirms the code shown on a Connect IQ watch; returns `{watch, deviceId}`; 404/409/410/429 details surface verbatim in the DeviceScreen error banner |
+| `fetchLatestReadings()` | `GET /readings/latest` (`apiAuth.js:419-421`) — patient's newest persisted session snapshot (`{session}` or `{session: null}`); used by `SleepContext.refreshLatestReading()` on patient provider mount / Home focus (`SleepContext.js:286-313,673-676`; `HomeScreen.js:41-45`) |
+| `saveGarminKey(apiKey, expiresOn?)` / `fetchGarminStatus()` / `deleteGarminKey()` | Patient Garmin Personal API key endpoints (`apiAuth.js:487-510`), used by the My Device screen |
 | `logout()` | `AsyncStorage.multiRemove(['current_user', 'auth_token'])` + clears the stored MQTT credential (`apiAuth.js:56-60,153-155`) |
 
 ### Seeded credentials (bcrypt hashes stored in the database)
@@ -299,39 +340,42 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 
 ### DeviceScreen (patient — "My Device")
 
-- **Reads/writes:** `GET /devices`, `POST /devices/bind`, `DELETE /devices/{device_id}`
-  (`fetchDevices` / `bindDevice` / `deleteDevice`, `app/auth/apiAuth.js:411-442`;
-  screen calls `app/screens/DeviceScreen.js:137-211,302-328`), `GET /auth/my-doctor`,
-  `POST /auth/link-doctor`, `DELETE /auth/my-doctor` (`getMyDoctor` / `linkDoctor` /
-  `unlinkDoctor`, `apiAuth.js:459-470`; `handleLink` / `handleUnlinkDoctor`,
-  `DeviceScreen.js:213-252`), plus the Garmin key endpoints below
-  (`apiAuth.js:472-496`).
-- **My Doctor card** (`DeviceScreen.js:372-430`): while unlinked it shows the
-  pairing-code input and **Link to Doctor** button (`:398-428`,
-  `POST /auth/link-doctor`); once linked it shows the doctor's name/email, a
-  **Linked** badge and a **Remove** button (`:375-397`) that calls
-  `handleUnlinkDoctor` (`:237-252`) → `DELETE /auth/my-doctor`, clears the
-  `linked_doctor` AsyncStorage cache and brings the pairing form back. The
-  `useFocusEffect` read (`:167-189`) seeds from that cache (`:30`) and overwrites
-  it from `GET /auth/my-doctor`: a successful `doctor: null` is authoritative
-  and clears the cache, while request failures keep the cached doctor offline.
+- **Reads/writes:** `GET /devices` (returns `{devices, watches}`),
+  `POST /devices/bind`, `DELETE /devices/{device_id}`, `POST /ciq/pair/confirm`
+  (`fetchDevices` / `bindDevice` / `deleteDevice` / `confirmCiqPairing`,
+  `app/auth/apiAuth.js:413-445,447-457`; screen calls `DeviceScreen.js:167-407`),
+  `GET /auth/my-doctor`, `POST /auth/link-doctor`, `DELETE /auth/my-doctor`
+  (`getMyDoctor` / `linkDoctor` / `unlinkDoctor`, `apiAuth.js`; `handleLink` /
+  `handleUnlinkDoctor`, `DeviceScreen.js:292-331`), plus the Garmin key
+  endpoints below (`apiAuth.js:487-510`).
+- **My Doctor card** (`DeviceScreen.js:457-515`): while unlinked it shows the
+  pairing-code input and **Link to Doctor** button (`POST /auth/link-doctor`);
+  once linked it shows the doctor's name/email, a **Linked** badge and a
+  **Remove** button that calls `handleUnlinkDoctor` → `DELETE /auth/my-doctor`,
+  clears the `linked_doctor` AsyncStorage cache and brings the pairing form
+  back. The `useFocusEffect` read seeds from that cache and overwrites it from
+  `GET /auth/my-doctor`: a successful `doctor: null` is authoritative and
+  clears the cache, while request failures keep the cached doctor offline.
+- **Unified watch cards:** when `watches` is non-empty the screen renders one
+  card per watch titled `watch.display_name || 'My watch'` (`DeviceScreen.js:517-555`)
+  with one `WatchSourceRow` per source (`DeviceScreen.js:114-164`): label
+  `Garmin Connect — nightly recorded` (optionally appending the Garmin fetch
+  status) or `Connect IQ — live relay`, meta `device_id`, and a **Remove**
+  button calling `handleRemoveDevice` → `DELETE /devices/{device_id}`. Flat
+  `devices` not referenced by any watch source render under **Other devices**
+  with the legacy `DeviceRow` (`DeviceScreen.js:76-112`), as does every device
+  when `watches` is empty/absent (older API) under the original **My Devices**
+  card. Per-row delete errors render inline; a failed devices load renders
+  "Devices unavailable" with a pull-to-refresh hint.
 - **Option-card visibility:** the **Garmin Connect** card
-  (`DeviceScreen.js:467-601`) and the **Connect watch (simulated band)** bind
-  form (`:603-648`) render only when `GET /devices` has loaded successfully
-  and returned an empty list (`showConnectOptions`, `:338-339`). With any
-  device listed, only My Devices and the My Doctor card remain —
-  and Garmin Connect appears before the simulated-band form. Saving a Garmin
-  key reloads devices, so the auto-created `garmin-<patient_uuid>` device
-  hides both cards immediately (`handleSaveGarmin`, `:254-282`); removing the
-  last device brings them back.
-- **My Devices:** each row shows display name, `device_id`, connected date, a
-  **Bound** badge and a **Remove** button (`DeviceRow`, `:75-111` →
-  `handleRemoveDevice`, `:302-328`), calling `DELETE /devices/{device_id}`.
-  Deleting the caller's derived Garmin row also clears their Garmin key in the
-  same transaction, so the Garmin card returns `Not configured`; deleting any
-  other device leaves the key untouched. Per-row delete errors render inline
-  (`:87-92`); a failed devices load renders "Devices unavailable" with a
-  pull-to-refresh hint (`:435-449`).
+  (`DeviceScreen.js:594-726`), the **Add Connect IQ watch** card
+  (`:728-760`: code input `XXXX-XXXX` → `handlePairCiq` → `confirmCiqPairing`,
+  notice “Watch paired — waiting for the watch to claim”, API 404/409/410/429
+  details shown in the error banner) and the **Connect watch (simulated band)**
+  bind form (`:762-807`) render as soon as devices have loaded
+  (`showConnectOptions = devicesLoaded`, `:418`) — an existing watch no longer
+  hides the connect cards (`handleSaveGarmin`, `:333-361`, reloads devices and
+  Garmin status so the watch card picks up the newly attached source).
 - **Garmin Connect card:** masked Personal API
   key input (secure text entry), optional `YYYY-MM-DD` expiry, Save Key /
   Remove buttons, and a status box showing Configured/Not configured,
@@ -356,6 +400,7 @@ Both navigators have their own `NavigationContainer` and mount exclusively (neve
 - **Reads:** `route.params.patient`, the same `patientSnapshots` overlay, plus `sessionStats`, `currentData` and `sleepTimeline` for the report export
 - **Live overlay:** when the route patient is streaming, vitals, tier (from the payload), critical count and the last message topic come from the live snapshot; otherwise the seeded record is shown with neutral (grey) values
 - **Tier:** payload tier when live (fallback `deriveTier(spo2)`); non-live records show a neutral "OFFLINE — no live session" banner instead of deriving a severity from the record
+- **Watch chips:** one chip per unified watch when `patient.watches` is non-empty (`w.display_name || 'Watch'`), else the flat `patient.devices` mapping (`d.display_name || d.device_id`) against an older API (`PatientDetailScreen.js:136-138,288-298`). The roster row passes `watches` through (`rosterLive.js:23-25`); live mapping still joins on flat `devices`/`deviceSnapshots`
 - **Report export:** the "Export PDF" button opens `components/ReportExportSheet`; report builders stamp the patient's name/ID into the PDF header. Share/Save actions per row; session row enabled only once this patient has streamed during this app run (otherwise disabled with "No session to export")
 
 ### DoctorAlertsScreen (doctor)
