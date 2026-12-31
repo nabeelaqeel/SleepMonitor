@@ -515,3 +515,37 @@ def test_day_window_validation_422(pg):
     for from_iso, to_iso in cases:
         r = get_day(headers, from_iso, to_iso)
         assert r.status_code == 422, (from_iso, to_iso)
+
+
+def test_day_omitted_bounds_422(pg):
+    headers, _ = register_and_login(pg, "patient")
+    cases = [
+        ({"to": DAY_TO}, {("query", "from")}),
+        ({"from": DAY_FROM}, {("query", "to")}),
+        ({}, {("query", "from"), ("query", "to")}),
+    ]
+    for params, missing in cases:
+        r = client.get("/readings/day", params=params, headers=headers)
+        assert r.status_code == 422, params
+        detail = r.json()["detail"]
+        locs = {tuple(item["loc"]) for item in detail if item["type"] == "missing"}
+        assert locs == missing, params
+
+
+def test_day_same_ts_orders_by_seq(pg):
+    headers, patient_id = register_and_login(pg, "patient")
+    session_id = add_session(
+        pg, patient_id, datetime(2026, 12, 31, 17, 0, tzinfo=UTC)
+    )
+    ts = datetime(2026, 12, 31, 18, 0, tzinfo=UTC)
+    # Insert seq 2 before seq 1 so physical order cannot mask a missing
+    # seq tie-break for equal timestamps.
+    add_reading(pg, session_id, patient_id, 2, ts, tier="Normal", spo2=96.0)
+    add_reading(pg, session_id, patient_id, 1, ts, tier="Normal", spo2=97.0)
+
+    r = get_day(headers, DAY_FROM, DAY_TO)
+    assert r.status_code == 200
+    body = r.json()
+    assert [entry["seq"] for entry in body["readings"]] == [1, 2]
+    assert body["stats"]["total"] == 2
+    assert body["totalReadings"] == 2
