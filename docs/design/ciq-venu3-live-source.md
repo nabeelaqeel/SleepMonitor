@@ -529,9 +529,10 @@ verified earlier.
   before succeeding.
 - Exiting at ~10 min left `pending=3` (`seq` 9–10 + `session/end`) →
   `sessions.ended_at` stays NULL and `session_stats` is not computed.
-- **The phone must be on Wi-Fi with internet** (mobile data gave `-300`
-  timeouts in testing; cause not isolated); the phone should stay near the
-  watch (BLE timeouts).
+- **The phone must have internet** — Wi-Fi and mobile data were both observed
+  working; earlier `-300` timeouts coincided with a tunnel outage (laptop
+  reboot) and were not attributable to mobile data. The phone should stay
+  near the watch (BLE timeouts).
 - `relaunch-until-beats-moves` still applies (Stage 0 quirk 1).
 - The tunnel is an ephemeral `trycloudflare` URL (placeholder for the demo,
   not a deliverable).
@@ -551,6 +552,46 @@ Honesty statements landed in `docs/DEMO_SETUP.md`,
 no overclaim wording (watch-speaks-MQTT or live-apnea phrasing); every CIQ
 mention pairs with the transport-honesty sentence; the demo run-book keeps
 the recorded-night replay as the primary/fallback path.
+
+### Staging verification (2026-12-31)
+
+**Deploy:** `feature/ciq-live-source` was fast-forwarded into `staging`
+(`235b6f1`); the GitHub Actions run on `staging` succeeded
+(test → build-push → deploy-staging); staging `/opt/SleepMonitor` was at the
+commit; `POST http://<staging>:8000/ciq/reading {}` → `422` (route live).
+
+**HTTPS prerequisite:** the staging host exposes only plain
+`http://…:8000`, but the watch needs HTTPS — a **cloudflared quick tunnel**
+on the staging host (`cloudflared tunnel --url http://localhost:8000`,
+binary `~/cloudflared`, log `~/cloudflared.log`) provides an ephemeral
+`https://<random>.trycloudflare.com` URL. The URL changes if cloudflared
+restarts, so the collector PRG is rebuilt with the new URL; this is the
+demo/staging prerequisite — a named tunnel/domain would be the permanent
+option.
+
+**Staging data:** patient2 `…0004` logged in on staging, device
+`venu3-ciq-001` bound on staging (`/devices/bind`); a temporary collector PRG
+was built with the staging tunnel URL + token (kept local-only, not
+committed).
+
+**Live run:** staging session `94ef7cb8-7f14-57b1-a8e6-85e8d6610df0` (patient
+`…0004`, device `venu3-ciq-001`), started 08:05:32Z → **ended 08:09:19Z**:
+**3 readings** (seq 1–3), **2 alerts**, run over **mobile data** (`code 200`).
+
+| seq | spo2 | heartRate | hrv | motion | tier | qos |
+|---|---|---|---|---|---|---|
+| 1 | 95.0 | 82.0 | 37.1 | 0.03 | Normal | 0 |
+| 2 | 95.0 | 90.3 | 71.9 | 0.02 | Important | 1 |
+| 3 | 95.0 | 90.6 | 27.6 | 0.04 | Important | 1 |
+
+**Selftest through the staging tunnel (curl):** session
+`fccc7cd7-959c-5f7f-acb3-7d2b537ce194` (uuid5 of `ciq-staging-selftest`),
+1 reading → Normal / qos 0.
+
+**Caveat:** after the first run, subsequent app launches in that sitting
+returned empty `heartBeatIntervals` (`NODATA`, beats 0) even after several
+relaunches — the Stage 0 quirk again; power-cycle/retry left as optional. The
+3-row staging session is accepted as staging verification.
 
 ## Open questions (post-amendment; #1 resolved 2026-12-28, #3 resolved 2026-12-31; #2/#5 answered by the Stage 1–3 records, #4 open)
 
