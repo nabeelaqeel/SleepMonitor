@@ -303,3 +303,34 @@ deploy/ciq-provision.py --api-url http://103.40.205.212:8000 --email patient2@sl
   new properties. The token expires after 12 h — re-run the script (with
   `--push`) to refresh it; the device must be bound to the token's patient
   (`POST /devices/bind`).
+
+## 8. Sleep labelling (post-hoc)
+
+CIQ live rows stay unlabelled in transit (`event = unlabeled`; no apnea or
+stage claim, and no tier/classification change). After a night,
+`garmin/ciq_sleep_label.py` derives an offline `phase` column — `sleep` when
+the row's UTC `ts` falls in Garmin's recorded sleep window
+`[sleepStart, sleepEnd)`, else `awake` — from the Personal API `dailySleep`
+record (`--daily-sleep` accepts either the raw
+`data/garmin/raw/<date>/sleep.json` or the normalised
+`data/garmin/<date>.json`), then prints row counts and mean HR/HRV/SpO2 per
+phase. It changes no schema and never feeds `phase` back into ingest or
+`classify`; with only daytime staging sessions so far, a real run labels
+every row `awake` (expected). Run it directly against a staging session
+(psycopg2 imported lazily; stdlib-only otherwise):
+
+```sh
+.venv-dev/bin/python -m garmin.ciq_sleep_label \
+  --session-id <session-uuid> --database-url "$DATABASE_URL" \
+  --daily-sleep data/garmin/2026-12-23.json --out labelled.csv
+```
+
+Or export the session rows from Postgres to CSV and use the stdlib-only path
+(`--sleep-start`/`--sleep-end` ISO timestamps can replace `--daily-sleep`;
+without `--out` the CSV is on stdout and the summary on stderr):
+
+```sh
+psql "$DATABASE_URL" -c "\copy (SELECT seq, ts, published_at, spo2, heart_rate, hrv, motion, tier, qos FROM readings WHERE session_id = '<session-uuid>' ORDER BY seq) TO 'session.csv' CSV HEADER"
+.venv-dev/bin/python -m garmin.ciq_sleep_label --rows-csv session.csv \
+  --daily-sleep data/garmin/2026-12-23.json --out labelled.csv
+```
