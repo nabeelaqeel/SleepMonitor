@@ -508,7 +508,7 @@ curl -s "http://localhost:8000/readings/day?from=2026-12-31T16:00:00Z&to=2027-01
 | Aspect | Contract |
 |---|---|
 | Query params | `from` and `to`, both **required**, timezone-aware ISO-8601 instants (`...Z` or an explicit offset; normalised to UTC) — the app sends device-local midnight → now (`api/main.py:621-642`) |
-| Validation | 422 for a naive datetime (`from and to must be timezone-aware ISO-8601`), `from >= to` (`from must be earlier than to`), or a span over 48 h (`window must be 48 hours or less`) (`api/main.py:635-646`; `tests/test_api_readings.py:507-517`). A missing bound is 422 from FastAPI because both are required `Query` params (`api/main.py:621-622`), and an unparseable datetime fails FastAPI parsing — neither case has a test |
+| Validation | 422 for a naive datetime (`from and to must be timezone-aware ISO-8601`), `from >= to` (`from must be earlier than to`), or a span over 48 h (`window must be 48 hours or less`) (`api/main.py:635-646`; `tests/test_api_readings.py:507-517`). A missing `from`/`to` is 422 from FastAPI because both are required `Query` params (`api/main.py:621-622`; `tests/test_api_readings.py:520-532`); an unparseable datetime fails FastAPI parsing and has no test |
 | Window | Half-open `[from, to)` — a reading exactly at `to` belongs to the next day; the echoed `window.from` / `window.to` are UTC ISO-8601 (`api/db.py:1694`) |
 | Response | `{window, stats, vitals, sessions, readings, truncated, totalReadings}` (`api/db.py:1693-1719`) |
 | `stats` | `{critical, important, normal, background, total}` over **all** measured rows in the window; `total` is their sum. Seq-less periodic statistics are never stored (`ingest/worker.py:209`), so they are outside the totals (`api/db.py:1611-1635`) |
@@ -518,12 +518,13 @@ curl -s "http://localhost:8000/readings/day?from=2026-12-31T16:00:00Z&to=2027-01
 | `truncated` / `totalReadings` | `totalReadings` is the untruncated window count; `truncated = totalReadings > len(readings)` — `stats`/`vitals` stay complete when the list is cut (`api/db.py:1717-1718`) |
 | Scoping | Every query filters `r.patient_id = caller` **and** joins `sessions` on `s.patient_id = caller` — out-of-window and cross-patient rows never count or leak (`api/db.py:1618-1634,1640-1651,1656-1668`) |
 
-- Test coverage: `tests/test_api_readings.py` (5 DB-backed cases,
-  `:364-517`) covers the 401/403 gates, the empty window (all-zero stats, null
+- Test coverage: `tests/test_api_readings.py` (7 DB-backed cases,
+  `:364-551`) covers the 401/403 gates, the empty window (all-zero stats, null
   vitals, `sessions`/`readings` empty), stats/vitals/sessions ordering and
   cross-patient plus boundary isolation, the truncation cap with full stats,
-  and the 422 validation cases. Full sweep (2027-01-01): 723 passed /
-  0 skipped (`tests/ benchmark/tests/ ai/tests/ -q`).
+  the 422 validation cases including omitted bounds (`:520-532`), and the
+  same-`ts` `seq ASC` tie-break (`:535-551`). Full sweep (2027-01-01): 725
+  passed / 0 skipped (`tests/ benchmark/tests/ ai/tests/ -q`).
 
 ---
 
